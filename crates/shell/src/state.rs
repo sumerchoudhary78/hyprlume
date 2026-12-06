@@ -54,6 +54,9 @@ pub struct LauncherState {
 }
 
 impl LauncherState {
+    /// Number of result rows the launcher sheet renders.
+    pub const VISIBLE_ROWS: usize = 7;
+
     pub fn new(apps: Vec<AppEntry>) -> Self {
         Self {
             open: false,
@@ -141,6 +144,12 @@ impl LauncherState {
         }
         let next = (self.selected as isize + delta).clamp(0, (total - 1) as isize);
         self.selected = next as usize;
+    }
+
+    /// Move within the rows the launcher actually renders, so Enter never
+    /// launches an item the user cannot see.
+    pub fn move_visible_selection(&mut self, delta: isize, total: usize) {
+        self.move_selection(delta, total.min(Self::VISIBLE_ROWS));
     }
 
     pub fn selected_item(&self, comp: &CompState) -> Option<LauncherItem> {
@@ -254,15 +263,13 @@ impl ShellState {
             self.quick_settings.set_brightness(bright);
         }
         let nets = crate::live::read_nmcli_wifi();
-        if !nets.is_empty() {
-            self.overlays.connections.networks = nets;
-            if let Some(ssid) = self.overlays.connections.active_ssid() {
-                self.quick_settings.wifi_label = ssid.to_owned();
-                self.quick_settings.wifi_connected = true;
-            } else {
-                self.quick_settings.wifi_label = "Disconnected".into();
-                self.quick_settings.wifi_connected = false;
-            }
+        let radio = crate::live::read_nmcli_radio_wifi();
+        if let Some(ssid) = self.overlays.connections.apply_scan(nets, radio) {
+            self.quick_settings.wifi_label = ssid;
+            self.quick_settings.wifi_connected = true;
+        } else {
+            self.quick_settings.wifi_label = "Disconnected".into();
+            self.quick_settings.wifi_connected = false;
         }
     }
 
@@ -390,6 +397,26 @@ mod tests {
             launcher.selected_item(&comp).unwrap().title(),
             "cargo test --workspace"
         );
+    }
+
+    #[test]
+    fn launcher_selection_never_leaves_the_rendered_rows() {
+        let mut launcher = LauncherState::new(Vec::new());
+        launcher.open_mode(LauncherMode::Apps);
+
+        // 24 results exist but only 7 rows render: selection must clamp to row 6.
+        launcher.move_visible_selection(99, 24);
+        assert_eq!(launcher.selected, LauncherState::VISIBLE_ROWS - 1);
+        launcher.move_visible_selection(-99, 24);
+        assert_eq!(launcher.selected, 0);
+
+        // Fewer results than rows: clamp to the last real result.
+        launcher.move_visible_selection(99, 3);
+        assert_eq!(launcher.selected, 2);
+
+        // Empty list stays safe.
+        launcher.move_visible_selection(1, 0);
+        assert_eq!(launcher.selected, 0);
     }
 
     #[test]

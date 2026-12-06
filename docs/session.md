@@ -1,46 +1,35 @@
 # Hyprlume session
 
 The package provides a **Hyprlume** entry in your Wayland login menu. Select it
-before signing in. From a local TTY, use `exec hyprlume-session`. The launcher
-requires Hyprland 0.57 or later and UWSM 0.27 or later. A session already running
-under the same account is detected before startup.
+before signing in. From a local TTY, use `exec hyprlume-session`.
 
-UWSM sets the desktop identity to `Hyprlume:Hyprland` and manages the graphical
-session and XDG application autostart. When Hyprland is ready, it exports the
-Wayland socket and instance signature and signals readiness. A gated autostart
-entry starts `hyprlume-session.target`, which starts the daemon, Quickshell and
-Polkit agent. The user service manager keeps one instance per unit, and the daemon
-also guards its control socket. UWSM stops the session services and clears the
-session activation environment on logout.
+## How the session starts
 
-File dialogs and screen sharing use the [packaged portal profile](portals.md)
-when the relevant backends are installed. Secret Service activation uses the
-session's configured provider. Set up password-based keyring unlock with your
-login manager's PAM stack as described in [credential storage](credentials.md).
-The Polkit agent follows the authority's single-agent registration per login.
+`hyprlume-session` exports the desktop identity (`XDG_CURRENT_DESKTOP`,
+`XDG_SESSION_TYPE` and `XDG_SESSION_DESKTOP` set to `Hyprlume`) and execs
+`hyprlume-comp --session`. The compositor configuration is chosen in this order:
 
-## Configuration and exit
+1. `$XDG_CONFIG_HOME/hyprlume/hyprlume-comp.kdl` (normally
+   `~/.config/hyprlume/hyprlume-comp.kdl`) when it exists,
+2. `/usr/share/hyprlume/hyprlume-comp.kdl` when it exists,
+3. otherwise the compositor's built-in defaults.
 
-The packaged Lua profile is separate from your usual Hyprland config. Add
-custom Hyprland settings and bindings to `$XDG_CONFIG_HOME/hyprlume/session.lua`
-(normally `~/.config/hyprlume/session.lua`). It also loads the optional managed
-[`hyprlume-input.lua` profile](input.md). Existing Hyprland sessions can continue
-to use the [individual user services](setup.md#user-services).
+No `--config` argument is passed when neither file exists. `--session` makes the
+compositor import the Wayland environment into systemd and D-Bus activation,
+register the session, and start its portal, display configuration,
+accessibility and power-key services.
 
-- **Super+Escape** opens the launcher.
-- **Super+Shift+Q** closes the active window.
-- **Super+Shift+E** ends the managed session. The power panel also offers logout.
+`hyprlume-session.target` is bound to `graphical-session.target` and starts
+`hyprlume-shell.service`, which supervises the GPUI shell
+(`Restart=on-failure`). The shell provides the native desktop services
+(notifications, tray, audio, connectivity, power/Polkit, storage and capture).
 
-The starter profile also binds **Super+T** for a terminal, **Super+B** for the
-default browser, **Super+E** for the home folder, **Super+Tab** for the window
-switcher and **Super+Q** to close the focused window. **Super+W** opens
-the workspace atlas and **Super+,** opens Quick Settings. **Super+1–9, 0** switches
-to workspaces 1–10. Add **Shift** to move the focused window there.
+Run `hyprlume-session --dry-run` to print the exact compositor command line.
 
-Creating `session.lua` gives you control of the starter shortcuts. The three
-session controls above are loaded before it. Chords in a generated input profile
-take precedence over starter shortcuts on installs without a custom session file.
+## Configuration and portals
 
-Run `hyprlume-session --dry-run` from the intended login context to inspect
-UWSM's launch plan. The test suite checks launcher guards and the user unit
-graph. Login manager and hardware validation use a separate login.
+Compositor settings and keybindings live in the KDL configuration described in
+the `hyprlume-comp` documentation. File dialogs and screen sharing use the
+[packaged portal profile](portals.md) when the relevant backends are installed.
+Secret Service activation uses the session's configured provider; see
+[credential storage](credentials.md) for password-based keyring unlock.

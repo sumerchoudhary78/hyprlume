@@ -199,14 +199,21 @@ impl Controller {
         #[cfg(target_os = "linux")]
         {
             let (changes, mut events) = tokio::sync::mpsc::channel(1);
-            match native::Native::new(changes, self.pairing.clone()).await {
-                Ok(backend) => {
-                    let _ = self.backend.set(Arc::new(backend));
-                }
-                Err(_) => {
-                    self.state
-                        .send_modify(|state| state.error = "System D-Bus is unavailable".into());
-                    return;
+            let mut attempt = 0u32;
+            loop {
+                match native::Native::new(changes.clone(), self.pairing.clone()).await {
+                    Ok(backend) => {
+                        let _ = self.backend.set(Arc::new(backend));
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "connectivity service unavailable");
+                        self.state.send_modify(|state| {
+                            state.error = "System D-Bus is unavailable".into()
+                        });
+                        tokio::time::sleep(super::retry_delay(attempt)).await;
+                        attempt = attempt.saturating_add(1);
+                    }
                 }
             }
             self.refresh().await;

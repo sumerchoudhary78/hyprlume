@@ -1,6 +1,19 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+#[test]
+fn stale_top_level_sections_do_not_discard_valid_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[apps]\nterminal = [\"foot\"]\n\n[voice]\nspeak_results = true\n",
+    )
+    .unwrap();
+    let config = Config::load(Some(path)).unwrap();
+    assert_eq!(config.apps["terminal"], ["foot"]);
+}
+
 #[tokio::test]
 async fn saves_are_validated_private_atomic_and_preserve_the_launch_allowlist() {
     let directory = tempfile::tempdir().unwrap();

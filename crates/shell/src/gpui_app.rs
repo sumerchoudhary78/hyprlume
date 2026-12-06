@@ -11,7 +11,7 @@
 use crate::gpui_overlays;
 use crate::overlays::{ActiveSheet, PendingPowerAction};
 use crate::quick_settings::QuickTileId;
-use crate::state::{LauncherItem, LauncherMode, OsdFeedback, ShellState};
+use crate::state::{LauncherItem, LauncherMode, LauncherState, OsdFeedback, ShellState};
 use gpui::{
     div, px, relative, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Styled,
@@ -31,18 +31,23 @@ use std::time::{Duration, Instant};
 const INSTRUMENT_SERIF_TTF: &[u8] =
     include_bytes!("../../../assets/fonts/instrument-serif/InstrumentSerif-Regular.ttf");
 
+/// OSD expiry is checked at 10 Hz so a 1.7 s pill disappears within 100 ms.
+const OSD_TICK: Duration = Duration::from_millis(100);
+/// Clock/telemetry stay on their original 15 s cadence.
+const TELEMETRY_EVERY_TICKS: u64 = 15_000 / OSD_TICK.as_millis() as u64;
+
 fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
     match sheet {
-        ActiveSheet::Atlas => gpui::size(px(900.0), px(278.0)),
-        ActiveSheet::Launcher(_) => gpui::size(px(640.0), px(468.0)),
-        ActiveSheet::QuickSettings => gpui::size(px(452.0), px(572.0)),
-        ActiveSheet::Sound => gpui::size(px(476.0), px(524.0)),
-        ActiveSheet::Connections => gpui::size(px(492.0), px(564.0)),
-        ActiveSheet::Notifications => gpui::size(px(460.0), px(432.0)),
-        ActiveSheet::Power => gpui::size(px(460.0), px(460.0)),
-        ActiveSheet::Tools => gpui::size(px(492.0), px(548.0)),
-        ActiveSheet::Tray => gpui::size(px(436.0), px(332.0)),
-        ActiveSheet::Settings => gpui::size(px(492.0), px(456.0)),
+        ActiveSheet::Atlas => gpui::size(px(888.0), px(264.0)),
+        ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(440.0), px(548.0)),
+        ActiveSheet::Sound => gpui::size(px(464.0), px(452.0)),
+        ActiveSheet::Connections => gpui::size(px(480.0), px(528.0)),
+        ActiveSheet::Notifications => gpui::size(px(448.0), px(352.0)),
+        ActiveSheet::Power => gpui::size(px(448.0), px(316.0)),
+        ActiveSheet::Tools => gpui::size(px(480.0), px(492.0)),
+        ActiveSheet::Tray => gpui::size(px(424.0), px(258.0)),
+        ActiveSheet::Settings => gpui::size(px(480.0), px(356.0)),
     }
 }
 
@@ -387,14 +392,14 @@ impl SheetHostView {
                 "up" => {
                     self.model.update(cx, |m, cx| {
                         let total = m.state.launcher.results(&m.state.comp).len();
-                        m.state.launcher.move_selection(-1, total);
+                        m.state.launcher.move_visible_selection(-1, total);
                         cx.notify();
                     });
                 }
                 "down" => {
                     self.model.update(cx, |m, cx| {
                         let total = m.state.launcher.results(&m.state.comp).len();
-                        m.state.launcher.move_selection(1, total);
+                        m.state.launcher.move_visible_selection(1, total);
                         cx.notify();
                     });
                 }
@@ -780,6 +785,14 @@ fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App) {
         cx.notify();
         (m.state.demo, pct)
     });
+    let Some(pct) = pct else {
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Volume", "No output device", "audio", None),
+            cx,
+        );
+        return;
+    };
     if !demo {
         apply_pipewire_volume(pct as f32 / 100.0);
     }
@@ -1069,7 +1082,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
     };
 
     let mut list = div().flex().flex_col().gap(px(7.0)).w_full();
-    for (idx, item) in items.iter().take(7).enumerate() {
+    for (idx, item) in items.iter().take(LauncherState::VISIBLE_ROWS).enumerate() {
         let active = idx == state.launcher.selected;
         let model_item = model.clone();
         let chosen = item.clone();
@@ -1320,6 +1333,43 @@ fn send_compositor_action(action: CompAction) {
     });
 }
 
+const COMP_RECONNECT_BASE: Duration = Duration::from_secs(1);
+const COMP_RECONNECT_MAX: Duration = Duration::from_secs(30);
+
+fn next_reconnect_delay(current: Duration) -> Duration {
+    (current * 2).min(COMP_RECONNECT_MAX)
+}
+
+/// Re-request the workspace/window snapshot after a (re)connect so a compositor
+/// restart cannot leave the shell rendering stale state.
+async fn hydrate_comp_snapshot(
+    client: &CompClient,
+    tx: &tokio::sync::mpsc::UnboundedSender<CompEvent>,
+) -> bool {
+    if let Ok(value) = client.send(&CompRequest::Workspaces).await {
+        if let Some(list) = value.get("Workspaces") {
+            if let Ok(workspaces) = serde_json::from_value(list.clone()) {
+                if tx
+                    .send(CompEvent::WorkspacesChanged { workspaces })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Ok(value) = client.send(&CompRequest::Windows).await {
+        if let Some(list) = value.get("Windows") {
+            if let Ok(windows) = serde_json::from_value(list.clone()) {
+                if tx.send(CompEvent::WindowsChanged { windows }).is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
     let demo = state.demo;
     let bar_height = state.theme.metrics.bar_height;
@@ -1385,11 +1435,11 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
         // If a sheet was requested on startup (`--open`), open it immediately.
         ShellModel::sync_sheet_window(&model, cx);
 
-        // Background 1s OSD auto-expiry + 15s live clock/telemetry refresh ticker.
+        // Background 100ms OSD auto-expiry + 15s live clock/telemetry refresh ticker.
         {
             let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                let mut interval = tokio::time::interval(OSD_TICK);
                 let mut count: u64 = 0;
                 loop {
                     interval.tick().await;
@@ -1412,7 +1462,7 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
                                     changed = true;
                                 }
                             }
-                            if tick % 15 == 0 {
+                            if tick % TELEMETRY_EVERY_TICKS == 0 {
                                 m.state.refresh_live_telemetry();
                                 changed = true;
                             }
@@ -1426,32 +1476,47 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
             .detach();
         }
 
-        // Hydrate initial snapshot and subscribe to live `hyprlume-comp` EventStream.
+        // Hydrate the initial snapshot and supervise the live `hyprlume-comp`
+        // EventStream: reconnect with bounded backoff and re-hydrate after restarts.
         if !demo {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(async move {
-                if let Ok(client) = CompClient::from_env() {
-                    if let Ok(val) = client.send(&CompRequest::Workspaces).await {
-                        if let Some(list) = val.get("Workspaces") {
-                            if let Ok(workspaces) = serde_json::from_value(list.clone()) {
-                                let _ = tx.send(CompEvent::WorkspacesChanged { workspaces });
-                            }
-                        }
+                let mut delay = COMP_RECONNECT_BASE;
+                loop {
+                    if tx.is_closed() {
+                        break;
                     }
-                    if let Ok(val) = client.send(&CompRequest::Windows).await {
-                        if let Some(list) = val.get("Windows") {
-                            if let Ok(windows) = serde_json::from_value(list.clone()) {
-                                let _ = tx.send(CompEvent::WindowsChanged { windows });
-                            }
-                        }
-                    }
-                    if let Ok(mut events) = client.subscribe().await {
-                        while let Some(event) = events.recv().await {
-                            if tx.send(event).is_err() {
+                    match CompClient::from_env() {
+                        Ok(client) => {
+                            if !hydrate_comp_snapshot(&client, &tx).await {
                                 break;
                             }
+                            match client.subscribe().await {
+                                Ok(mut events) => {
+                                    delay = COMP_RECONNECT_BASE;
+                                    while let Some(event) = events.recv().await {
+                                        if tx.send(event).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    tracing::warn!("compositor event stream ended; reconnecting");
+                                }
+                                Err(error) => tracing::warn!(
+                                    %error,
+                                    "compositor event subscription failed; retrying"
+                                ),
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "compositor socket unavailable; retrying");
                         }
                     }
+                    // Bounded backoff, cancelled as soon as the shell drops the receiver.
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = tx.closed() => break,
+                    }
+                    delay = next_reconnect_delay(delay);
                 }
             });
 
@@ -1470,4 +1535,30 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositor_reconnect_backoff_grows_and_stays_bounded() {
+        let mut delay = COMP_RECONNECT_BASE;
+        assert_eq!(delay, Duration::from_secs(1));
+        delay = next_reconnect_delay(delay);
+        assert_eq!(delay, Duration::from_secs(2));
+        for _ in 0..10 {
+            delay = next_reconnect_delay(delay);
+        }
+        assert_eq!(delay, COMP_RECONNECT_MAX);
+    }
+
+    #[test]
+    fn osd_tick_bounds_expiry_overshoot_and_keeps_telemetry_at_15s() {
+        assert!(OSD_TICK <= Duration::from_millis(100));
+        assert_eq!(
+            OSD_TICK * TELEMETRY_EVERY_TICKS as u32,
+            Duration::from_secs(15)
+        );
+    }
 }

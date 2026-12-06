@@ -126,6 +126,22 @@ impl ConnectionsOverlayState {
             .map(|n| n.ssid.as_str())
     }
 
+    /// Replace the scan results and, when known, the radio switch state.
+    ///
+    /// Always assigns the fresh list so stale networks vanish when the radio is
+    /// off or the scan returns nothing. Returns the active SSID, if any.
+    pub fn apply_scan(
+        &mut self,
+        networks: Vec<WifiNetworkItem>,
+        wifi_enabled: Option<bool>,
+    ) -> Option<String> {
+        self.networks = networks;
+        if let Some(enabled) = wifi_enabled {
+            self.wifi_enabled = enabled;
+        }
+        self.active_ssid().map(str::to_owned)
+    }
+
     pub fn connect_network(&mut self, ssid: &str) {
         self.wifi_enabled = true;
         for net in &mut self.networks {
@@ -225,6 +241,63 @@ impl PendingPowerAction {
             Self::Reboot => "Restart",
             Self::PowerOff => "Shut down",
         }
+    }
+}
+
+/// Minimal process boundary for session power actions, injectable in tests.
+pub trait SessionCommands {
+    fn spawn(&mut self, program: &str, args: &[&str]) -> std::io::Result<()>;
+    fn run(&mut self, program: &str, args: &[&str]) -> std::io::Result<bool>;
+}
+
+/// Real process runner used by the power overlay.
+pub struct SystemSessionCommands;
+
+impl SessionCommands for SystemSessionCommands {
+    fn spawn(&mut self, program: &str, args: &[&str]) -> std::io::Result<()> {
+        std::process::Command::new(program)
+            .args(args)
+            .spawn()
+            .map(|_| ())
+    }
+
+    fn run(&mut self, program: &str, args: &[&str]) -> std::io::Result<bool> {
+        std::process::Command::new(program)
+            .args(args)
+            .status()
+            .map(|status| status.success())
+    }
+}
+
+/// Execute a confirmed power action, locking the session before suspend.
+///
+/// Suspend only proceeds when the lock process reports success, so a failed
+/// lock can never leave the machine suspended with an unlocked session.
+pub fn execute_session_action(
+    action: PendingPowerAction,
+    commands: &mut impl SessionCommands,
+) -> Result<(), String> {
+    match action {
+        PendingPowerAction::Lock => commands
+            .spawn("swaylock", &[])
+            .map_err(|error| format!("Could not lock the session: {error}")),
+        PendingPowerAction::Suspend => {
+            let locked = commands
+                .run("swaylock", &["--daemonize"])
+                .map_err(|error| format!("Could not lock the session: {error}"))?;
+            if !locked {
+                return Err("Session lock failed; suspend cancelled".into());
+            }
+            commands
+                .spawn("systemctl", &["suspend"])
+                .map_err(|error| format!("Could not suspend: {error}"))
+        }
+        PendingPowerAction::Reboot => commands
+            .spawn("systemctl", &["reboot"])
+            .map_err(|error| format!("Could not restart: {error}")),
+        PendingPowerAction::PowerOff => commands
+            .spawn("systemctl", &["poweroff"])
+            .map_err(|error| format!("Could not shut down: {error}")),
     }
 }
 
@@ -355,5 +428,103 @@ mod tests {
 
         assert_eq!(overlays.tools.toggle_drive_mount("arch-iso"), Some(true));
         assert_eq!(overlays.tray.active_count(), 3);
+    }
+
+    #[test]
+    fn suspend_requires_a_successful_lock_and_actions_spawn_expected_commands() {
+        #[derive(Default)]
+        struct FakeCommands {
+            calls: Vec<String>,
+            lock_ok: bool,
+        }
+
+        impl SessionCommands for FakeCommands {
+            fn spawn(&mut self, program: &str, args: &[&str]) -> std::io::Result<()> {
+                self.calls.push(
+                    format!("spawn {program} {}", args.join(" "))
+                        .trim_end()
+                        .to_owned(),
+                );
+                Ok(())
+            }
+            fn run(&mut self, program: &str, args: &[&str]) -> std::io::Result<bool> {
+                self.calls.push(
+                    format!("run {program} {}", args.join(" "))
+                        .trim_end()
+                        .to_owned(),
+                );
+                Ok(self.lock_ok)
+            }
+        }
+
+        // A failed lock must cancel suspend instead of suspending unlocked.
+        let mut commands = FakeCommands::default();
+        assert!(execute_session_action(PendingPowerAction::Suspend, &mut commands).is_err());
+        assert_eq!(commands.calls, ["run swaylock --daemonize"]);
+
+        let mut commands = FakeCommands {
+            lock_ok: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_session_action(PendingPowerAction::Suspend, &mut commands),
+            Ok(())
+        );
+        assert_eq!(
+            commands.calls,
+            ["run swaylock --daemonize", "spawn systemctl suspend"]
+        );
+
+        let mut commands = FakeCommands::default();
+        assert_eq!(
+            execute_session_action(PendingPowerAction::Lock, &mut commands),
+            Ok(())
+        );
+        assert_eq!(
+            execute_session_action(PendingPowerAction::Reboot, &mut commands),
+            Ok(())
+        );
+        assert_eq!(
+            execute_session_action(PendingPowerAction::PowerOff, &mut commands),
+            Ok(())
+        );
+        assert_eq!(
+            commands.calls,
+            [
+                "spawn swaylock",
+                "spawn systemctl reboot",
+                "spawn systemctl poweroff"
+            ]
+        );
+    }
+
+    #[test]
+    fn wifi_scan_replaces_stale_networks_and_tracks_radio_state() {
+        let mut connections = ConnectionsOverlayState::sample();
+        assert!(connections.wifi_enabled);
+
+        let fresh = vec![WifiNetworkItem {
+            ssid: "Lab".into(),
+            signal: 80,
+            secured: true,
+            connected: true,
+        }];
+        assert_eq!(
+            connections.apply_scan(fresh.clone(), Some(true)),
+            Some("Lab".into())
+        );
+        assert_eq!(connections.networks.len(), 1);
+
+        // Radio off: the fresh (empty) scan must clear stale networks and the SSID.
+        assert_eq!(connections.apply_scan(Vec::new(), Some(false)), None);
+        assert!(!connections.wifi_enabled);
+        assert!(connections.networks.is_empty());
+        assert_eq!(connections.active_ssid(), None);
+
+        // Unknown radio state keeps the previous switch but still replaces the list.
+        connections.apply_scan(fresh, None);
+        assert!(!connections.wifi_enabled);
+        assert_eq!(connections.networks.len(), 1);
+        assert_eq!(connections.active_ssid(), None);
     }
 }

@@ -7,16 +7,22 @@ export XDG_SESSION_DESKTOP="Hyprlume"
 
 USER_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/hyprlume/hyprlume-comp.kdl"
 SYSTEM_CONFIG="/usr/share/hyprlume/hyprlume-comp.kdl"
+COMPOSITOR="/usr/bin/hyprlume-comp"
 
+CONFIG=""
 if [ -f "$USER_CONFIG" ]; then
     CONFIG="$USER_CONFIG"
-else
+elif [ -f "$SYSTEM_CONFIG" ]; then
     CONFIG="$SYSTEM_CONFIG"
 fi
 
 case "${1:-}:$#" in
     --dry-run:1)
-        printf 'hyprlume-comp --config %s\n' "$CONFIG"
+        if [ -n "$CONFIG" ]; then
+            printf '%s --session --config %s\n' "$COMPOSITOR" "$CONFIG"
+        else
+            printf '%s --session\n' "$COMPOSITOR"
+        fi
         exit 0
         ;;
     :0) ;;
@@ -33,4 +39,10 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --systemd XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP 2>/dev/null || true
 fi
 
-exec /usr/bin/hyprlume-comp --config "$CONFIG"
+# `--session` makes hyprlume-comp import the Wayland environment into systemd and
+# D-Bus activation, start its portal/power-key services and register the session.
+if [ -n "$CONFIG" ]; then
+    exec "$COMPOSITOR" --session --config "$CONFIG"
+else
+    exec "$COMPOSITOR" --session
+fi

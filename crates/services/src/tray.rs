@@ -53,6 +53,7 @@ impl TrayState {
 }
 
 /// Discover registered StatusNotifierItems from the session D-Bus watcher.
+#[cfg(target_os = "linux")]
 pub async fn discover_status_notifier_items() -> TrayState {
     let Ok(conn) = zbus::Connection::session().await else {
         return TrayState::default();
@@ -99,6 +100,12 @@ pub async fn discover_status_notifier_items() -> TrayState {
         available: true,
         items,
     }
+}
+
+/// StatusNotifierItem discovery needs a Linux session D-Bus; elsewhere the tray is empty.
+#[cfg(not(target_os = "linux"))]
+pub async fn discover_status_notifier_items() -> TrayState {
+    TrayState::default()
 }
 
 #[cfg(test)]

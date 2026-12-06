@@ -56,12 +56,20 @@ impl AudioState {
         }
     }
 
-    pub fn toggle_output_mute(&mut self) -> bool {
-        if let Some(dev) = self.outputs.iter_mut().find(|d| d.is_default) {
-            dev.muted = !dev.muted;
-            return dev.muted;
+    /// The default output, falling back to the first device like [`Self::default_output`].
+    fn default_output_mut(&mut self) -> Option<&mut AudioDevice> {
+        if let Some(index) = self.outputs.iter().position(|d| d.is_default) {
+            self.outputs.get_mut(index)
+        } else {
+            self.outputs.first_mut()
         }
-        false
+    }
+
+    /// Toggle mute on the effective default output; `None` when there is no output at all.
+    pub fn toggle_output_mute(&mut self) -> Option<bool> {
+        let dev = self.default_output_mut()?;
+        dev.muted = !dev.muted;
+        Some(dev.muted)
     }
 
     pub fn toggle_input_mute(&mut self) -> bool {
@@ -72,13 +80,12 @@ impl AudioState {
         false
     }
 
-    pub fn adjust_output_volume(&mut self, delta: f32) -> u8 {
-        if let Some(dev) = self.outputs.iter_mut().find(|d| d.is_default) {
-            dev.muted = false;
-            dev.volume = (dev.volume + delta).clamp(0.0, 1.0);
-            return (dev.volume * 100.0).round() as u8;
-        }
-        0
+    /// Adjust volume on the effective default output; `None` when there is no output at all.
+    pub fn adjust_output_volume(&mut self, delta: f32) -> Option<u8> {
+        let dev = self.default_output_mut()?;
+        dev.muted = false;
+        dev.volume = (dev.volume + delta).clamp(0.0, 1.0);
+        Some((dev.volume * 100.0).round() as u8)
     }
 
     pub fn toggle_playback(&mut self) -> Option<bool> {
@@ -237,8 +244,34 @@ mod tests {
         assert_eq!(state.default_output().unwrap().id, 2);
 
         let pct = state.adjust_output_volume(0.10);
-        assert_eq!(pct, 62);
-        assert!(state.toggle_output_mute());
+        assert_eq!(pct, Some(62));
+        assert_eq!(state.toggle_output_mute(), Some(true));
         assert_eq!(state.toggle_playback(), Some(false));
+    }
+
+    #[test]
+    fn volume_and_mute_fall_back_to_first_output_when_none_is_default() {
+        let mut state = AudioState {
+            available: true,
+            outputs: vec![AudioDevice {
+                id: 7,
+                name: "Fallback Output".into(),
+                is_default: false,
+                volume: 0.40,
+                muted: false,
+            }],
+            ..AudioState::default()
+        };
+
+        // No device is marked default: operate on the first, never return a silencing 0.
+        assert_eq!(state.adjust_output_volume(0.10), Some(50));
+        assert_eq!(state.outputs[0].volume, 0.50);
+        assert_eq!(state.toggle_output_mute(), Some(true));
+        assert!(state.outputs[0].muted);
+
+        // Truly no output: callers must be told to skip wpctl instead of muting.
+        let mut empty = AudioState::default();
+        assert_eq!(empty.adjust_output_volume(0.10), None);
+        assert_eq!(empty.toggle_output_mute(), None);
     }
 }

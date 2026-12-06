@@ -101,6 +101,49 @@ pub fn read_nmcli_wifi() -> Vec<WifiNetworkItem> {
     parse_nmcli_wifi(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Read the Wi-Fi radio switch (`nmcli radio wifi`); `None` when nmcli is unavailable.
+pub fn read_nmcli_radio_wifi() -> Option<bool> {
+    let out = Command::new("nmcli")
+        .args(["radio", "wifi"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_nmcli_radio_wifi(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn parse_nmcli_radio_wifi(stdout: &str) -> Option<bool> {
+    match stdout.trim().to_ascii_lowercase().as_str() {
+        "enabled" | "enable" => Some(true),
+        "disabled" | "disable" => Some(false),
+        _ => None,
+    }
+}
+
+/// Split a terse `nmcli` line on unescaped `:` and undo `\:` / `\\` escaping.
+///
+/// `nmcli -t` escapes colons and backslashes in values (SSIDs such as `5G:Home`),
+/// so a plain `splitn` would shift every following field.
+fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
+    let mut fields = Vec::with_capacity(max_fields);
+    let mut current = String::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            ':' if fields.len() + 1 < max_fields => fields.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
 pub fn parse_nmcli_wifi(stdout: &str) -> Vec<WifiNetworkItem> {
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
@@ -109,7 +152,7 @@ pub fn parse_nmcli_wifi(stdout: &str) -> Vec<WifiNetworkItem> {
         if trimmed.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = trimmed.splitn(4, ':').collect();
+        let parts = split_nmcli_fields(trimmed, 4);
         if parts.len() < 4 {
             continue;
         }
@@ -130,6 +173,47 @@ pub fn parse_nmcli_wifi(stdout: &str) -> Vec<WifiNetworkItem> {
     items.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)));
     items.truncate(8);
     items
+}
+
+/// Directory screenshots are written to (`$XDG_SCREENSHOTS_DIR` or `~/Pictures/Screenshots`).
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn screenshot_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_SCREENSHOTS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| {
+                    std::path::PathBuf::from(home)
+                        .join("Pictures")
+                        .join("Screenshots")
+                })
+        })
+}
+
+pub fn screenshot_path(dir: &Path, stamp: u64) -> std::path::PathBuf {
+    dir.join(format!("hyprlume-{stamp}.png"))
+}
+
+/// Capture the screen with `grim` into a timestamped PNG. Blocking: run off the UI thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn capture_screenshot() -> Result<std::path::PathBuf, String> {
+    let dir = screenshot_dir().ok_or_else(|| "No screenshots directory".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Create {}: {error}", dir.display()))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let path = screenshot_path(&dir, stamp);
+    let status = Command::new("grim")
+        .arg(&path)
+        .status()
+        .map_err(|error| format!("Launch grim: {error}"))?;
+    if !status.success() {
+        return Err(format!("grim exited with {status}"));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -168,5 +252,43 @@ no:Studio:75:WPA2
         assert_eq!(nets[1].ssid, "Studio");
         assert_eq!(nets[2].ssid, "Guest");
         assert!(!nets[2].secured);
+    }
+
+    #[test]
+    fn nmcli_escaped_ssids_keep_signal_and_security_fields_aligned() {
+        // nmcli -t escapes ':' as '\:' and '\' as '\\' inside values.
+        let raw = "\
+yes:5G\\:Home:91:WPA3
+no:a\\\\b:64:WPA2
+no:Plain Network:48:--
+";
+        let nets = parse_nmcli_wifi(raw);
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0].ssid, "5G:Home");
+        assert_eq!(nets[0].signal, 91);
+        assert!(nets[0].secured);
+        assert!(nets[0].connected);
+        assert_eq!(nets[1].ssid, "a\\b");
+        assert_eq!(nets[1].signal, 64);
+        assert_eq!(nets[2].ssid, "Plain Network");
+        assert_eq!(nets[2].signal, 48);
+        assert!(!nets[2].secured);
+    }
+
+    #[test]
+    fn parses_nmcli_radio_state_and_screenshot_paths() {
+        assert_eq!(parse_nmcli_radio_wifi("enabled\n"), Some(true));
+        assert_eq!(parse_nmcli_radio_wifi("disabled\n"), Some(false));
+        assert_eq!(parse_nmcli_radio_wifi("unknown"), None);
+
+        let path = screenshot_path(Path::new("/tmp/shots"), 1_700_000_000);
+        assert_eq!(
+            path,
+            Path::new("/tmp/shots").join("hyprlume-1700000000.png")
+        );
+        assert_ne!(
+            path,
+            screenshot_path(Path::new("/tmp/shots"), 1_700_000_001)
+        );
     }
 }

@@ -7,9 +7,64 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+/// Upper bound for one compositor IPC line (JSON event or reply).
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Event streams are legitimately idle for long stretches; only treat a read as
+/// dead after this much silence, then reconnect.
+const EVENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Read one newline-delimited line, rejecting oversized payloads and stalls.
+///
+/// Returns `Ok(None)` on a clean EOF.
+async fn read_line_limited(
+    reader: &mut BufReader<UnixStream>,
+    max_bytes: usize,
+    wait: Duration,
+) -> Result<Option<String>> {
+    let mut line = String::new();
+    let read = timeout(
+        wait,
+        (&mut *reader)
+            .take(max_bytes as u64 + 1)
+            .read_line(&mut line),
+    )
+    .await
+    .context("timed out waiting for compositor IPC line")??;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_bytes && !line.ends_with('\n') {
+        bail!("compositor sent an oversized IPC line (>{max_bytes} bytes)");
+    }
+    Ok(Some(line))
+}
+
+async fn write_request(stream: &mut UnixStream, request: &CompRequest) -> Result<()> {
+    let mut payload = serde_json::to_string(request)?;
+    payload.push('\n');
+    timeout(IO_TIMEOUT, stream.write_all(payload.as_bytes()))
+        .await
+        .context("timed out writing compositor request")??;
+    timeout(IO_TIMEOUT, stream.flush())
+        .await
+        .context("timed out flushing compositor request")??;
+    Ok(())
+}
+
+async fn connect_socket(path: &Path) -> Result<UnixStream> {
+    timeout(CONNECT_TIMEOUT, UnixStream::connect(path))
+        .await
+        .context("timed out connecting to compositor socket")?
+        .with_context(|| format!("connect to compositor socket {}", path.display()))
+}
 
 /// Resolve the compositor IPC socket path from `HYPRLUME_COMP_SOCKET` or `NIRI_SOCKET`.
 pub fn socket_path() -> Result<PathBuf> {
@@ -421,28 +476,29 @@ impl CompClient {
 
     /// Send a single request and await the compositor's JSON reply.
     pub async fn send(&self, request: &CompRequest) -> Result<serde_json::Value> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("connect to compositor socket {}", self.socket.display()))?;
+        let stream = connect_socket(&self.socket).await?;
         Self::send_on_stream(stream, request).await
     }
 
     /// Send a single request over an already-connected Unix stream.
     pub async fn send_on_stream(
-        mut stream: UnixStream,
+        stream: UnixStream,
         request: &CompRequest,
     ) -> Result<serde_json::Value> {
-        let mut payload = serde_json::to_string(request)?;
-        payload.push('\n');
-        stream.write_all(payload.as_bytes()).await?;
-        stream.flush().await?;
+        Self::send_on_stream_with_timeout(stream, request, IO_TIMEOUT, MAX_LINE_BYTES).await
+    }
 
+    async fn send_on_stream_with_timeout(
+        mut stream: UnixStream,
+        request: &CompRequest,
+        wait: Duration,
+        max_line: usize,
+    ) -> Result<serde_json::Value> {
+        write_request(&mut stream, request).await?;
         let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
-            bail!("compositor closed IPC connection without reply");
-        }
+        let line = read_line_limited(&mut reader, max_line, wait)
+            .await?
+            .context("compositor closed IPC connection without reply")?;
         match serde_json::from_str::<Reply>(line.trim())
             .with_context(|| format!("parse compositor reply: {}", line.trim()))?
         {
@@ -469,25 +525,18 @@ impl CompClient {
 
     /// Subscribe to the live `EventStream` from `hyprlume-comp`.
     pub async fn subscribe(&self) -> Result<mpsc::Receiver<CompEvent>> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| format!("connect to compositor socket {}", self.socket.display()))?;
+        let stream = connect_socket(&self.socket).await?;
         Self::subscribe_on_stream(stream).await
     }
 
     /// Subscribe to the live `EventStream` over an already-connected Unix stream.
     pub async fn subscribe_on_stream(mut stream: UnixStream) -> Result<mpsc::Receiver<CompEvent>> {
-        let mut payload = serde_json::to_string(&CompRequest::EventStream)?;
-        payload.push('\n');
-        stream.write_all(payload.as_bytes()).await?;
-        stream.flush().await?;
+        write_request(&mut stream, &CompRequest::EventStream).await?;
 
         let mut reader = BufReader::new(stream);
-        let mut first_line = String::new();
-        let read = reader.read_line(&mut first_line).await?;
-        if read == 0 {
-            bail!("compositor closed event stream immediately");
-        }
+        let first_line = read_line_limited(&mut reader, MAX_LINE_BYTES, IO_TIMEOUT)
+            .await?
+            .context("compositor closed event stream immediately")?;
         match serde_json::from_str::<Reply>(first_line.trim())? {
             Reply::Ok(_) => {}
             Reply::Err(message) => bail!("compositor refused EventStream: {message}"),
@@ -495,12 +544,10 @@ impl CompClient {
 
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut line = String::new();
             loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
+                match read_line_limited(&mut reader, MAX_LINE_BYTES, EVENT_IDLE_TIMEOUT).await {
+                    Ok(None) => break,
+                    Ok(Some(line)) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -626,6 +673,48 @@ mod tests {
             .unwrap();
         let event = rx.recv().await.unwrap();
         assert_eq!(event, CompEvent::OverviewOpenedOrClosed { is_open: true });
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_server_times_out_instead_of_hanging() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let _server = server_stream; // Held open, but never replies.
+        let started = std::time::Instant::now();
+        let error = CompClient::send_on_stream_with_timeout(
+            client_stream,
+            &CompRequest::Workspaces,
+            Duration::from_millis(50),
+            MAX_LINE_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn oversized_reply_line_is_rejected() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let (r, mut w) = server_stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            // No newline: one byte past the test cap.
+            w.write_all(&vec![b'x'; 65]).await.unwrap();
+            w.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let error = CompClient::send_on_stream_with_timeout(
+            client_stream,
+            &CompRequest::Workspaces,
+            Duration::from_secs(2),
+            64,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("oversized"), "{error}");
         server.await.unwrap();
     }
 }

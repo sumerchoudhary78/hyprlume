@@ -1,72 +1,53 @@
 #!/usr/bin/env python3
-"""Check the selectable session entries and guard the service startup path."""
+"""Check the Hyprlume session entry, launcher guards and dry-run plan."""
 import configparser
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1] / "packaging/session"
+SCRIPT = ROOT / "hyprlume-session"
 
 
 def entry(name):
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(ROOT / name)
     return parser["Desktop Entry"]
 
 
+def invoke(*args, env):
+    return subprocess.run(
+        ["sh", str(SCRIPT), *args], capture_output=True, text=True, env=env, check=False
+    )
+
+
 def check():
-    assert entry("hyprlume.desktop")["Exec"] == "/usr/bin/hyprlume-session"
-    assert entry("hyprlume-services.desktop")["Exec"] == "/usr/bin/hyprlume-session --services"
+    desktop = entry("hyprlume.desktop")
+    assert desktop["Exec"] == "/usr/bin/hyprlume-session", desktop["Exec"]
+    assert desktop["TryExec"] == desktop["Exec"], desktop["TryExec"]
+
     with tempfile.TemporaryDirectory(prefix="hyprlume-session-") as temporary:
-        root = Path(temporary)
-        trace = root / "calls"
-        commands = {
-            "loginctl": '''case "$1" in
-    show-user) printf '%s\n' 'current existing' ;;
-    show-session) printf '%s\n' "${FIXTURE_LOGIN_TYPE:-tty}" ;;
-esac
-''',
-            "systemctl": '''case " $* " in
-    *" is-active "*) exit "${FIXTURE_GRAPHICAL_ACTIVE:-1}" ;;
-esac
-printf 'systemctl %s\n' "$*" >> "$FIXTURE_SESSION_TRACE"
-''',
-            "uwsm": '''printf 'uwsm %s\n' "$*" >> "$FIXTURE_SESSION_TRACE"
-printf '%s\n' "${UWSM_WAIT_VARNAMES:-}" >> "$FIXTURE_SESSION_TRACE"
-''',
-        }
-        for name, contents in commands.items():
-            path = root / name
-            path.write_text("#!/bin/sh\n" + contents)
-            path.chmod(0o700)
-        env = {
-            "PATH": f"{root}:{os.defpath}",
-            "FIXTURE_SESSION_TRACE": str(trace),
-            "XDG_SESSION_ID": "current",
-        }
+        home = Path(temporary)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(home))
 
-        def invoke(*args, success=True, **settings):
-            trace.write_text("")
-            result = subprocess.run(
-                [str(ROOT / "hyprlume-session"), *args],
-                env=env | settings, capture_output=True, text=True, check=False,
-            )
-            assert (result.returncode == 0) == success, result
-            return trace.read_text()
+        plan = invoke("--dry-run", env=env)
+        assert plan.returncode == 0, plan.stderr
+        assert plan.stdout.strip().startswith("/usr/bin/hyprlume-comp --session"), plan.stdout
+        config = re.search(r"--config (\S+)$", plan.stdout.strip())
+        if config is not None:
+            assert Path(config.group(1)).is_file(), plan.stdout
 
-        assert "uwsm start -n -e -D Hyprlume:Hyprland -N Hyprlume -- Hyprland -c " in invoke("--dry-run")
-        assert "HYPRLUME_SESSION_READY HYPRLAND_INSTANCE_SIGNATURE" in invoke()
-        assert invoke(success=False, WAYLAND_DISPLAY="existing") == ""
-        assert invoke(success=False, FIXTURE_GRAPHICAL_ACTIVE="0") == ""
-        assert invoke(success=False, FIXTURE_LOGIN_TYPE="wayland") == ""
-        assert invoke("--services", XDG_CURRENT_DESKTOP="Hyprlume:Hyprland") == ""
-        assert invoke("--services", XDG_CURRENT_DESKTOP="Hyprland", HYPRLUME_SESSION_READY="1") == ""
-        assert invoke("--services", XDG_CURRENT_DESKTOP="Hyprlume:Hyprland", HYPRLUME_SESSION_READY="1",
-                      WAYLAND_DISPLAY="fixture", HYPRLAND_INSTANCE_SIGNATURE="fixture") == (
-            "systemctl --user --no-block start hyprlume-session.target\n"
-        )
-    print("SESSION PASS: login entry, unmanaged session protection and readiness-gated startup")
+        fixture = home / "hyprlume/hyprlume-comp.kdl"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("// fixture\n")
+        plan = invoke("--dry-run", env=env)
+        assert plan.stdout.strip() == f"/usr/bin/hyprlume-comp --session --config {fixture}", plan.stdout
+
+        assert invoke("--services", env=env).returncode == 2
+
+    print("SESSION PASS: login entry, --session launch, optional --config and argument guards")
 
 
 if __name__ == "__main__":

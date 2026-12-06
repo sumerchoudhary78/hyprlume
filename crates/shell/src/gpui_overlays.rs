@@ -173,19 +173,33 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                             cx.notify();
                                             (m.state.demo, p)
                                         });
-                                        if !demo {
-                                            apply_pipewire_volume(pct as f32 / 100.0);
-                                        }
-                                        ShellModel::show_osd(
-                                            &model_dn,
-                                            OsdFeedback::show(
-                                                "Volume",
-                                                format!("{pct}%"),
-                                                "audio",
-                                                Some(pct),
+                                        match pct {
+                                            Some(pct) => {
+                                                if !demo {
+                                                    apply_pipewire_volume(pct as f32 / 100.0);
+                                                }
+                                                ShellModel::show_osd(
+                                                    &model_dn,
+                                                    OsdFeedback::show(
+                                                        "Volume",
+                                                        format!("{pct}%"),
+                                                        "audio",
+                                                        Some(pct),
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            None => ShellModel::show_osd(
+                                                &model_dn,
+                                                OsdFeedback::show(
+                                                    "Volume",
+                                                    "No output device",
+                                                    "audio",
+                                                    None,
+                                                ),
+                                                cx,
                                             ),
-                                            cx,
-                                        );
+                                        }
                                     },
                                 ))
                                 .child(
@@ -206,19 +220,33 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                             cx.notify();
                                             (m.state.demo, p)
                                         });
-                                        if !demo {
-                                            apply_pipewire_volume(pct as f32 / 100.0);
-                                        }
-                                        ShellModel::show_osd(
-                                            &model_up,
-                                            OsdFeedback::show(
-                                                "Volume",
-                                                format!("{pct}%"),
-                                                "audio",
-                                                Some(pct),
+                                        match pct {
+                                            Some(pct) => {
+                                                if !demo {
+                                                    apply_pipewire_volume(pct as f32 / 100.0);
+                                                }
+                                                ShellModel::show_osd(
+                                                    &model_up,
+                                                    OsdFeedback::show(
+                                                        "Volume",
+                                                        format!("{pct}%"),
+                                                        "audio",
+                                                        Some(pct),
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            None => ShellModel::show_osd(
+                                                &model_up,
+                                                OsdFeedback::show(
+                                                    "Volume",
+                                                    "No output device",
+                                                    "audio",
+                                                    None,
+                                                ),
+                                                cx,
                                             ),
-                                            cx,
-                                        );
+                                        }
                                     },
                                 ))
                                 .child(caldera_button(theme, "Mute", false).on_mouse_down(
@@ -229,6 +257,19 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                             cx.notify();
                                             (m.state.demo, muted)
                                         });
+                                        let Some(muted) = muted else {
+                                            ShellModel::show_osd(
+                                                &model_mute,
+                                                OsdFeedback::show(
+                                                    "Sound",
+                                                    "No output device",
+                                                    "audio",
+                                                    None,
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        };
                                         if !demo {
                                             apply_pipewire_mute(muted);
                                         }
@@ -901,34 +942,55 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                     cx.notify();
                                     m.state.demo
                                 });
-                                if !demo {
-                                    let _ = match act {
-                                        PendingPowerAction::Lock => {
-                                            std::process::Command::new("swaylock").spawn()
-                                        }
-                                        PendingPowerAction::Suspend => {
-                                            std::process::Command::new("systemctl")
-                                                .arg("suspend")
-                                                .spawn()
-                                        }
-                                        PendingPowerAction::Reboot => {
-                                            std::process::Command::new("systemctl")
-                                                .arg("reboot")
-                                                .spawn()
-                                        }
-                                        PendingPowerAction::PowerOff => {
-                                            std::process::Command::new("systemctl")
-                                                .arg("poweroff")
-                                                .spawn()
-                                        }
-                                    };
-                                }
                                 ShellModel::sync_sheet_window(&model_confirm, cx);
-                                ShellModel::show_osd(
-                                    &model_confirm,
-                                    OsdFeedback::show("Session", act.label(), "power", None),
-                                    cx,
-                                );
+                                if demo {
+                                    ShellModel::show_osd(
+                                        &model_confirm,
+                                        OsdFeedback::show("Session", act.label(), "power", None),
+                                        cx,
+                                    );
+                                } else {
+                                    // Process spawning/waiting happens off the UI thread; the
+                                    // OSD reports the real outcome afterwards.
+                                    let model_task = model_confirm.clone();
+                                    cx.spawn(async move |cx| {
+                                        let outcome = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let mut commands =
+                                                    crate::overlays::SystemSessionCommands;
+                                                crate::overlays::execute_session_action(
+                                                    act,
+                                                    &mut commands,
+                                                )
+                                            })
+                                            .await;
+                                        let _ = cx.update(|cx| {
+                                            let osd = match outcome {
+                                                Ok(()) => OsdFeedback::show(
+                                                    "Session",
+                                                    act.label(),
+                                                    "power",
+                                                    None,
+                                                ),
+                                                Err(error) => {
+                                                    tracing::warn!(
+                                                        %error,
+                                                        "session action failed"
+                                                    );
+                                                    OsdFeedback::show(
+                                                        "Session failed",
+                                                        error,
+                                                        "power",
+                                                        None,
+                                                    )
+                                                }
+                                            };
+                                            ShellModel::show_osd(&model_task, osd, cx);
+                                        });
+                                    })
+                                    .detach();
+                                }
                             },
                         )),
                 ),
@@ -1060,14 +1122,50 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                 .child(caldera_button(theme, "Screenshot", true).on_mouse_down(
                     MouseButton::Left,
                     move |_, _, cx| {
-                        if !model_shot.read(cx).state.demo {
-                            let _ = std::process::Command::new("grim").spawn();
+                        if model_shot.read(cx).state.demo {
+                            ShellModel::show_osd(
+                                &model_shot,
+                                OsdFeedback::show("Capture", "Screenshot saved", "capture", None),
+                                cx,
+                            );
+                            return;
                         }
-                        ShellModel::show_osd(
-                            &model_shot,
-                            OsdFeedback::show("Capture", "Screenshot saved", "capture", None),
-                            cx,
-                        );
+                        // `grim` blocks until the capture is written: run it off the UI thread
+                        // and only report success once the PNG actually exists.
+                        let model_task = model_shot.clone();
+                        cx.spawn(async move |cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async { crate::live::capture_screenshot() })
+                                .await;
+                            let _ = cx.update(|cx| {
+                                let osd = match &result {
+                                    Ok(path) => {
+                                        let name = path
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| path.display().to_string());
+                                        OsdFeedback::show(
+                                            "Capture",
+                                            format!("Saved {name}"),
+                                            "capture",
+                                            None,
+                                        )
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "screenshot failed");
+                                        OsdFeedback::show(
+                                            "Capture failed",
+                                            error.clone(),
+                                            "capture",
+                                            None,
+                                        )
+                                    }
+                                };
+                                ShellModel::show_osd(&model_task, osd, cx);
+                            });
+                        })
+                        .detach();
                     },
                 ))
                 .child(caldera_button(theme, "Record screen", false).on_mouse_down(

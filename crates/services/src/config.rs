@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+// Unknown top-level sections are ignored on purpose: configs written for older
+// releases (e.g. a leftover `[voice]`) must not discard the valid settings.
+// Nested preference structs keep their own strict parsing.
+#[serde(default)]
 pub struct Config {
     /// Optional shortcut app aliases mapping to literal argv, never a shell string.
     pub apps: BTreeMap<String, Vec<String>>,

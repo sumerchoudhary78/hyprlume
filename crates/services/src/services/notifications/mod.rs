@@ -101,9 +101,22 @@ impl Controller {
         #[cfg(not(target_os = "linux"))]
         self.unavailable("Desktop notifications require a Linux session bus");
         #[cfg(target_os = "linux")]
-        if let Err(error) = native::run(self.clone()).await {
-            tracing::debug!(%error, "notification service unavailable");
-            self.unavailable("Could not connect to the session notification service");
+        {
+            let mut attempt = 0u32;
+            loop {
+                match native::run(self.clone()).await {
+                    Ok(()) => {
+                        tracing::debug!("notification service stream ended");
+                        attempt = 0;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "notification service unavailable");
+                        self.unavailable("Could not connect to the session notification service");
+                    }
+                }
+                tokio::time::sleep(crate::services::retry_delay(attempt)).await;
+                attempt = attempt.saturating_add(1);
+            }
         }
     }
 

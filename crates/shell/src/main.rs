@@ -64,7 +64,13 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config = Config::load(None).unwrap_or_default();
+    let config = match Config::load(None) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!("could not load config ({error}); using defaults");
+            Config::default()
+        }
+    };
     let appearance = &config.preferences.appearance;
     let theme = CalderaTheme::new(
         appearance.accent,
@@ -78,10 +84,7 @@ async fn main() -> Result<()> {
     } else {
         let comp = match CompClient::from_env() {
             Ok(client) => {
-                tracing::info!(
-                    "connected to compositor socket {}",
-                    client.socket().display()
-                );
+                tracing::info!("resolved compositor socket {}", client.socket().display());
                 CompState::default()
             }
             Err(err) => {
