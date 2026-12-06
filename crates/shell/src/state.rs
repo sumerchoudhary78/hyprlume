@@ -1,6 +1,6 @@
 //! Phase 1 reactive shell state: Top Bar, App Launcher / Window Switcher, and System Feedback OSD.
 
-#![cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+#![allow(dead_code)]
 
 use hyprlume_comp_client::{CompState, Window};
 use hyprlume_services::{audio::AudioState, desktop::AppEntry};
@@ -201,14 +201,11 @@ pub struct ShellState {
 
 impl ShellState {
     pub fn new(demo: bool, theme: CalderaTheme, comp: CompState, apps: Vec<AppEntry>) -> Self {
-        let mut audio = if demo {
+        let audio = if demo {
             AudioState::sample()
         } else {
             AudioState::default()
         };
-        if !demo {
-            let _ = audio.refresh_from_pipewire();
-        }
         let quick_settings = if demo {
             crate::quick_settings::QuickSettingsState::sample()
         } else {
@@ -220,7 +217,7 @@ impl ShellState {
             crate::overlays::OverlayStates::default()
         };
         let unread_notifications = overlays.notifications.items.len();
-        Self {
+        let mut state = Self {
             demo,
             theme,
             comp,
@@ -234,7 +231,38 @@ impl ShellState {
             unread_notifications,
             dnd: false,
             recording: false,
-            clock_label: "12:00".into(),
+            clock_label: crate::live::current_clock_label(),
+        };
+        if !demo {
+            state.refresh_live_telemetry();
+        }
+        state
+    }
+
+    /// Refresh wall-clock time and (in live sessions) PipeWire, sysfs battery/backlight, and Wi-Fi.
+    pub fn refresh_live_telemetry(&mut self) {
+        self.clock_label = crate::live::current_clock_label();
+        if self.demo {
+            return;
+        }
+        let _ = self.audio.refresh_from_pipewire();
+        if let Some((pct, charging)) = crate::live::read_battery_sysfs() {
+            self.overlays.power.battery_percent = pct;
+            self.overlays.power.charging = charging;
+        }
+        if let Some(bright) = crate::live::read_backlight_sysfs() {
+            self.quick_settings.set_brightness(bright);
+        }
+        let nets = crate::live::read_nmcli_wifi();
+        if !nets.is_empty() {
+            self.overlays.connections.networks = nets;
+            if let Some(ssid) = self.overlays.connections.active_ssid() {
+                self.quick_settings.wifi_label = ssid.to_owned();
+                self.quick_settings.wifi_connected = true;
+            } else {
+                self.quick_settings.wifi_label = "Disconnected".into();
+                self.quick_settings.wifi_connected = false;
+            }
         }
     }
 

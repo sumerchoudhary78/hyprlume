@@ -1,8 +1,10 @@
 //! `hyprlume-shell` — Pure-Rust GPUI desktop shell for `hyprlume-comp`.
 
 mod atlas;
+mod live;
 mod overlays;
 mod quick_settings;
+mod regressions;
 mod state;
 
 #[cfg(feature = "gpui-backend")]

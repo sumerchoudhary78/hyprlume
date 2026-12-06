@@ -13,11 +13,11 @@ use crate::overlays::{ActiveSheet, PendingPowerAction};
 use crate::quick_settings::QuickTileId;
 use crate::state::{LauncherItem, LauncherMode, OsdFeedback, ShellState};
 use gpui::{
-    div, px, relative, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, Styled, Window, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions,
+    div, px, relative, App, AppContext, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Styled,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
-use hyprlume_comp_client::{CompAction, CompClient, CompRequest, WorkspaceReference};
+use hyprlume_comp_client::{CompAction, CompClient, CompEvent, CompRequest, WorkspaceReference};
 use hyprlume_services::audio::apply_pipewire_volume;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, column_pip, editorial_heading, glass_island,
@@ -26,6 +26,7 @@ use hyprlume_ui::gpui_components::{
 };
 use hyprlume_ui::LayerNamespaces;
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 const INSTRUMENT_SERIF_TTF: &[u8] =
     include_bytes!("../../../assets/fonts/instrument-serif/InstrumentSerif-Regular.ttf");
@@ -79,11 +80,16 @@ impl ShellModel {
         let size = sheet_dimensions(sheet);
         let options = overlay_window_options(LayerNamespaces::SHEET, size, preview, true, cx);
         let model_for_sheet = entity.clone();
-        if let Ok(handle) = cx.open_window(options, |_, cx| {
+        if let Ok(handle) = cx.open_window(options, |window, cx| {
             let view_model = model_for_sheet.clone();
             cx.new(|cx| {
+                let focus_handle = cx.focus_handle();
+                window.focus(&focus_handle, cx);
                 cx.observe(&view_model, |_, _, cx| cx.notify()).detach();
-                SheetHostView { model: view_model }
+                SheetHostView {
+                    model: view_model,
+                    focus_handle,
+                }
             })
         }) {
             entity.update(cx, |m, _| m.sheet_window = Some((sheet, handle)));
@@ -354,12 +360,162 @@ impl Render for TopBarView {
 /// Hosts whichever Caldera Prism sheet is currently open in `hyprlume-sheet`.
 pub struct SheetHostView {
     pub model: Entity<ShellModel>,
+    pub focus_handle: FocusHandle,
+}
+
+impl Focusable for SheetHostView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SheetHostView {
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.model.update(cx, |m, cx| {
+                m.state.close_all_sheets();
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(&self.model, cx);
+            return;
+        }
+
+        let active = self.model.read(cx).state.active_sheet;
+        match active {
+            Some(ActiveSheet::Launcher(_)) => match key {
+                "up" => {
+                    self.model.update(cx, |m, cx| {
+                        let total = m.state.launcher.results(&m.state.comp).len();
+                        m.state.launcher.move_selection(-1, total);
+                        cx.notify();
+                    });
+                }
+                "down" => {
+                    self.model.update(cx, |m, cx| {
+                        let total = m.state.launcher.results(&m.state.comp).len();
+                        m.state.launcher.move_selection(1, total);
+                        cx.notify();
+                    });
+                }
+                "tab" => {
+                    self.model.update(cx, |m, cx| {
+                        let next_mode = match m.state.launcher.mode {
+                            LauncherMode::Apps => LauncherMode::Windows,
+                            LauncherMode::Windows => LauncherMode::Apps,
+                        };
+                        m.state.launcher.open_mode(next_mode);
+                        m.state.active_sheet = Some(ActiveSheet::Launcher(next_mode));
+                        cx.notify();
+                    });
+                }
+                "backspace" => {
+                    self.model.update(cx, |m, cx| {
+                        m.state.launcher.query.pop();
+                        m.state.launcher.selected = 0;
+                        cx.notify();
+                    });
+                }
+                "enter" => {
+                    let action = self.model.update(cx, |m, cx| {
+                        let chosen = m.state.launcher.selected_item(&m.state.comp);
+                        let demo = m.state.demo;
+                        if chosen.is_some() {
+                            m.state.close_all_sheets();
+                            cx.notify();
+                        }
+                        (demo, chosen)
+                    });
+                    if let (false, Some(item)) = action {
+                        match item {
+                            LauncherItem::Window { id, .. } => {
+                                send_compositor_action(CompAction::FocusWindow { id });
+                            }
+                            LauncherItem::App { id, .. } => {
+                                let _ = std::process::Command::new("gtk-launch").arg(id).spawn();
+                            }
+                        }
+                    }
+                    ShellModel::sync_sheet_window(&self.model, cx);
+                }
+                _ => {
+                    let mods = &event.keystroke.modifiers;
+                    if !mods.control && !mods.alt && !mods.platform {
+                        if let Some(ch) = event.keystroke.key_char.as_deref() {
+                            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                                self.model.update(cx, |m, cx| {
+                                    m.state.launcher.query.push_str(ch);
+                                    m.state.launcher.selected = 0;
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                }
+            },
+            Some(ActiveSheet::Atlas) => match key {
+                "left" => {
+                    self.model.update(cx, |m, cx| {
+                        let total = m.state.comp.workspaces.len();
+                        m.state.atlas.move_selection(-1, total);
+                        cx.notify();
+                    });
+                }
+                "right" => {
+                    self.model.update(cx, |m, cx| {
+                        let total = m.state.comp.workspaces.len();
+                        m.state.atlas.move_selection(1, total);
+                        cx.notify();
+                    });
+                }
+                "home" => {
+                    self.model.update(cx, |m, cx| {
+                        m.state.atlas.select_first();
+                        cx.notify();
+                    });
+                }
+                "end" => {
+                    self.model.update(cx, |m, cx| {
+                        let total = m.state.comp.workspaces.len();
+                        m.state.atlas.select_last(total);
+                        cx.notify();
+                    });
+                }
+                "enter" => {
+                    let picked = self.model.update(cx, |m, cx| {
+                        let target = m
+                            .state
+                            .atlas
+                            .selected_workspace(&m.state.comp)
+                            .map(|ws| (ws.id, ws.idx));
+                        if let Some((ws_id, _)) = target {
+                            for ws in &mut m.state.comp.workspaces {
+                                ws.is_focused = ws.id == ws_id;
+                                ws.is_active = ws.id == ws_id;
+                            }
+                            m.state.close_all_sheets();
+                            cx.notify();
+                        }
+                        (m.state.demo, target)
+                    });
+                    if let (false, Some((_, ws_idx))) = picked {
+                        send_compositor_action(CompAction::FocusWorkspace {
+                            reference: WorkspaceReference::Index(ws_idx),
+                        });
+                    }
+                    ShellModel::sync_sheet_window(&self.model, cx);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
 }
 
 impl Render for SheetHostView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.model.read(cx).state.active_sheet;
-        match active {
+        let content = match active {
             Some(ActiveSheet::Atlas) => render_workspace_atlas(&self.model, cx),
             Some(ActiveSheet::Launcher(_)) => render_launcher(&self.model, cx),
             Some(ActiveSheet::QuickSettings) => render_quick_settings(&self.model, cx),
@@ -373,7 +529,11 @@ impl Render for SheetHostView {
             Some(ActiveSheet::Tray) => gpui_overlays::render_tray(&self.model, cx),
             Some(ActiveSheet::Settings) => gpui_overlays::render_settings(&self.model, cx),
             None => div(),
-        }
+        };
+        div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(content)
     }
 }
 
@@ -631,13 +791,16 @@ fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App) {
 }
 
 fn adjust_brightness(model: &Entity<ShellModel>, delta: i16, cx: &mut App) {
-    let next = model.update(cx, |m, cx| {
+    let (demo, next) = model.update(cx, |m, cx| {
         let cur = m.state.quick_settings.brightness_percent as i16;
         let updated = (cur + delta).clamp(5, 100) as u8;
         m.state.quick_settings.set_brightness(updated);
         cx.notify();
-        updated
+        (m.state.demo, updated)
     });
+    if !demo {
+        crate::live::apply_brightness_percent(next);
+    }
     ShellModel::show_osd(
         model,
         OsdFeedback::show("Brightness", format!("{next}%"), "brightness", Some(next)),
@@ -1222,11 +1385,66 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
         // If a sheet was requested on startup (`--open`), open it immediately.
         ShellModel::sync_sheet_window(&model, cx);
 
-        // Subscribe to live `hyprlume-comp` EventStream when not in `--demo` mode.
+        // Background 1s OSD auto-expiry + 15s live clock/telemetry refresh ticker.
+        {
+            let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                let mut count: u64 = 0;
+                loop {
+                    interval.tick().await;
+                    count = count.wrapping_add(1);
+                    if tick_tx.send(count).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let tick_model = model.clone();
+            cx.spawn(async move |cx| {
+                while let Some(tick) = tick_rx.recv().await {
+                    let _ = cx.update(|cx| {
+                        tick_model.update(cx, |m, cx| {
+                            let mut changed = false;
+                            if let Some(osd) = &m.state.osd {
+                                if !osd.is_visible(Instant::now()) {
+                                    m.state.osd = None;
+                                    changed = true;
+                                }
+                            }
+                            if tick % 15 == 0 {
+                                m.state.refresh_live_telemetry();
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
+        }
+
+        // Hydrate initial snapshot and subscribe to live `hyprlume-comp` EventStream.
         if !demo {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(async move {
                 if let Ok(client) = CompClient::from_env() {
+                    if let Ok(val) = client.send(&CompRequest::Workspaces).await {
+                        if let Some(list) = val.get("Workspaces") {
+                            if let Ok(workspaces) = serde_json::from_value(list.clone()) {
+                                let _ = tx.send(CompEvent::WorkspacesChanged { workspaces });
+                            }
+                        }
+                    }
+                    if let Ok(val) = client.send(&CompRequest::Windows).await {
+                        if let Some(list) = val.get("Windows") {
+                            if let Ok(windows) = serde_json::from_value(list.clone()) {
+                                let _ = tx.send(CompEvent::WindowsChanged { windows });
+                            }
+                        }
+                    }
                     if let Ok(mut events) = client.subscribe().await {
                         while let Some(event) = events.recv().await {
                             if tx.send(event).is_err() {

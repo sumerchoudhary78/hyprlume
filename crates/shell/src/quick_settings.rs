@@ -1,6 +1,6 @@
 //! Quick Settings state and control tiles for `hyprlume-shell`.
 
-#![cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+#![allow(dead_code)]
 
 use hyprlume_services::audio::AudioState;
 

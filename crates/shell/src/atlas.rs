@@ -5,7 +5,7 @@
 //! windows. `AtlasState` projects those columns into normalized `[0.0..1.0]`
 //! rectangles for miniature workspace maps and handles keyboard navigation.
 
-#![cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+#![allow(dead_code)]
 
 use hyprlume_comp_client::{CompState, Window, Workspace};
 
