@@ -1,5 +1,0 @@
-[Desktop Entry]
-Name=Hyprlume session services
-Exec=/usr/bin/hyprlume-session --services
-NoDisplay=true
-Type=Application
