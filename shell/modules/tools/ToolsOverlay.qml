@@ -18,7 +18,7 @@ Item {
     focus: true
     Component.onCompleted: forceActiveFocus()
     Keys.onEscapePressed: close()
-    Rectangle {anchors.fill: parent; color:"#98050b18"; MouseArea {anchors.fill:parent; onClicked:root.close()}}
+    Rectangle {anchors.fill: parent; color:Theme.scrim; MouseArea {anchors.fill:parent; onClicked:root.close()}}
     GlassSurface {
         transform: PanelEntrance { reducedEffects: root.reducedEffects }
         anchors.centerIn: parent; width:Math.min(680,parent.width-32); height:Math.min(650,parent.height-32)
@@ -27,10 +27,10 @@ Item {
         ColumnLayout {
             anchors.fill:parent; anchors.margins:22; spacing:15
             RowLayout {
-                Layout.fillWidth:true
-                Icon {name:"layers"; color:Theme.cyan; size:24}
-                Text {Layout.fillWidth:true; text:root.clipboardMode ? "Your clipboard" : "Capture a moment"; color:Theme.ink; font.family:Theme.fontSans; font.pixelSize:24}
-                IconTile {objectName:"closeTools"; iconName:"close"; size:30; onClicked:root.close()}
+                Layout.fillWidth:true; spacing:10
+                Icon {name:"layers"; color:Theme.atlasCopper; size:22}
+                Text {Layout.fillWidth:true; text:root.clipboardMode ? "Your clipboard" : "Capture a moment"; color:Theme.atlasPaper; font.family:Theme.fontAtlas; font.pixelSize:Theme.px(32); font.weight:Font.Normal}
+                IconTile {objectName:"closeTools"; iconName:"close"; quiet:true; size:32; onClicked:root.close()}
             }
             RowLayout {
                 GlassButton {objectName:"toolsClipboard"; text:"Clipboard"; primary:root.clipboardMode; onClicked:root.backend.send({op:"panel",panel:"clipboard",open:true})}
@@ -56,7 +56,7 @@ Item {
                 delegate:Rectangle {
                     required property var modelData
                     required property int index
-                    width:history.width; height:90; radius:15; color:"#5014263d"; border.color:Theme.rim
+                    width:history.width; height:90; radius:Theme.radiusTile; color:Theme.card; border.width:1; border.color:Theme.rim
                     RowLayout {
                         anchors.fill:parent; anchors.margins:12; spacing:12
                         Text {Layout.fillWidth:true; Layout.fillHeight:true; verticalAlignment:Text.AlignVCenter; text:modelData.preview; textFormat:Text.PlainText; wrapMode:Text.Wrap; maximumLineCount:3; elide:Text.ElideRight; color:Theme.ink; font.family:Theme.fontSans; font.pixelSize:13}
@@ -69,11 +69,11 @@ Item {
             ColumnLayout {
                 visible:!root.clipboardMode; Layout.fillWidth:true; Layout.fillHeight:true; spacing:16
                 Rectangle {
-                    Layout.fillWidth:true; Layout.preferredHeight:120; radius:20; color:root.capture.recording ? "#502b182a" : "#5013263e"; border.color:root.capture.recording ? Theme.amber : Theme.rim
+                    Layout.fillWidth:true; Layout.preferredHeight:120; radius:Theme.radiusCard; color:root.capture.recording ? Theme.copperTint : Theme.card; border.width:1; border.color:root.capture.recording ? Theme.atlasCopper : Theme.rim
                     ColumnLayout {
                         anchors.centerIn:parent; spacing:10
-                        Icon {Layout.alignment:Qt.AlignHCenter; name:root.capture.recording ? "chart" : "expand"; color:root.capture.recording ? Theme.amber : Theme.cyan; size:30}
-                        Text {text:root.capture.recording ? "Recording your screen" : "Ready when you are"; color:Theme.ink; font.family:Theme.fontSans; font.pixelSize:18}
+                        Icon {Layout.alignment:Qt.AlignHCenter; name:root.capture.recording ? "chart" : "expand"; color:root.capture.recording ? Theme.rose : Theme.atlasCopper; size:30}
+                        Text {text:root.capture.recording ? "Recording your screen" : "Ready when you are"; color:Theme.atlasPaper; font.family:Theme.fontSans; font.pixelSize:18; font.weight:Font.DemiBold}
                     }
                 }
                 RowLayout {

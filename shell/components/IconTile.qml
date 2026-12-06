@@ -10,7 +10,7 @@ T.Button {
     property string glyph: ""
     property bool active: false
     property bool quiet: false
-    property color accent: Theme.cyan
+    property color accent: Theme.atlasCopper
     property int size: Theme.px(42)
     property int iconSize: Theme.px(19)
     property string tooltip: ""
@@ -29,11 +29,17 @@ T.Button {
 
     background: Rectangle {
         radius: Theme.px(9)
-        color: root.down ? Theme.pressed : root.hovered ? Theme.hover : root.active ? Theme.selection
+        color: root.down ? Theme.pressed
+            : root.hovered ? (root.quiet ? Theme.hover : Theme.controlHover)
+            : root.active ? Theme.copperTint
             : root.quiet ? "transparent" : Theme.control
         border.width: root.visualFocus ? 2 : 1
-        border.color: root.visualFocus ? Theme.focusRing : root.active ? Theme.rimStrong
-            : root.quiet ? "transparent" : Theme.rim
+        border.color: root.visualFocus ? Theme.focusRing
+            : root.active ? Theme.rimStrong
+            : root.quiet ? (root.hovered ? Theme.rim : "transparent")
+            : root.hovered ? Theme.rimHighlight : Theme.rim
+
+        Behavior on color { ColorAnimation { duration: Theme.motionFast } }
     }
 
     contentItem: Item {

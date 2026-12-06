@@ -27,11 +27,11 @@ GlassSurface {
         enabled: !root.snapshot.prompt
         RowLayout {
             Layout.fillWidth: true; Layout.minimumWidth: root.width - 40
-            Icon { name: "power"; size: 23; color: Theme.cyan }
+            Icon { name: "power"; size: 22; color: Theme.atlasCopper }
             ColumnLayout {
-                Layout.fillWidth: true; spacing: 2
-                Text { text: "Power & session"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 23; font.weight: Font.DemiBold }
-                Text { text: "Energy for your next orbit."; color: Theme.inkDim; font.family: Theme.fontSans; font.pixelSize: 10 }
+                Layout.fillWidth: true; spacing: 1
+                Text { text: "Power & session"; color: Theme.atlasPaper; font.family: Theme.fontAtlas; font.pixelSize: Theme.px(32); font.weight: Font.Normal }
+                Text { text: "Energy, display brightness, and session controls."; color: Theme.inkDim; font.family: Theme.fontSans; font.pixelSize: 11 }
             }
             IconTile { objectName: "refreshPower"; iconName: "refresh"; size: 28; enabled: !root.snapshot.busy; Accessible.name: "Refresh power state"; onClicked: root.send({action:"refresh"}) }
             IconTile { objectName: "closePower"; iconName: "close"; size: 28; Accessible.name: "Close power and session"; onClicked: root.close() }
@@ -51,7 +51,7 @@ GlassSurface {
                 BatteryCard { Layout.fillWidth: true; battery: root.snapshot.battery; reducedEffects: root.reducedEffects }
                 Rectangle {
                     Layout.fillWidth:true; implicitHeight:idleContent.implicitHeight+24
-                    radius:16; color:"#38182740"; border.color:Theme.rim
+                    radius:Theme.radiusCard; color:Theme.card; border.width:1; border.color:Theme.rim
                     ColumnLayout {
                         id:idleContent; anchors.fill:parent; anchors.margins:12; spacing:8
                         RowLayout {
@@ -73,7 +73,7 @@ GlassSurface {
                 }
                 Rectangle {
                     Layout.fillWidth: true; implicitHeight: profilesContent.implicitHeight + 30
-                    radius: 18; color: "#38182740"; border.width: 1; border.color: Theme.rim
+                    radius: Theme.radiusCard; color: Theme.card; border.width: 1; border.color: Theme.rim
                     ColumnLayout {
                         id: profilesContent
                         anchors.fill: parent; anchors.margins: 15; spacing: 12

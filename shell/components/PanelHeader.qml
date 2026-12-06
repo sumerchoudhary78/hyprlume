@@ -9,12 +9,13 @@ Item {
 
     property string title: ""
     property string iconName: ""
-    property color accent: Theme.cyan
+    property color accent: Theme.atlasCopper
+    property bool editorial: false
     property real spacing: Theme.px(9)
 
     default property alias trailing: trailingRow.data
 
-    implicitHeight: Math.max(row.implicitHeight, Theme.px(20))
+    implicitHeight: Math.max(row.implicitHeight, Theme.px(editorial ? 32 : 22))
 
     RowLayout {
         id: row
@@ -25,17 +26,17 @@ Item {
             visible: root.iconName.length > 0
             name: root.iconName
             color: root.accent
-            size: Theme.px(16)
+            size: Theme.px(root.editorial ? 20 : 16)
         }
 
         Text {
             Layout.fillWidth: true
             text: root.title
             textFormat: Text.PlainText
-            color: Theme.ink
-            font.family: Theme.fontSans
-            font.pixelSize: Theme.fontLabel
-            font.weight: Font.DemiBold
+            color: root.editorial ? Theme.atlasPaper : Theme.ink
+            font.family: root.editorial ? Theme.fontAtlas : Theme.fontSans
+            font.pixelSize: root.editorial ? Theme.px(30) : Theme.fontLabel
+            font.weight: root.editorial ? Font.Normal : Font.DemiBold
             elide: Text.ElideRight
             Accessible.role: Accessible.Heading
         }

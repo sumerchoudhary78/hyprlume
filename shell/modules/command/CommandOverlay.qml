@@ -8,7 +8,7 @@ Item {
     property bool reducedEffects: false
     Rectangle {
         anchors.fill: parent
-        color: "#a0040a0f"
+        color: Theme.scrim
         MouseArea { anchors.fill: parent; onClicked: root.backend.send({op:"toggle"}) }
     }
     CommandPanel {

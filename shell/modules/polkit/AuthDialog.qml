@@ -12,7 +12,7 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
-        color: "#b0081020"
+        color: Theme.scrimDeep
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
     }
 
@@ -21,8 +21,8 @@ FocusScope {
         width: Math.min(520, parent.width - 28)
         height: Math.min(content.implicitHeight + 44, parent.height - 28)
         radius: Theme.radiusPanel
-        tintTop: "#f5223451"
-        tint: "#fa0a1529"
+        tintTop: Theme.glassTop
+        tint: Theme.glassDeep
 
         ScrollView {
             id: scroll
@@ -39,13 +39,13 @@ FocusScope {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 12
-                    Icon { name: "lock"; size: 25; color: Theme.amber }
+                    Icon { name: "lock"; size: 22; color: Theme.atlasCopper }
                     Text {
                         Layout.fillWidth: true
                         text: "System authentication"
-                        color: Theme.ink
-                        font.family: Theme.fontSans
-                        font.pixelSize: 22
+                        color: Theme.atlasPaper
+                        font.family: Theme.fontAtlas
+                        font.pixelSize: Theme.px(32)
                     }
                 }
                 Text {
@@ -112,9 +112,10 @@ FocusScope {
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 42
-                            radius: 12
-                            color: "#b0071020"
-                            border.color: input.activeFocus ? Theme.cyan : Theme.rim
+                            radius: Theme.radiusTile
+                            color: Theme.field
+                            border.width: input.activeFocus ? 2 : 1
+                            border.color: input.activeFocus ? Theme.focusRing : Theme.rim
                             TextInput {
                                 id: input
                                 objectName: "polkitResponse"

@@ -15,9 +15,9 @@ Button {
     Keys.onReturnPressed: event => { if (!event.isAutoRepeat && root.enabled) root.clicked(); }
     Keys.onEnterPressed: event => { if (!event.isAutoRepeat && root.enabled) root.clicked(); }
     background: Rectangle {
-        anchors.fill: parent; radius: 12
-        color: root.hovered || root.activeFocus ? "#503b5a7b" : "#24192a43"
-        border.width: root.activeFocus ? 1 : 0; border.color: Theme.cyan
+        anchors.fill: parent; radius: Theme.px(10)
+        color: root.hovered || root.activeFocus ? Theme.cardHover : Theme.card
+        border.width: root.activeFocus ? 1 : 0; border.color: Theme.focusRing
         visible: !root.entry.isSeparator
     }
     contentItem: Item {

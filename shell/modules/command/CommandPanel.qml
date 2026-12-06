@@ -35,6 +35,7 @@ FocusScope {
 
             PanelHeader {
                 Layout.fillWidth: true
+                editorial: true
                 title: commandState.review ? "Review command" : "Command"
                 iconName: "utilities-terminal"
 

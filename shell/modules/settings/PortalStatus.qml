@@ -92,8 +92,9 @@ ColumnLayout {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 190
                 implicitHeight: 42
-                radius: 13
-                color: "#50304862"
+                radius: Theme.radiusTile
+                color: Theme.card
+                border.width: 1
                 border.color: Theme.rim
                 RowLayout {
                     anchors.fill: parent

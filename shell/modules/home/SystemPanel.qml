@@ -25,46 +25,61 @@ ColumnLayout {
 
     RowLayout {
         Layout.fillWidth: true
-        spacing: Theme.px(13)
+        spacing: Theme.px(10)
 
         Repeater {
             model: ["CPU", "Memory", "GPU"]
-            delegate: ColumnLayout {
+            delegate: Rectangle {
                 id: metric
                 required property string modelData
                 required property int index
                 readonly property int value: index === 0 ? root.metrics.cpu : index === 1 ? root.metrics.mem
                     : root.metrics.gpuAvailable ? root.metrics.gpu : -1
+                readonly property color barColor: value >= 85 ? Theme.rose : index === 0 ? Theme.atlasCopper : Theme.cyan
                 Layout.fillWidth: true
                 Layout.preferredWidth: 1
-                spacing: Theme.px(4)
+                implicitHeight: Theme.px(74)
+                radius: Theme.radiusTile
+                color: Theme.card
+                border.width: 1
+                border.color: Theme.rim
 
-                Text {
-                    text: metric.modelData
-                    color: Theme.inkDim
-                    font.family: Theme.fontSans
-                    font.pixelSize: Theme.fontCaption
-                }
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: Theme.px(11)
+                    spacing: Theme.px(5)
 
-                Text {
-                    text: metric.value >= 0 ? metric.value + "%" : "—"
-                    color: Theme.ink
-                    font.family: Theme.fontSans
-                    font.pixelSize: Theme.px(22)
-                    font.weight: Font.DemiBold
-                    Accessible.name: metric.modelData + (metric.value >= 0 ? ", " + text : " unavailable")
-                }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            Layout.fillWidth: true
+                            text: metric.modelData
+                            color: Theme.inkDim
+                            font.family: Theme.fontMono
+                            font.pixelSize: Theme.px(11)
+                            font.letterSpacing: Theme.px(0.6)
+                        }
+                        Text {
+                            text: metric.value >= 0 ? metric.value + "%" : "—"
+                            color: Theme.atlasPaper
+                            font.family: Theme.fontMono
+                            font.pixelSize: Theme.px(18)
+                            font.weight: Font.DemiBold
+                            Accessible.name: metric.modelData + (metric.value >= 0 ? ", " + text : " unavailable")
+                        }
+                    }
 
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: Theme.px(3)
-                    radius: height / 2
-                    color: Theme.divider
                     Rectangle {
-                        height: parent.height
-                        width: parent.width * Math.max(0, Math.min(metric.value, 100)) / 100
+                        Layout.fillWidth: true
+                        implicitHeight: Theme.px(4)
                         radius: height / 2
-                        color: Theme.cyan
+                        color: Theme.field
+                        Rectangle {
+                            height: parent.height
+                            width: parent.width * Math.max(0, Math.min(metric.value, 100)) / 100
+                            radius: height / 2
+                            color: metric.barColor
+                        }
                     }
                 }
             }

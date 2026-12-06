@@ -28,10 +28,11 @@ T.Button {
             id: plot
             anchors { top: parent.top; left: parent.left; right: parent.right }
             height: card.plotHeight
-            radius: Theme.px(4)
-            color: Theme.highContrast ? "#0a1012" : card.current ? "#132923" : "#142528"
+            radius: Theme.px(7)
+            color: Theme.highContrast ? "#0a1012" : card.current ? "#132a25" : "#122325"
             border.width: card.visualFocus || card.current ? 2 : 1
-            border.color: card.visualFocus ? Theme.focusRing : card.current ? Theme.atlasCopper : card.hovered ? Theme.atlasPaper : "#66807c"
+            border.color: card.visualFocus ? Theme.focusRing : card.current ? Theme.atlasCopper : card.hovered ? Theme.atlasPaper : Theme.rim
+            Behavior on border.color { ColorAnimation { duration: Theme.motionFast } }
             Canvas {
                 anchors.fill: parent; anchors.margins: 3
                 onPaint: {

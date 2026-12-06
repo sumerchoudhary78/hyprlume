@@ -10,8 +10,8 @@ Button {
     implicitHeight: 31
     opacity: enabled ? 1 : 0.42
     background: Rectangle {
-        radius: 10; color: control.hovered ? "#60354b69" : "#4616263e"
-        border.width: 1; border.color: control.activeFocus ? Theme.cyan : Theme.rim
+        radius: Theme.px(9); color: control.hovered ? Theme.controlHover : Theme.control
+        border.width: 1; border.color: control.activeFocus ? Theme.focusRing : control.hovered ? Theme.rimHighlight : Theme.rim
     }
     contentItem: Text {
         text: control.text; textFormat: Text.PlainText

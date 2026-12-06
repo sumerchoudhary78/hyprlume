@@ -20,20 +20,20 @@ Rectangle {
     }
     onPromptChanged: updatePrompt()
     Component.onCompleted: { ready = true; updatePrompt(); }
-    radius: 18; color: "#f0101c36"; border.width: 1; border.color: Theme.violet
+    radius: Theme.radiusCard; color: Theme.glassDeep; border.width: 1; border.color: Theme.rimStrong
     implicitHeight: content.implicitHeight + 28
     ColumnLayout {
         id: content
-        anchors.fill: parent; anchors.margins: 14; spacing: 9
+        anchors.fill: parent; anchors.margins: 16; spacing: 10
         Text {
             text: root.prompt.kind === "confirm" ? "Does this code match your device?" : root.prompt.kind === "display" ? "Enter this code on your Bluetooth device" : root.inputNeeded ? "Enter the device's pairing code" : "Allow this device to connect?"
-            color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
+            color: Theme.atlasPaper; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
         }
         Text { text: root.prompt.address; textFormat: Text.PlainText; color: Theme.inkFaint; font.family: Theme.fontMono; font.pixelSize: 10 }
         Text {
             visible: root.prompt.code.length > 0
             text: root.prompt.code; textFormat: Text.PlainText
-            color: Theme.cyan; font.family: Theme.fontMono; font.pixelSize: 29; font.letterSpacing: 6
+            color: Theme.atlasCopper; font.family: Theme.fontMono; font.pixelSize: 29; font.letterSpacing: 6
         }
         Rectangle {
             Layout.fillWidth: true; implicitHeight: 38; visible: root.inputNeeded

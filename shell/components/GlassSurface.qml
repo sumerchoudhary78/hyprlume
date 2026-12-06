@@ -18,7 +18,24 @@ Item {
         border.color: Theme.rim
         gradient: Gradient {
             GradientStop { position: 0; color: Theme.highContrast ? Theme.glassTop : root.tintTop }
+            GradientStop { position: 0.42; color: Theme.highContrast ? Theme.glass : Qt.tint(root.tint, Qt.rgba(root.tintTop.r, root.tintTop.g, root.tintTop.b, 0.35)) }
             GradientStop { position: 1; color: Theme.highContrast ? Theme.glassDeep : root.tint }
+        }
+    }
+
+    // Subtle specular sheen along the upper glass edge.
+    Rectangle {
+        visible: !Theme.highContrast && !root.reducedEffects && root.width > root.radius * 2 + 4
+        x: root.radius
+        y: 1
+        width: Math.max(0, root.width - root.radius * 2)
+        height: 1
+        gradient: Gradient {
+            orientation: Gradient.Horizontal
+            GradientStop { position: 0.0; color: "transparent" }
+            GradientStop { position: 0.22; color: Theme.rimHighlight }
+            GradientStop { position: 0.78; color: Theme.rimHighlight }
+            GradientStop { position: 1.0; color: "transparent" }
         }
     }
 
@@ -46,16 +63,16 @@ Item {
 
             ShaderEffect {
                 anchors.fill: parent
-                opacity: 0.28
+                opacity: 0.40
                 property var backdropTexture: capture
                 property vector2d surfaceSize: Qt.vector2d(width, height)
                 property real cornerRadius: root.radius
                 property real refraction: root.refraction
                 property color tintColor: root.tint
                 property color upperTint: root.tintTop
-                property color accentA: Theme.cyan
-                property color accentB: Theme.inkFaint
-                property vector2d lightPosition: Qt.vector2d(0.18, 0.08)
+                property color accentA: Theme.atlasCopper
+                property color accentB: Theme.cyan
+                property vector2d lightPosition: Qt.vector2d(0.20, 0.08)
                 property real hoverAmount: 0
                 property real hasBackdrop: 1
                 fragmentShader: "../assets/shaders/liquid-glass.frag.qsb"

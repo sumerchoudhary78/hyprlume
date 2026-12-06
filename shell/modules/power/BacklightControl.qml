@@ -9,7 +9,7 @@ Rectangle {
     required property var light
     required property int lightIndex
     property bool pending: false
-    implicitHeight: 88; radius: 15; color: "#38152236"; border.width: 1; border.color: Theme.rim
+    implicitHeight: 88; radius: Theme.radiusTile; color: Theme.card; border.width: 1; border.color: Theme.rim
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 12; spacing: 2
         RowLayout {

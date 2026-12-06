@@ -20,8 +20,9 @@ Rectangle {
     readonly property real spanY: Math.max(1, ...rectangles.map(rect => rect.y + rect.height)) - minimumY
     readonly property real zoom: Math.max(0, Math.min((width-26)/spanX, (height-24)/spanY))
 
-    radius: 13
-    color: "#90102034"
+    radius: Theme.radiusCard
+    color: Theme.field
+    border.width: 1
     border.color: Theme.rim
     clip: true
     Repeater {
@@ -33,8 +34,9 @@ Rectangle {
             width: Math.max(12, modelData.width*root.zoom)
             height: Math.max(10, modelData.height*root.zoom)
             radius: 6
-            color: modelData.name === root.selected ? "#6065c8e0" : "#60486587"
-            border.color: modelData.name === root.selected ? Theme.cyan : Theme.rimStrong
+            color: modelData.name === root.selected ? Theme.copperTint : Theme.card
+            border.width: modelData.name === root.selected ? 2 : 1
+            border.color: modelData.name === root.selected ? Theme.atlasCopper : Theme.rim
             Text {
                 anchors.centerIn: parent
                 width: parent.width - 4

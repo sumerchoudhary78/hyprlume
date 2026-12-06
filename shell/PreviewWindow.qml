@@ -26,7 +26,7 @@ FloatingWindow {
     visible: true
     implicitWidth: 1440
     implicitHeight: 810
-    color: "#030914"
+    color: "#081213"
     DesktopPreview {
         anchors.fill: parent
         backend: window.backend; workspaces: window.workspaces; metrics: window.metrics; clock: window.clock; shellState: window.shellState

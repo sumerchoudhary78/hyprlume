@@ -53,7 +53,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: "#98050b18"
+        color: Theme.scrim
         MouseArea { anchors.fill: parent; onClicked: root.close() }
     }
 
@@ -72,11 +72,11 @@ Item {
             spacing: 14
 
             RowLayout {
-                Layout.fillWidth: true
-                Icon { name: "drive"; color: Theme.cyan; size: 24 }
-                Text { Layout.fillWidth: true; text: "Removable drives"; color: Theme.ink; font.pixelSize: 24; font.family: Theme.fontSans }
+                Layout.fillWidth: true; spacing: 10
+                Icon { name: "drive"; color: Theme.atlasCopper; size: 22 }
+                Text { Layout.fillWidth: true; text: "Removable drives"; color: Theme.atlasPaper; font.pixelSize: Theme.px(32); font.family: Theme.fontAtlas }
                 GlassButton { text: "Refresh"; compact: true; enabled: !root.pending && !root.status.busy && !root.review; onClicked: root.send({action: "refresh"}) }
-                IconTile { objectName: "closeStorage"; iconName: "close"; size: 30; onClicked: root.close() }
+                IconTile { objectName: "closeStorage"; iconName: "close"; quiet: true; size: 32; onClicked: root.close() }
             }
             Text {
                 Layout.fillWidth: true
@@ -199,7 +199,7 @@ Item {
                     maximumLength: 256
                     selectByMouse: false
                     color: Theme.ink
-                    background: Rectangle { radius: 10; color: "#92102136"; border.color: passphrase.activeFocus ? Theme.cyan : Theme.rim }
+                    background: Rectangle { radius: Theme.radiusTile; color: Theme.field; border.width: passphrase.activeFocus ? 2 : 1; border.color: passphrase.activeFocus ? Theme.focusRing : Theme.rim }
                     onAccepted: if (length) root.submitReview()
                 }
                 RowLayout {

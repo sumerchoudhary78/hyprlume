@@ -14,16 +14,16 @@ Item {
     focus: true
     Keys.onEscapePressed: root.cancel()
     Component.onCompleted: { tick(); forceActiveFocus(); }
-    Rectangle { anchors.fill: parent; radius: Theme.radiusPanel; color: "#c9050c1c"; MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons } }
+    Rectangle { anchors.fill: parent; radius: Theme.radiusPanel; color: Theme.scrimDeep; MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons } }
     GlassSurface {
         anchors.centerIn: parent; width: parent.width - 32
         height: Math.min(parent.height - 32, content.implicitHeight + 40)
-        radius: 22
+        radius: Theme.radiusPanel
         ColumnLayout {
             id: content
             anchors.fill: parent; anchors.margins: 20; spacing: 15
-            Icon { name: "power"; size: 27; color: Theme.amber }
-            Text { Layout.fillWidth: true; text: root.label + "?"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 24; font.weight: Font.DemiBold }
+            Icon { name: "power"; size: 27; color: Theme.atlasCopper }
+            Text { Layout.fillWidth: true; text: root.label + "?"; color: Theme.atlasPaper; font.family: Theme.fontAtlas; font.pixelSize: Theme.px(32); font.weight: Font.Normal }
             Text {
                 Layout.fillWidth: true; wrapMode: Text.Wrap
                 text: !root.prompt ? "" : root.prompt.kind === "suspend" ? "Lock the screen, then put the computer to sleep? Sleep is cancelled if the compositor cannot confirm the lock."

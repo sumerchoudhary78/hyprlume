@@ -41,7 +41,7 @@ Item {
     focus:true
     Keys.onEscapePressed:close()
     Component.onCompleted:{accept(backend.settings);forceActiveFocus();}
-    Rectangle {anchors.fill:parent; color:"#98050b18"; MouseArea {anchors.fill:parent; onClicked:root.close()}}
+    Rectangle {anchors.fill:parent; color:Theme.scrim; MouseArea {anchors.fill:parent; onClicked:root.close()}}
     GlassSurface {
         transform: PanelEntrance { reducedEffects: root.reducedEffects }
         anchors.centerIn:parent; width:Math.min(790,parent.width-32); height:Math.min(730,parent.height-32)
@@ -50,10 +50,10 @@ Item {
         ColumnLayout {
             anchors.fill:parent; anchors.margins:22; spacing:14
             RowLayout {
-                Layout.fillWidth:true
-                Icon {name:"preferences-system"; size:24; color:Theme.cyan}
-                Text {Layout.fillWidth:true; text:"Make it yours"; color:Theme.ink; font.family:Theme.fontSans; font.pixelSize:24}
-                IconTile {objectName:"closeSettings"; iconName:"close"; size:30; onClicked:root.close()}
+                Layout.fillWidth:true; spacing:10
+                Icon {name:"preferences-system"; size:22; color:Theme.atlasCopper}
+                Text {Layout.fillWidth:true; text:"Settings"; color:Theme.atlasPaper; font.family:Theme.fontAtlas; font.pixelSize:Theme.px(32); font.weight:Font.Normal}
+                IconTile {objectName:"closeSettings"; iconName:"close"; quiet:true; size:32; onClicked:root.close()}
             }
             Flow {
                 Layout.fillWidth: true
@@ -102,7 +102,7 @@ Item {
                         SettingsField {Layout.fillWidth:true; controlName:"settingsKeyTools"; label:"Clipboard / capture"; value:root.draft.preferences.shortcuts.tools; limit:48; onEdited:value=>root.edit("shortcuts","tools",value)}
                         SettingsField {Layout.fillWidth:true; controlName:"settingsKeyLock"; label:"Session lock"; value:root.draft.preferences.shortcuts.lock; limit:48; onEdited:value=>root.edit("shortcuts","lock",value)}
                         RowLayout {GlassButton {text:"Lua"; compact:true; primary:root.lua; onClicked:root.lua=true} GlassButton {text:"hyprlang"; compact:true; primary:!root.lua; onClicked:root.lua=false}}
-                        TextArea {Layout.fillWidth:true; Layout.preferredHeight:180; readOnly:true; selectByMouse:true; text:root.lua ? root.backend.settings.lua : root.backend.settings.hyprlang; wrapMode:TextEdit.WrapAnywhere; color:Theme.cyan; font.family:Theme.fontMono; font.pixelSize:11; background:Rectangle {radius:12; color:"#90102034"; border.color:Theme.rim}}
+                        TextArea {Layout.fillWidth:true; Layout.preferredHeight:180; readOnly:true; selectByMouse:true; text:root.lua ? root.backend.settings.lua : root.backend.settings.hyprlang; wrapMode:TextEdit.WrapAnywhere; color:Theme.cyan; font.family:Theme.fontMono; font.pixelSize:11; background:Rectangle {radius:Theme.radiusTile; color:Theme.field; border.width:1; border.color:Theme.rim}}
                     }
                     ColumnLayout {
                         visible:root.tab===3; Layout.fillWidth:true; spacing:22

@@ -18,13 +18,13 @@ GlassSurface {
         RowLayout {
             Layout.fillWidth: true
             Layout.minimumWidth: root.width - 40
-            Icon { name: "audio-volume-high"; size: 23; color: Theme.cyan }
+            Icon { name: "audio-volume-high"; size: 22; color: Theme.atlasCopper }
             ColumnLayout {
-                Layout.fillWidth: true; spacing: 2
-                Text { text: "Sound & media"; font.family: Theme.fontSans; font.pixelSize: 23; font.weight: Font.DemiBold; color: Theme.ink }
-                Text { text: "Your devices. Your atmosphere."; font.family: Theme.fontSans; font.pixelSize: 10; color: Theme.inkDim }
+                Layout.fillWidth: true; spacing: 1
+                Text { text: "Sound & media"; font.family: Theme.fontAtlas; font.pixelSize: Theme.px(32); font.weight: Font.Normal; color: Theme.atlasPaper }
+                Text { text: "PipeWire devices and active media playback."; font.family: Theme.fontSans; font.pixelSize: 11; color: Theme.inkDim }
             }
-            IconTile { objectName: "closeAudio"; iconName: "close"; size: 30; Accessible.name: "Close sound and media"; onClicked: root.close() }
+            IconTile { objectName: "closeAudio"; iconName: "close"; quiet: true; size: 32; Accessible.name: "Close sound and media"; onClicked: root.close() }
         }
         ScrollView {
             id: scroll
