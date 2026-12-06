@@ -1,0 +1,275 @@
+//! Phase 1 reactive shell state: Top Bar, App Launcher / Window Switcher, and System Feedback OSD.
+
+#![cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+
+use hyprlume_comp_client::{CompState, Window};
+use hyprlume_services::{audio::AudioState, desktop::AppEntry};
+use hyprlume_ui::CalderaTheme;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherMode {
+    Apps,
+    Windows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherItem {
+    App {
+        id: String,
+        title: String,
+        subtitle: String,
+        icon: Option<String>,
+    },
+    Window {
+        id: u64,
+        title: String,
+        subtitle: String,
+        workspace_id: Option<u64>,
+    },
+}
+
+impl LauncherItem {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::App { title, .. } | Self::Window { title, .. } => title,
+        }
+    }
+
+    pub fn subtitle(&self) -> &str {
+        match self {
+            Self::App { subtitle, .. } | Self::Window { subtitle, .. } => subtitle,
+        }
+    }
+}
+
+/// Keyboard-driven App Launcher & Window Switcher state.
+#[derive(Debug, Clone)]
+pub struct LauncherState {
+    pub open: bool,
+    pub mode: LauncherMode,
+    pub query: String,
+    pub selected: usize,
+    pub apps: Vec<AppEntry>,
+}
+
+impl LauncherState {
+    pub fn new(apps: Vec<AppEntry>) -> Self {
+        Self {
+            open: false,
+            mode: LauncherMode::Apps,
+            query: String::new(),
+            selected: 0,
+            apps,
+        }
+    }
+
+    pub fn open_mode(&mut self, mode: LauncherMode) {
+        self.open = true;
+        self.mode = mode;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+        self.selected = 0;
+    }
+
+    pub fn results(&self, comp: &CompState) -> Vec<LauncherItem> {
+        match self.mode {
+            LauncherMode::Apps => {
+                let mut scored: Vec<(u32, &AppEntry)> = self
+                    .apps
+                    .iter()
+                    .filter_map(|app| app.match_score(&self.query).map(|score| (score, app)))
+                    .collect();
+                scored.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| {
+                        a.1.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.1.name.to_ascii_lowercase())
+                    })
+                });
+                scored
+                    .into_iter()
+                    .take(24)
+                    .map(|(_, app)| LauncherItem::App {
+                        id: app.id.clone(),
+                        title: app.name.clone(),
+                        subtitle: app.subtitle().to_owned(),
+                        icon: app.icon.clone(),
+                    })
+                    .collect()
+            }
+            LauncherMode::Windows => {
+                let q = self.query.trim().to_ascii_lowercase();
+                let mut matches: Vec<&Window> = comp
+                    .windows
+                    .iter()
+                    .filter(|win| {
+                        q.is_empty()
+                            || win.display_title().to_ascii_lowercase().contains(&q)
+                            || win.display_app().to_ascii_lowercase().contains(&q)
+                    })
+                    .collect();
+                matches.sort_by_key(|win| (!win.is_focused, win.workspace_id.unwrap_or(u64::MAX)));
+                matches
+                    .into_iter()
+                    .take(24)
+                    .map(|win| LauncherItem::Window {
+                        id: win.id,
+                        title: win.display_title().to_owned(),
+                        subtitle: win.display_app().to_owned(),
+                        workspace_id: win.workspace_id,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize, total: usize) {
+        if total == 0 {
+            self.selected = 0;
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, (total - 1) as isize);
+        self.selected = next as usize;
+    }
+
+    pub fn selected_item(&self, comp: &CompState) -> Option<LauncherItem> {
+        let items = self.results(comp);
+        items.get(self.selected).cloned()
+    }
+}
+
+/// System feedback OSD pill (volume, brightness, mute, media).
+#[derive(Debug, Clone)]
+pub struct OsdFeedback {
+    pub title: String,
+    pub detail: String,
+    pub icon: String,
+    pub percent: Option<u8>,
+    pub expires_at: Instant,
+}
+
+impl OsdFeedback {
+    pub fn show(
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        icon: impl Into<String>,
+        percent: Option<u8>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            detail: detail.into(),
+            icon: icon.into(),
+            percent: percent.map(|p| p.min(100)),
+            expires_at: Instant::now() + Duration::from_millis(1700),
+        }
+    }
+
+    pub fn is_visible(&self, now: Instant) -> bool {
+        now < self.expires_at
+    }
+}
+
+/// Top-level reactive state owned by `hyprlume-shell`.
+#[derive(Debug, Clone)]
+pub struct ShellState {
+    pub demo: bool,
+    pub theme: CalderaTheme,
+    pub comp: CompState,
+    pub audio: AudioState,
+    pub launcher: LauncherState,
+    pub osd: Option<OsdFeedback>,
+    pub unread_notifications: usize,
+    pub dnd: bool,
+    pub recording: bool,
+    pub clock_label: String,
+}
+
+impl ShellState {
+    pub fn new(demo: bool, theme: CalderaTheme, comp: CompState, apps: Vec<AppEntry>) -> Self {
+        let audio = if demo {
+            AudioState::sample()
+        } else {
+            AudioState::default()
+        };
+        Self {
+            demo,
+            theme,
+            comp,
+            audio,
+            launcher: LauncherState::new(apps),
+            osd: None,
+            unread_notifications: if demo { 2 } else { 0 },
+            dnd: false,
+            recording: false,
+            clock_label: "12:00".into(),
+        }
+    }
+
+    pub fn active_workspace_label(&self) -> String {
+        self.comp
+            .focused_workspace()
+            .map(|ws| ws.display_label())
+            .unwrap_or_else(|| "Workspace 1".into())
+    }
+
+    pub fn trigger_osd(&mut self, feedback: OsdFeedback) {
+        self.osd = Some(feedback);
+    }
+
+    pub fn active_osd(&self) -> Option<&OsdFeedback> {
+        let now = Instant::now();
+        self.osd.as_ref().filter(|osd| osd.is_visible(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyprlume_services::desktop::sample_apps;
+
+    #[test]
+    fn launcher_filters_and_navigates_apps_and_windows() {
+        let comp = CompState::sample();
+        let mut launcher = LauncherState::new(sample_apps());
+        launcher.open_mode(LauncherMode::Apps);
+
+        let all = launcher.results(&comp);
+        assert_eq!(all.len(), 4);
+
+        launcher.set_query("zed");
+        let filtered = launcher.results(&comp);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title(), "Zed");
+
+        launcher.open_mode(LauncherMode::Windows);
+        let windows = launcher.results(&comp);
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0].title(), "hyprlume — crates/shell");
+
+        launcher.move_selection(1, windows.len());
+        assert_eq!(launcher.selected, 1);
+        assert_eq!(
+            launcher.selected_item(&comp).unwrap().title(),
+            "cargo test --workspace"
+        );
+    }
+
+    #[test]
+    fn osd_clamps_percent_and_tracks_visibility() {
+        let osd = OsdFeedback::show("Volume", "Caldera Speakers", "volume", Some(140));
+        assert_eq!(osd.percent, Some(100));
+        assert!(osd.is_visible(Instant::now()));
+        assert!(!osd.is_visible(Instant::now() + Duration::from_secs(3)));
+    }
+}

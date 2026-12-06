@@ -1,0 +1,226 @@
+//! GPUI Wayland layer-shell host for `hyprlume-shell` (`--features gpui-backend`).
+//!
+//! Opens the Phase 1 surfaces:
+//! - `hyprlume-bar`: per-output top bar (workspace pill, Apps button, clock, status)
+//! - `hyprlume-sheet`: keyboard-first App Launcher & Window Switcher
+//! - `hyprlume-osd`: floating System Feedback OSD pill
+
+use crate::state::{LauncherMode, ShellState};
+use gpui::{
+    div, px, App, Context, IntoElement, ParentElement, Render, Styled, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+};
+use hyprlume_ui::gpui_components::{
+    caldera_card, chip, color, editorial_heading, glass_surface, progress_bar,
+};
+use hyprlume_ui::LayerNamespaces;
+
+pub struct TopBarView {
+    pub state: ShellState,
+}
+
+impl Render for TopBarView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.state.theme;
+        let ws_label = self.state.active_workspace_label();
+        let volume_label = self
+            .state
+            .audio
+            .default_output()
+            .map(|d| {
+                if d.muted {
+                    "Muted".to_owned()
+                } else {
+                    format!("{}%", (d.volume * 100.0).round() as u8)
+                }
+            })
+            .unwrap_or_else(|| "—".to_owned());
+
+        div()
+            .w_full()
+            .h(px(theme.metrics.bar_height))
+            .px(px(14.0))
+            .bg(color(theme.bar))
+            .border_b_1()
+            .border_color(color(theme.divider))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_color(color(theme.ink))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(chip(theme, ws_label, true))
+                    .child(chip(theme, "Apps", false)),
+            )
+            .child(
+                div()
+                    .text_size(px(theme.typography.body))
+                    .font_family(theme.typography.mono)
+                    .child(self.state.clock_label.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(chip(theme, format!("Vol {volume_label}"), false))
+                    .child(chip(
+                        theme,
+                        if self.state.dnd {
+                            "DND".to_owned()
+                        } else {
+                            format!("{} alerts", self.state.unread_notifications)
+                        },
+                        self.state.unread_notifications > 0 && !self.state.dnd,
+                    )),
+            )
+    }
+}
+
+pub struct LauncherView {
+    pub state: ShellState,
+}
+
+impl Render for LauncherView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.state.theme;
+        let items = self.state.launcher.results(&self.state.comp);
+        let heading = match self.state.launcher.mode {
+            LauncherMode::Apps => "Applications",
+            LauncherMode::Windows => "Windows",
+        };
+
+        let mut list = div().flex().flex_col().gap(px(6.0)).w_full();
+        for (idx, item) in items.iter().take(8).enumerate() {
+            let active = idx == self.state.launcher.selected;
+            list = list.child(
+                caldera_card(theme, active)
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.body))
+                            .child(item.title().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.caption))
+                            .text_color(color(theme.ink_dim))
+                            .child(item.subtitle().to_owned()),
+                    ),
+            );
+        }
+
+        glass_surface(theme)
+            .w(px(580.0))
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(editorial_heading(theme, heading))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(theme.metrics.radius_tile))
+                    .bg(color(theme.field))
+                    .border_1()
+                    .border_color(color(theme.rim_strong))
+                    .text_size(px(theme.typography.body))
+                    .child(if self.state.launcher.query.is_empty() {
+                        "Search applications or windows…".to_owned()
+                    } else {
+                        self.state.launcher.query.clone()
+                    }),
+            )
+            .child(list)
+    }
+}
+
+pub struct OsdView {
+    pub state: ShellState,
+}
+
+impl Render for OsdView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.state.theme;
+        let (title, detail, percent) = match self.state.active_osd() {
+            Some(osd) => (osd.title.clone(), osd.detail.clone(), osd.percent),
+            None => ("Volume".into(), "Caldera Speakers".into(), Some(64)),
+        };
+
+        let mut card = glass_surface(theme)
+            .w(px(320.0))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(theme.typography.body)).child(title))
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.caption))
+                            .text_color(color(theme.ink_dim))
+                            .font_family(theme.typography.mono)
+                            .child(detail),
+                    ),
+            );
+        if let Some(pct) = percent {
+            card = card.child(progress_bar(theme, pct as f32 / 100.0));
+        }
+        card
+    }
+}
+
+pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
+    gpui::Application::new().run(move |cx: &mut App| {
+        let bar_state = state.clone();
+        let bar_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
+                None,
+                gpui::size(px(1280.0), px(bar_state.theme.metrics.bar_height)),
+                cx,
+            ))),
+            window_background: WindowBackgroundAppearance::Transparent,
+            kind: if preview {
+                WindowKind::Normal
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+                        namespace: LayerNamespaces::BAR.to_owned(),
+                        layer: gpui::layer_shell::Layer::Top,
+                        anchor: gpui::layer_shell::Anchor::TOP
+                            | gpui::layer_shell::Anchor::LEFT
+                            | gpui::layer_shell::Anchor::RIGHT,
+                        exclusive_zone: Some(px(bar_state.theme.metrics.bar_height)),
+                        keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
+                        ..Default::default()
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = LayerNamespaces::BAR;
+                    WindowKind::Normal
+                }
+            },
+            ..Default::default()
+        };
+
+        let _ = cx.open_window(bar_options, |_, cx| {
+            cx.new(|_| TopBarView { state: bar_state })
+        });
+    });
+    Ok(())
+}

@@ -1,0 +1,17 @@
+[package]
+name = "hyprlume-ui"
+description = "Caldera editorial glass design tokens and GPUI primitives for hyprlume-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+gpui-backend = ["dep:gpui"]
+
+[dependencies]
+gpui = { workspace = true, optional = true }
+hyprlume-services = { path = "../services" }
+serde.workspace = true
