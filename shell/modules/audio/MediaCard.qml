@@ -8,15 +8,15 @@ Rectangle {
     required property var controller
     readonly property var player: controller.player
     implicitHeight: content.implicitHeight + 30
-    radius: 20; color: "#6815223d"; border.width: 1; border.color: "#587d78b0"
+    radius: Theme.radiusCard; color: Theme.card; border.width: 1; border.color: Theme.rim
     ColumnLayout {
         id: content
         anchors.fill: parent; anchors.margins: 15; spacing: 10
         RowLayout {
             Layout.fillWidth: true
-            Icon { name: "play"; size: 21; color: Theme.violet }
-            Text { Layout.fillWidth: true; text: "Now playing"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.DemiBold }
-            StatusDot { color: root.player && root.player.isPlaying ? Theme.cyan : Theme.inkFaint }
+            Icon { name: "play"; size: 20; color: Theme.atlasCopper }
+            Text { Layout.fillWidth: true; text: "Now playing"; color: Theme.atlasPaper; font.family: Theme.fontSans; font.pixelSize: 15; font.weight: Font.DemiBold }
+            StatusDot { color: root.player && root.player.isPlaying ? Theme.atlasCopper : Theme.inkFaint }
         }
         Flow {
             Layout.fillWidth: true; spacing: 6

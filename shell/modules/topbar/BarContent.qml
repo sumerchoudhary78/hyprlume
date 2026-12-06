@@ -99,7 +99,7 @@ Rectangle {
                 visible: root.backend.online && (root.backend.notifications.unread > 0 || root.backend.notifications.dnd)
                 name: root.backend.notifications.dnd ? "moon" : "bell"
                 size: Theme.px(13)
-                color: Theme.cyan
+                color: root.backend.notifications.dnd ? Theme.inkDim : Theme.atlasCopper
             }
         }
     }

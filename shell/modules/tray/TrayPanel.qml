@@ -24,10 +24,10 @@ GlassSurface {
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 20; spacing: 15
         RowLayout {
-            Layout.fillWidth: true
-            Icon { name: "grid"; size: 23; color: Theme.cyan }
-            Text { Layout.fillWidth: true; text: "Application tray"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 23; font.weight: Font.DemiBold }
-            IconTile { objectName: "closeTray"; iconName: "close"; size: 30; Accessible.name: "Close application tray"; onClicked: root.close() }
+            Layout.fillWidth: true; spacing: 10
+            Icon { name: "grid"; size: 22; color: Theme.atlasCopper }
+            Text { Layout.fillWidth: true; text: "Application tray"; color: Theme.atlasPaper; font.family: Theme.fontAtlas; font.pixelSize: Theme.px(32); font.weight: Font.Normal }
+            IconTile { objectName: "closeTray"; iconName: "close"; quiet: true; size: 32; Accessible.name: "Close application tray"; onClicked: root.close() }
         }
         ListView {
             id: apps
@@ -38,8 +38,8 @@ GlassSurface {
                 id: app
                 required property var modelData
                 required property int index
-                width: apps.width; height: 50; radius: 14
-                color: root.tray.selected === modelData ? "#50314d6e" : "#34132136"; border.width: 1; border.color: Theme.rim
+                width: apps.width; height: 50; radius: Theme.radiusTile
+                color: root.tray.selected === modelData ? Theme.copperTint : Theme.card; border.width: 1; border.color: root.tray.selected === modelData ? Theme.rimStrong : Theme.rim
                 RowLayout {
                     anchors.fill: parent; anchors.margins: 8; spacing: 10
                     TrayIcon { objectName: "trayIcon" + app.index; controller: root.tray; trayItem: app.modelData; onActivated: root.close() }

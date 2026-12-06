@@ -13,7 +13,7 @@ Rectangle {
     readonly property var adapter: snapshot.adapters.find(item => item.id === adapterId) || snapshot.adapters[0] || null
     readonly property var devices: adapter ? snapshot.devices.filter(device => device.adapter === adapter.id) : []
     property string forgetting: ""
-    radius: 23; color: "#58051020"; border.width: 1; border.color: "#35b497ff"
+    radius: Theme.radiusCard; color: Theme.glassInset; border.width: 1; border.color: Theme.rim
     function act(action, device) { root.request({action:action,adapter:device.adapter,address:device.address}); }
 
     ColumnLayout {
@@ -61,8 +61,8 @@ Rectangle {
             delegate: Rectangle {
                 required property var modelData
                 required property int index
-                width: list.width; height: 91; radius: 14
-                color: "#3e0b182b"; border.width: 1; border.color: modelData.connected ? "#9068f0b1" : "#305f689e"
+                width: list.width; height: 91; radius: Theme.radiusTile
+                color: Theme.card; border.width: 1; border.color: modelData.connected ? Theme.mint : Theme.rim
                 ColumnLayout {
                     anchors.fill: parent; anchors.margins: 11; spacing: 5
                     RowLayout {

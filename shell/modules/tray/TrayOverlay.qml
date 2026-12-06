@@ -6,7 +6,7 @@ Item {
     id: root
     required property var backend
     property bool reducedEffects: false
-    Rectangle { anchors.fill: parent; color: "#80050b18"; MouseArea { anchors.fill: parent; onClicked: root.backend.send({op:"panel",panel:"tray",open:false}) } }
+    Rectangle { anchors.fill: parent; color: Theme.scrim; MouseArea { anchors.fill: parent; onClicked: root.backend.send({op:"panel",panel:"tray",open:false}) } }
     TrayPanel {
         transform: PanelEntrance { reducedEffects: root.reducedEffects }
         anchors.right: parent.right; anchors.top: parent.top

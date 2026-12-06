@@ -7,7 +7,7 @@ Item {
     required property var backend
     property bool reducedEffects: false
     Rectangle {
-        anchors.fill: parent; color: "#80050b18"
+        anchors.fill: parent; color: Theme.scrim
         MouseArea { anchors.fill: parent; onClicked: root.backend.send({op:"notifications",request:{action:"close"}}) }
     }
     NotificationCentre {

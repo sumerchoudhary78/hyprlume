@@ -28,7 +28,7 @@ ShellRoot {
         visible: true
         implicitWidth: Number(Quickshell.env("HYPRLUME_PREVIEW_WIDTH")) || 1680
         implicitHeight: Number(Quickshell.env("HYPRLUME_PREVIEW_HEIGHT")) || 945
-        color: "#030914"
+        color: "#081213"
         Item {
             id: canvas
             anchors.fill: parent

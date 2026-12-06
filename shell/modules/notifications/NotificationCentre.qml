@@ -17,9 +17,9 @@ GlassSurface {
         anchors.fill: parent; anchors.margins: 20; spacing: 17
         RowLayout {
             Layout.fillWidth: true; spacing: 10
-            Icon { name: "bell"; color: Theme.cyan; size: 22 }
-            Text { Layout.fillWidth: true; text: "Notifications"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 23; font.weight: Font.DemiBold }
-            IconTile { objectName: "closeNotifications"; iconName: "close"; size: 30; Accessible.name: "Close notification centre"; onClicked: root.send({action:"close"}) }
+            Icon { name: "bell"; color: Theme.atlasCopper; size: 22 }
+            Text { Layout.fillWidth: true; text: "Notifications"; color: Theme.atlasPaper; font.family: Theme.fontAtlas; font.pixelSize: Theme.px(32); font.weight: Font.Normal }
+            IconTile { objectName: "closeNotifications"; iconName: "close"; quiet: true; size: 32; Accessible.name: "Close notification centre"; onClicked: root.send({action:"close"}) }
         }
         RowLayout {
             Layout.fillWidth: true

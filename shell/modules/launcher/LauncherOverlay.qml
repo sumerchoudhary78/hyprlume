@@ -30,29 +30,29 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
-        color: "#660e0d13"
+        color: Theme.scrim
         MouseArea { anchors.fill: parent; onClicked: root.close() }
     }
     GlassSurface {
         id: palette
         anchors.horizontalCenter: parent.horizontalCenter
         y: Math.round((root.height - height) * 0.36)
-        width: Math.min(Theme.px(584), root.width - Theme.px(24))
+        width: Math.min(Theme.px(596), root.width - Theme.px(24))
         height: Math.min(root.height - Theme.px(24), layout.implicitHeight + Theme.px(32))
         transform: PanelEntrance { reducedEffects: root.reducedEffects }
-        radius: Theme.radiusCard
+        radius: Theme.radiusPanel
         Accessible.role: Accessible.Dialog
         Accessible.name: root.windows ? "Switch windows" : "Launch an application"
 
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
         ColumnLayout {
             id: layout
-            anchors.fill: parent; anchors.margins: Theme.px(16)
-            spacing: Theme.px(9)
+            anchors.fill: parent; anchors.margins: Theme.px(18)
+            spacing: Theme.px(10)
 
             RowLayout {
                 Layout.fillWidth: true; spacing: Theme.px(10)
-                Icon { name: "system-search"; size: Theme.px(21); color: Theme.cyan }
+                Icon { name: "system-search"; size: Theme.px(21); color: Theme.atlasCopper }
                 TextField {
                     id: search
                     objectName: "launcherSearch"
@@ -64,8 +64,8 @@ FocusScope {
                     text: root.controller.query
                     maximumLength: 128; selectByMouse: true
                     font.family: Theme.fontSans; font.pixelSize: Theme.fontTitle
-                    color: Theme.ink; placeholderTextColor: Theme.inkDim
-                    selectionColor: Theme.cyan; selectedTextColor: Theme.onAccent
+                    color: Theme.atlasPaper; placeholderTextColor: Theme.inkFaint
+                    selectionColor: Theme.atlasCopper; selectedTextColor: Theme.onAccent
                     onTextEdited: root.controller.query = text
                     Keys.onDownPressed: list.currentIndex = Math.min(list.count - 1, list.currentIndex + 1)
                     Keys.onUpPressed: list.currentIndex = Math.max(0, list.currentIndex - 1)

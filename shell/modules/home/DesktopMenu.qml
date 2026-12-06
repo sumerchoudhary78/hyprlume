@@ -32,7 +32,7 @@ FocusScope {
         active: root.optical && !root.wallpaper
         sourceComponent: Wallpaper { sampleOnly: true }
     }
-    Rectangle { anchors.fill: parent; visible: root.overview; color: "#65081112" }
+    Rectangle { anchors.fill: parent; visible: root.overview; color: Theme.scrim }
     MouseArea {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons
@@ -43,11 +43,11 @@ FocusScope {
         id: sheet
         x: root.overview ? Math.round((root.width - width) / 2) : root.width - width - root.inset
         y: root.overview ? Math.max(root.inset, Math.min(Theme.px(80), (root.height - height) / 3)) : root.inset
-        width: Math.min(Theme.px(root.overview ? 804 : 398), root.width - root.inset * 2)
+        width: Math.min(Theme.px(root.overview ? 804 : 408), root.width - root.inset * 2)
         height: Math.min(layout.implicitHeight + root.padding * 2, root.height - root.inset * 2)
-        radius: Theme.radiusCard
-        tintTop: root.overview ? "#223433" : Theme.glassTop
-        tint: root.overview ? "#122223" : Theme.glass
+        radius: Theme.radiusPanel
+        tintTop: Theme.glassTop
+        tint: Theme.glass
         backdrop: root.optical ? (root.wallpaper ?? sample.item) : null
         reducedEffects: root.shellState.reducedEffects
         transform: PanelEntrance { reducedEffects: root.shellState.reducedEffects }
@@ -58,19 +58,20 @@ FocusScope {
         ColumnLayout {
             id: layout
             anchors.fill: parent; anchors.margins: root.padding
-            spacing: Theme.px(13)
+            spacing: Theme.px(14)
 
             RowLayout {
                 Layout.fillWidth: true
+                spacing: Theme.px(10)
                 Icon { visible: root.overview; name: "compass"; size: Theme.px(25); color: Theme.atlasCopper }
                 Text {
                     id: title
                     Layout.fillWidth: true
                     text: root.overview ? "Workspace atlas" : "Quick settings"
-                    color: root.overview ? Theme.atlasPaper : Theme.ink
-                    font.family: root.overview ? Theme.fontAtlas : Theme.fontSans
-                    font.pixelSize: root.overview ? Theme.px(42) : Theme.fontHeadline
-                    font.weight: root.overview ? Font.Normal : Font.DemiBold
+                    color: Theme.atlasPaper
+                    font.family: Theme.fontAtlas
+                    font.pixelSize: root.overview ? Theme.px(42) : Theme.px(32)
+                    font.weight: Font.Normal
                     Accessible.role: Accessible.Heading
                 }
                 IconTile {

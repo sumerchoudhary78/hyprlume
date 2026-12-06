@@ -15,14 +15,14 @@ Rectangle {
     readonly property bool passwordNeeded: selected !== null && ["wpa2", "wpa3"].indexOf(selected.security) >= 0 && (!selected.saved_uuid || overridePassword.checked)
     onSelectedIdChanged: { password.text = ""; overridePassword.checked = false; forgetting = ""; }
     onSnapshotChanged: { if (!snapshot.enabled || !snapshot.networks.some(network => network.id === selectedId)) selectedId = ""; }
-    radius: 23; color: "#58051020"
-    border.width: 1; border.color: "#315ce1ff"
+    radius: Theme.radiusCard; color: Theme.glassInset
+    border.width: 1; border.color: Theme.rim
 
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 18; spacing: 13
         RowLayout {
             Layout.fillWidth: true
-            Text { text: "Wi-Fi"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 21; font.weight: Font.DemiBold }
+            Text { text: "Wi-Fi"; color: Theme.atlasPaper; font.family: Theme.fontSans; font.pixelSize: 20; font.weight: Font.DemiBold }
             Item { Layout.fillWidth: true }
             GlassButton {
                 objectName: "wifiRadio"
@@ -55,14 +55,14 @@ Rectangle {
                 required property var modelData
                 required property int index
                 objectName: "wifiNetwork" + index
-                width: networks.width; height: 68; radius: 14
-                color: root.selectedId === modelData.id ? "#62405775" : hover.hovered ? "#402a405b" : "#3e0b182b"
-                border.width: 1; border.color: modelData.connected ? "#9068f0b1" : root.selectedId === modelData.id ? Theme.cyan : "#235f8ba8"
+                width: networks.width; height: 68; radius: Theme.radiusTile
+                color: root.selectedId === modelData.id ? Theme.copperTint : hover.hovered ? Theme.cardHover : Theme.card
+                border.width: 1; border.color: modelData.connected ? Theme.mint : root.selectedId === modelData.id ? Theme.rimStrong : Theme.rim
                 HoverHandler { id: hover }
                 MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.selectedId = modelData.id }
                 RowLayout {
                     anchors.fill: parent; anchors.margins: 12; spacing: 10
-                    Icon { name: "wifi"; size: 20; color: modelData.connected ? Theme.mint : Theme.cyan }
+                    Icon { name: "wifi"; size: 20; color: modelData.connected ? Theme.mint : Theme.atlasCopper }
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 5
                         Text { Layout.fillWidth: true; text: modelData.ssid; textFormat: Text.PlainText; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.Medium; elide: Text.ElideRight }

@@ -72,8 +72,8 @@ Item {
             visible: root.reducedEffects
             width: parent.width * 0.94; height: width
             radius: width / 2
-            color: "#101d31"
-            border.width: 1; border.color: "#5b9eb7d2"
+            color: Theme.field
+            border.width: 1; border.color: Theme.rim
             Rectangle {
                 x: 0; y: parent.height * (1 - root.targetLevel)
                 width: parent.width; height: parent.height * root.targetLevel
@@ -88,10 +88,10 @@ Item {
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
                 text: root.label
-                color: root.hasValue ? "#c5d6e9" : Theme.inkFaint
+                color: root.hasValue ? Theme.inkDim : Theme.inkFaint
                 font.family: Theme.fontSans; font.pixelSize: Theme.px(9)
                 font.weight: Font.Medium; font.letterSpacing: 1
-                style: Text.Outline; styleColor: "#a606101c"
+                style: Text.Outline; styleColor: Theme.shadow
             }
             Text {
                 anchors.horizontalCenter: parent.horizontalCenter
@@ -99,7 +99,7 @@ Item {
                 color: root.hasValue ? Theme.ink : Theme.inkFaint
                 font.family: Theme.fontMono; font.pixelSize: Theme.px(17)
                 font.weight: Font.DemiBold
-                style: Text.Outline; styleColor: "#a606101c"
+                style: Text.Outline; styleColor: Theme.shadow
             }
         }
     }

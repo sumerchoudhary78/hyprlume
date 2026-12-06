@@ -7,8 +7,8 @@ Rectangle {
     id: root
     required property var battery
     property bool reducedEffects: false
-    implicitHeight: 132; radius: 20
-    color: "#4816253d"; border.width: 1; border.color: "#526381a4"
+    implicitHeight: 132; radius: Theme.radiusCard
+    color: Theme.card; border.width: 1; border.color: Theme.rim
     function remaining(seconds) {
         const minutes = Math.round(seconds / 60);
         return minutes >= 60 ? Math.floor(minutes / 60) + "h " + minutes % 60 + "m" : minutes + "m";

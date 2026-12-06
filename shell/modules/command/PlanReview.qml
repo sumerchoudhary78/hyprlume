@@ -37,7 +37,7 @@ ColumnLayout {
 
                 Text {
                     text: index + 1
-                    color: Theme.cyan
+                    color: Theme.atlasCopper
                     font.family: Theme.fontMono
                     font.pixelSize: Theme.fontCaption
                 }

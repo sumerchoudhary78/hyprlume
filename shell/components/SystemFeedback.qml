@@ -5,18 +5,18 @@ import qs.theme
 GlassSurface {
     id: root
     required property var feedback
-    radius: 20
-    tintTop: "#f0213350"
-    tint: "#ed0a1529"
+    radius: Theme.radiusPanel
+    tintTop: Theme.glassTop
+    tint: Theme.glass
 
     RowLayout {
         anchors.fill: parent
-        anchors.margins: 13
-        spacing: 12
-        Icon { name: root.feedback?.icon || "keyboard"; size: 26; color: Theme.cyan }
+        anchors.margins: Theme.px(13)
+        spacing: Theme.px(12)
+        Icon { name: root.feedback?.icon || "keyboard"; size: Theme.px(24); color: Theme.atlasCopper }
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 4
+            spacing: Theme.px(5)
             RowLayout {
                 Layout.fillWidth: true
                 Text {
@@ -25,29 +25,32 @@ GlassSurface {
                     textFormat: Text.PlainText
                     color: Theme.ink
                     font.family: Theme.fontSans
-                    font.pixelSize: 14
+                    font.pixelSize: Theme.fontBody
+                    font.weight: Font.Medium
                 }
                 Text {
-                    Layout.maximumWidth: 175
+                    Layout.maximumWidth: Theme.px(175)
                     text: root.feedback?.detail || ""
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                     color: Theme.inkDim
-                    font.family: Theme.fontSans
-                    font.pixelSize: 12
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fontCaption
                 }
             }
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 4
+                Layout.preferredHeight: Theme.px(4)
                 visible: root.feedback?.percent !== null && root.feedback?.percent !== undefined
-                radius: 2
-                color: "#4a7199ac"
+                radius: height / 2
+                color: Theme.field
+                border.width: 1
+                border.color: Theme.divider
                 Rectangle {
                     width: parent.width * (root.feedback?.percent || 0) / 100
                     height: parent.height
-                    radius: 2
-                    color: Theme.cyan
+                    radius: parent.radius
+                    color: Theme.atlasCopper
                 }
             }
         }

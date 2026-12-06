@@ -18,12 +18,12 @@ GlassSurface {
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 24; spacing: 16
         RowLayout {
-            Layout.fillWidth: true; spacing: 12
-            Icon { name: "wifi"; size: 27; color: Theme.cyan }
-            Text { text: "Connections"; color: Theme.ink; font.family: Theme.fontSans; font.pixelSize: Theme.fontHeadline; font.weight: Font.DemiBold }
+            Layout.fillWidth: true; spacing: Theme.px(12)
+            Icon { name: "wifi"; size: Theme.px(24); color: Theme.atlasCopper }
+            Text { text: "Connections"; color: Theme.atlasPaper; font.family: Theme.fontAtlas; font.pixelSize: Theme.px(32); font.weight: Font.Normal }
             Item { Layout.fillWidth: true }
             Chip { visible: root.snapshot.busy; text: "Working…"; textColor: Theme.amber }
-            IconTile { objectName: "closeConnectivity"; size: 36; iconName: "close"; quiet: true; tooltip: "Close connections"; onClicked: root.send({action:"close"}) }
+            IconTile { objectName: "closeConnectivity"; size: Theme.px(36); iconName: "close"; quiet: true; tooltip: "Close connections"; onClicked: root.send({action:"close"}) }
         }
         Row {
             visible: root.compact; spacing: 8
@@ -57,7 +57,7 @@ GlassSurface {
     Rectangle {
         anchors.fill: parent; radius: root.radius
         visible: root.snapshot.prompt !== null
-        color: "#c2040a18"
+        color: Theme.scrimDeep
         MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
     }
     Loader {

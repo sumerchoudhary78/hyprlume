@@ -11,14 +11,14 @@ Rectangle {
     property string prefix: "output"
     readonly property bool selected: node === (node.isSink ? controller.defaultSink : controller.defaultSource)
     readonly property bool usable: controller.available && node.ready && !!node.audio
-    implicitHeight: 91; radius: 15
-    color: selected ? "#48223d57" : "#290c192a"
-    border.width: 1; border.color: selected ? "#5577cde0" : Theme.rim
+    implicitHeight: 91; radius: Theme.radiusTile
+    color: selected ? Theme.copperTint : Theme.card
+    border.width: 1; border.color: selected ? Theme.rimStrong : Theme.rim
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 12; spacing: 2
         RowLayout {
             Layout.fillWidth: true; spacing: 9
-            Icon { name: root.node.isStream ? "play" : root.node.isSink ? "audio-volume-high" : "audio-input-microphone"; size: 17; color: root.selected ? Theme.cyan : Theme.inkDim }
+            Icon { name: root.node.isStream ? "play" : root.node.isSink ? "audio-volume-high" : "audio-input-microphone"; size: 17; color: root.selected ? Theme.atlasCopper : Theme.inkDim }
             Text {
                 Layout.fillWidth: true; text: root.controller.label(root.node)
                 textFormat: Text.PlainText; elide: Text.ElideRight

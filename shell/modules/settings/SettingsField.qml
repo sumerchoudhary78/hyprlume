@@ -17,7 +17,7 @@ ColumnLayout {
         Layout.fillWidth:true; Layout.preferredHeight:39
         maximumLength:root.limit; selectByMouse:true
         color:Theme.ink; font.family:Theme.fontSans; font.pixelSize:13
-        background:Rectangle {radius:12; color:"#80102136"; border.color:parent.activeFocus ? Theme.cyan : Theme.rim}
+        background:Rectangle {radius:Theme.radiusTile; color:Theme.field; border.width:parent.activeFocus ? 2 : 1; border.color:parent.activeFocus ? Theme.focusRing : Theme.rim}
         onTextEdited:root.edited(text)
         Component.onCompleted:text=root.value
         Binding {target:input;property:"text";value:root.value;when:!input.activeFocus;restoreMode:Binding.RestoreNone}
