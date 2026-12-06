@@ -38,8 +38,9 @@ nmrs = "=3.5.12"
 bluer = { version = "=0.17.4", features = ["bluetoothd"] }
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 
-# GPUI UI framework (enabled via `gpui-backend` feature on Wayland/Vulkan or Xcode/Metal)
-gpui = "0.2.2"
+# GPUI Community Edition (enabled via `gpui-backend` feature with Wayland layer-shell)
+gpui = { package = "gpui-ce", version = "0.3" }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3", features = ["wayland"] }
 
 [profile.release]
 lto = "thin"

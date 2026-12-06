@@ -13,12 +13,13 @@ path = "src/main.rs"
 
 [features]
 default = []
-gpui-backend = ["dep:gpui", "hyprlume-ui/gpui-backend"]
+gpui-backend = ["dep:gpui", "dep:gpui_platform", "hyprlume-ui/gpui-backend"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
 hyprlume-comp-client = { path = "../comp-client" }
 hyprlume-services = { path = "../services" }
 hyprlume-ui = { path = "../ui" }
