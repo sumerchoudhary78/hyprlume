@@ -283,7 +283,11 @@ impl CalderaTheme {
             },
             scrim: RgbaHex::rgb(0x060e10).with_alpha(if high_contrast { 0xd0 } else { 0x6e }),
             rim: RgbaHex::rgb(0xdff0ec).with_alpha(if high_contrast { 0xdc } else { 0x28 }),
-            rim_specular: RgbaHex::rgb(0xffffff).with_alpha(if high_contrast { 0xf5 } else { 0x56 }),
+            rim_specular: RgbaHex::rgb(0xffffff).with_alpha(if high_contrast {
+                0xf5
+            } else {
+                0x56
+            }),
             rim_highlight: RgbaHex::rgb(0xf7f1e3).with_alpha(if high_contrast {
                 0xf5
             } else {

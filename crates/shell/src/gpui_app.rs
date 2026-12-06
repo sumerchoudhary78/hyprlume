@@ -219,17 +219,13 @@ impl Render for TopBarView {
         } else {
             glass_island(theme, false)
                 .px(px(16.0))
-                .child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(color(if theme.reduced_effects {
-                            theme.ink_faint
-                        } else {
-                            theme.accent
-                        })),
-                )
+                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color(
+                    if theme.reduced_effects {
+                        theme.ink_faint
+                    } else {
+                        theme.accent
+                    },
+                )))
                 .child(
                     div()
                         .text_size(px(theme.typography.body))
@@ -279,17 +275,13 @@ impl Render for TopBarView {
                             .text_color(color(if qs_open { theme.copper } else { theme.ink }))
                             .child(volume_label),
                     )
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(color(if wifi_connected {
-                                theme.mint
-                            } else {
-                                theme.ink_faint
-                            })),
-                    ),
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(color(
+                        if wifi_connected {
+                            theme.mint
+                        } else {
+                            theme.ink_faint
+                        },
+                    ))),
             )
             .child(vertical_divider(theme))
             .child(
@@ -321,7 +313,11 @@ impl Render for TopBarView {
                             &model_dnd,
                             OsdFeedback::show(
                                 "Do not disturb",
-                                if now_dnd { "Silenced" } else { "Allowing alerts" },
+                                if now_dnd {
+                                    "Silenced"
+                                } else {
+                                    "Allowing alerts"
+                                },
                                 "dnd",
                                 None,
                             ),
@@ -686,7 +682,10 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
 }
 
 /// Cinematic floating Workspace Atlas ribbon projecting `hyprlume-comp` scrollable columns.
-fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+fn render_workspace_atlas(
+    model: &Entity<ShellModel>,
+    cx: &mut Context<SheetHostView>,
+) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
     let cards = state.atlas.cards(&state.comp);
@@ -1015,15 +1014,17 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                                 .border_color(color(theme.rim))
                                 .flex()
                                 .gap(px(4.0))
-                                .child(chip(theme, "Apps", mode == LauncherMode::Apps).on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
-                                        model_apps.update(cx, |m, cx| {
-                                            m.state.launcher.open_mode(LauncherMode::Apps);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
+                                .child(
+                                    chip(theme, "Apps", mode == LauncherMode::Apps).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            model_apps.update(cx, |m, cx| {
+                                                m.state.launcher.open_mode(LauncherMode::Apps);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
                                 .child(
                                     chip(theme, "Windows", mode == LauncherMode::Windows)
                                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -1181,6 +1182,9 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
                 TopBarView { model: observed }
             })
         });
+
+        // If a sheet was requested on startup (`--open`), open it immediately.
+        ShellModel::sync_sheet_window(&model, cx);
 
         // Subscribe to live `hyprlume-comp` EventStream when not in `--demo` mode.
         if !demo {

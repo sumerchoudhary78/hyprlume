@@ -226,11 +226,7 @@ pub fn chip(theme: &CalderaTheme, label: impl Into<String>, highlighted: bool) -
             theme.rim
         }))
         .text_size(px(theme.typography.caption))
-        .text_color(color(if highlighted {
-            theme.copper
-        } else {
-            theme.ink
-        }))
+        .text_color(color(if highlighted { theme.copper } else { theme.ink }))
         .cursor_pointer()
         .child(label.into())
 }

@@ -43,6 +43,10 @@ struct Cli {
     /// Print resolved config, compositor state, and indexed apps, then exit.
     #[arg(long)]
     check: bool,
+
+    /// Immediately open a sheet on startup (`atlas`, `quick-settings`, or `launcher`).
+    #[arg(long)]
+    open: Option<String>,
 }
 
 #[tokio::main]
@@ -83,7 +87,16 @@ async fn main() -> Result<()> {
         (comp, scan_xdg_applications())
     };
 
-    let shell_state = ShellState::new(cli.demo, theme, comp, apps);
+    let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
+    if let Some(sheet) = cli.open.as_deref() {
+        match sheet {
+            "atlas" => shell_state.toggle_atlas(),
+            "quick-settings" | "qs" => shell_state.toggle_quick_settings(),
+            "launcher" | "apps" => shell_state.toggle_launcher(state::LauncherMode::Apps),
+            "windows" => shell_state.toggle_launcher(state::LauncherMode::Windows),
+            _ => {}
+        }
+    }
 
     if cli.check {
         println!(

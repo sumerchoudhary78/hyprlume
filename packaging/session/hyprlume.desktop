@@ -1,6 +1,7 @@
 [Desktop Entry]
 Name=Hyprlume
-Comment=Hyprlume with a managed Hyprland session
+Comment=Pure-Rust Wayland desktop environment (hyprlume-comp + GPUI hyprlume-shell)
 Exec=/usr/bin/hyprlume-session
-TryExec=/usr/bin/uwsm
+TryExec=/usr/bin/hyprlume-comp
 Type=Application
+DesktopNames=Hyprlume

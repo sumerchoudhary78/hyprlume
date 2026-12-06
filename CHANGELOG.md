@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.0 — 2026-12-06
+
+- Complete pure-Rust architecture rewrite: removed Qt/QML/Quickshell, Hyprland,
+  HyprPilot, and voice/sherpa-onnx dependencies.
+- Introduced `hyprlume-shell` built on GPUI (`gpui-ce 0.3` + `gpui_ce_platform 0.3`,
+  `wgpu` Vulkan, native `wlr-layer-shell`) with the **Caldera Prism × Liquid Glass**
+  design system: floating 3-island top bar with morphing Center Live Activity OSD,
+  Bento Quick Settings deck with tactile hardware sliders, Cinematic Workspace Atlas,
+  and Spotlight Command Lens.
+- Paired with custom `hyprlume-comp` compositor fork (based on `niri`), stripping
+  built-in Cairo/Pango UI dialogs and adding SDF bevel Snell refraction, subtle
+  Cauchy RGB chromatic dispersion, and Schlick Fresnel specular highlights.
+- Unified Arch AUR package shipping both isolated binaries (`hyprlume-comp` and
+  `hyprlume-shell`), starter config (`hyprlume-comp.kdl`), and Wayland session entry.
+
 ## 0.8.0 — 2026-12-06
 
 - Unify the Quickshell desktop shell around the **Caldera editorial glass**
