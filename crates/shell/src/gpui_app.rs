@@ -1,9 +1,12 @@
 //! GPUI Wayland layer-shell host for `hyprlume-shell` (`--features gpui-backend`).
 //!
-//! Renders the Phase 1 + Phase 2 Caldera Editorial Glass surfaces:
-//! - `hyprlume-bar`: per-output top bar (workspace pill, Apps, clock, Quick Settings)
-//! - `hyprlume-sheet`: Workspace Atlas, Quick Settings, and App Launcher / Window Switcher
-//! - `hyprlume-osd`: floating System Feedback OSD pill
+//! Caldera Prism × Liquid Glass spatial shell:
+//! - `hyprlume-bar`: transparent full-width canvas hosting 3 floating Liquid Glass islands:
+//!   - Left Island (The Compass): live scrollable-column pips, workspace pill, Apps lens
+//!   - Center Island (Chrono / Live Activity): tabular clock that morphs into inline OSD feedback
+//!   - Right Island (Telemetry Cluster): audio level bars, connectivity dot, DND, Quick Settings
+//! - `hyprlume-sheet`: Bento Quick Settings Deck, Cinematic Workspace Atlas, Spotlight Command Lens
+//! - `hyprlume-osd`: optional standalone OSD pill
 
 use crate::quick_settings::QuickTileId;
 use crate::state::{LauncherItem, LauncherMode, OsdFeedback, ShellState};
@@ -14,8 +17,9 @@ use gpui::{
 };
 use hyprlume_comp_client::{CompAction, CompClient, CompRequest, WorkspaceReference};
 use hyprlume_ui::gpui_components::{
-    caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, progress_bar,
-    quick_tile, section_divider,
+    caldera_button, caldera_card, chip, color, column_pip, editorial_heading, glass_island,
+    glass_surface, icon_button, progress_bar, quick_tile, section_divider, tactile_slider,
+    vertical_divider,
 };
 use hyprlume_ui::LayerNamespaces;
 
@@ -24,7 +28,6 @@ pub struct ShellModel {
     pub state: ShellState,
     pub preview: bool,
     pub sheet_window: Option<WindowHandle<SheetHostView>>,
-    pub osd_window: Option<WindowHandle<OsdView>>,
 }
 
 impl ShellModel {
@@ -33,11 +36,11 @@ impl ShellModel {
             let model = entity.read(cx);
             let s = &model.state;
             let size = if s.atlas.open {
-                Some(gpui::size(px(820.0), px(280.0)))
+                Some(gpui::size(px(900.0), px(316.0)))
             } else if s.launcher.open {
-                Some(gpui::size(px(620.0), px(520.0)))
+                Some(gpui::size(px(640.0), px(520.0)))
             } else if s.quick_settings.open {
-                Some(gpui::size(px(444.0), px(560.0)))
+                Some(gpui::size(px(452.0), px(572.0)))
             } else {
                 None
             };
@@ -57,7 +60,7 @@ impl ShellModel {
             return;
         }
 
-        let size = sheet_size.unwrap_or_else(|| gpui::size(px(620.0), px(480.0)));
+        let size = sheet_size.unwrap_or_else(|| gpui::size(px(640.0), px(480.0)));
         let options = overlay_window_options(LayerNamespaces::SHEET, size, preview, true, cx);
         let model_for_sheet = entity.clone();
         if let Ok(handle) = cx.open_window(options, |_, cx| {
@@ -71,57 +74,15 @@ impl ShellModel {
         }
     }
 
-    fn sync_osd_window(entity: &Entity<Self>, cx: &mut App) {
-        let (visible, existing, preview) = {
-            let model = entity.read(cx);
-            (
-                model.state.active_osd().is_some(),
-                model.osd_window,
-                model.preview,
-            )
-        };
-
-        if !visible {
-            if let Some(handle) = existing {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                entity.update(cx, |m, _| m.osd_window = None);
-            }
-            return;
-        }
-
-        if let Some(handle) = existing {
-            let _ = handle.update(cx, |_, _, cx| cx.notify());
-            return;
-        }
-
-        let options = overlay_window_options(
-            LayerNamespaces::OSD,
-            gpui::size(px(340.0), px(96.0)),
-            preview,
-            false,
-            cx,
-        );
-        let model_for_osd = entity.clone();
-        if let Ok(handle) = cx.open_window(options, |_, cx| {
-            let view_model = model_for_osd.clone();
-            cx.new(|cx| {
-                cx.observe(&view_model, |_, _, cx| cx.notify()).detach();
-                OsdView { model: view_model }
-            })
-        }) {
-            entity.update(cx, |m, _| m.osd_window = Some(handle));
-        }
-    }
-
     fn show_osd(entity: &Entity<Self>, feedback: OsdFeedback, cx: &mut App) {
         entity.update(cx, |m, cx| {
             m.state.trigger_osd(feedback);
             cx.notify();
         });
-        Self::sync_osd_window(entity, cx);
     }
 }
 
+/// Floating 3-Island Top Bar (`hyprlume-bar`) with morphing Center Live Activity capsule.
 pub struct TopBarView {
     pub model: Entity<ShellModel>,
 }
@@ -131,124 +92,268 @@ impl Render for TopBarView {
         let state = &self.model.read(cx).state;
         let theme = &state.theme;
         let ws_label = state.active_workspace_label();
-        let volume_label = state
+        let active_ws_id = state.comp.focused_workspace().map(|w| w.id);
+        let active_windows = active_ws_id
+            .map(|id| state.comp.windows_on(id))
+            .unwrap_or_default();
+
+        let (volume_pct, volume_muted) = state
             .audio
             .default_output()
-            .map(|d| {
-                if d.muted {
-                    "Muted".to_owned()
-                } else {
-                    format!("{}%", (d.volume * 100.0).round() as u8)
-                }
-            })
-            .unwrap_or_else(|| "—".to_owned());
+            .map(|d| ((d.volume * 100.0).round() as u8, d.muted))
+            .unwrap_or((0, false));
+        let volume_label = if volume_muted {
+            "Muted".to_owned()
+        } else {
+            format!("{volume_pct}%")
+        };
+
         let atlas_open = state.atlas.open;
         let launcher_open = state.launcher.open;
         let qs_open = state.quick_settings.open;
+        let wifi_connected = state.quick_settings.wifi_connected;
         let dnd = state.dnd;
         let unread = state.unread_notifications;
         let clock_label = state.clock_label.clone();
+        let active_osd = state.active_osd().cloned();
 
         let model_ws = self.model.clone();
         let model_apps = self.model.clone();
         let model_qs = self.model.clone();
         let model_dnd = self.model.clone();
 
+        // Build live scrollable-column pips for the Left Compass Island
+        let mut pips = div().flex().items_center().gap(px(4.0));
+        if active_windows.is_empty() {
+            pips = pips.child(column_pip(theme, true));
+        } else {
+            for win in active_windows.iter().take(5) {
+                pips = pips.child(column_pip(theme, win.is_focused));
+            }
+        }
+
+        // Left Island: The Compass
+        let left_island = glass_island(theme, atlas_open || launcher_open)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(4.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        model_ws.update(cx, |m, cx| {
+                            m.state.toggle_atlas();
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_ws, cx);
+                    })
+                    .child(pips)
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.caption))
+                            .text_color(color(if atlas_open { theme.copper } else { theme.ink }))
+                            .child(ws_label),
+                    ),
+            )
+            .child(vertical_divider(theme))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(color(if launcher_open {
+                        theme.copper_tint
+                    } else {
+                        theme.control
+                    }))
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(if launcher_open {
+                        theme.copper
+                    } else {
+                        theme.ink_dim
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        model_apps.update(cx, |m, cx| {
+                            m.state.toggle_launcher(LauncherMode::Apps);
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_apps, cx);
+                    })
+                    .child("⌘ Apps"),
+            );
+
+        // Center Island: Chrono Capsule that morphs into Live Activity OSD on system feedback
+        let center_island = if let Some(osd) = active_osd {
+            let mut pill = glass_island(theme, true)
+                .px(px(16.0))
+                .child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(color(theme.copper)),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.caption))
+                        .text_color(color(theme.ink))
+                        .child(osd.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.caption))
+                        .font_family(theme.typography.mono)
+                        .text_color(color(theme.copper))
+                        .child(osd.detail),
+                );
+            if let Some(pct) = osd.percent {
+                pill = pill.child(
+                    div()
+                        .w(px(72.0))
+                        .child(progress_bar(theme, pct as f32 / 100.0)),
+                );
+            }
+            pill
+        } else {
+            glass_island(theme, false)
+                .px(px(16.0))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(color(if theme.reduced_effects {
+                            theme.ink_faint
+                        } else {
+                            theme.accent
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.body))
+                        .font_family(theme.typography.mono)
+                        .text_color(color(theme.ink))
+                        .child(clock_label),
+                )
+        };
+
+        // Right Island: Telemetry Cluster (Audio micro-bars, connectivity dot, DND, Quick Settings)
+        let active_bars = if volume_muted {
+            0
+        } else {
+            ((volume_pct as f32 / 25.0).ceil() as usize).min(4)
+        };
+        let mut eq_bars = div().flex().items_end().gap(px(2.0)).h(px(12.0));
+        for (i, h) in [5.0_f32, 8.0, 10.0, 12.0].into_iter().enumerate() {
+            eq_bars = eq_bars.child(div().w(px(2.5)).h(px(h)).rounded_full().bg(color(
+                if i < active_bars {
+                    theme.copper
+                } else {
+                    theme.ink_faint
+                },
+            )));
+        }
+
+        let right_island = glass_island(theme, qs_open)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(4.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        model_qs.update(cx, |m, cx| {
+                            m.state.toggle_quick_settings();
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_qs, cx);
+                    })
+                    .child(eq_bars)
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.caption))
+                            .font_family(theme.typography.mono)
+                            .text_color(color(if qs_open { theme.copper } else { theme.ink }))
+                            .child(volume_label),
+                    )
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(color(if wifi_connected {
+                                theme.mint
+                            } else {
+                                theme.ink_faint
+                            })),
+                    ),
+            )
+            .child(vertical_divider(theme))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(color(if dnd {
+                        theme.copper_tint
+                    } else {
+                        theme.control
+                    }))
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(if dnd {
+                        theme.copper
+                    } else if unread > 0 {
+                        theme.accent
+                    } else {
+                        theme.ink_dim
+                    }))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let now_dnd = model_dnd.update(cx, |m, cx| {
+                            m.state.dnd = !m.state.dnd;
+                            cx.notify();
+                            m.state.dnd
+                        });
+                        ShellModel::show_osd(
+                            &model_dnd,
+                            OsdFeedback::show(
+                                "Do not disturb",
+                                if now_dnd { "Silenced" } else { "Allowing alerts" },
+                                "dnd",
+                                None,
+                            ),
+                            cx,
+                        );
+                    })
+                    .child(if dnd {
+                        "DND".to_owned()
+                    } else if unread > 0 {
+                        format!("{unread}")
+                    } else {
+                        "Clear".to_owned()
+                    }),
+            );
+
+        // Transparent floating canvas suspending the 3 Liquid Glass islands
         div()
             .w_full()
             .h(px(theme.metrics.bar_height))
-            .px(px(14.0))
+            .px(px(16.0))
+            .pt(px(10.0))
             .bg(color(theme.bar))
-            .border_b_1()
-            .border_color(color(theme.divider))
             .flex()
-            .items_center()
+            .items_start()
             .justify_between()
-            .text_color(color(theme.ink))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        chip(theme, ws_label, true || atlas_open).on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_ws.update(cx, |m, cx| {
-                                    m.state.toggle_atlas();
-                                    cx.notify();
-                                });
-                                ShellModel::sync_sheet_window(&model_ws, cx);
-                            },
-                        ),
-                    )
-                    .child(chip(theme, "Apps", launcher_open).on_mouse_down(
-                        MouseButton::Left,
-                        move |_, _, cx| {
-                            model_apps.update(cx, |m, cx| {
-                                m.state.toggle_launcher(LauncherMode::Apps);
-                                cx.notify();
-                            });
-                            ShellModel::sync_sheet_window(&model_apps, cx);
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(theme.typography.body))
-                    .font_family(theme.typography.mono)
-                    .child(clock_label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        chip(theme, format!("Vol {volume_label}"), qs_open).on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_qs.update(cx, |m, cx| {
-                                    m.state.toggle_quick_settings();
-                                    cx.notify();
-                                });
-                                ShellModel::sync_sheet_window(&model_qs, cx);
-                            },
-                        ),
-                    )
-                    .child(
-                        chip(
-                            theme,
-                            if dnd {
-                                "DND".to_owned()
-                            } else {
-                                format!("{unread} alerts")
-                            },
-                            unread > 0 && !dnd,
-                        )
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let now_dnd = model_dnd.update(cx, |m, cx| {
-                                m.state.dnd = !m.state.dnd;
-                                cx.notify();
-                                m.state.dnd
-                            });
-                            ShellModel::show_osd(
-                                &model_dnd,
-                                OsdFeedback::show(
-                                    "Do not disturb",
-                                    if now_dnd { "Silenced" } else { "Allowing alerts" },
-                                    "dnd",
-                                    None,
-                                ),
-                                cx,
-                            );
-                        }),
-                    ),
-            )
+            .child(left_island)
+            .child(center_island)
+            .child(right_island)
     }
 }
 
-/// Hosts whichever Phase 1 / Phase 2 sheet is currently open in `hyprlume-sheet`.
+/// Hosts whichever Caldera Prism sheet is currently open in `hyprlume-sheet`.
 pub struct SheetHostView {
     pub model: Entity<ShellModel>,
 }
@@ -272,6 +377,7 @@ impl Render for SheetHostView {
     }
 }
 
+/// Bento Quick Settings Deck with concentric Liquid Glass framing & tactile hardware sliders.
 fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
@@ -287,13 +393,13 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
         .quick_settings
         .tiles(&state.audio, state.dnd, theme.reduced_effects, 0);
 
-    let mut grid = div().flex().flex_wrap().gap(px(8.0)).w_full();
+    let mut grid = div().flex().flex_wrap().gap(px(10.0)).w_full();
     for tile in tiles {
         let model_tile = model.clone();
         let tile_id = tile.id;
         grid = grid.child(
             quick_tile(theme, tile.badge, tile.title, tile.detail, tile.highlighted)
-                .w(px(180.0))
+                .w(px(196.0))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     handle_quick_tile_click(&model_tile, tile_id, cx);
                 }),
@@ -301,21 +407,45 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
     }
 
     let model_close = model.clone();
-    let model_bright = model.clone();
+    let model_vol_dn = model.clone();
+    let model_vol_up = model.clone();
+    let model_br_dn = model.clone();
+    let model_br_up = model.clone();
 
     glass_surface(theme)
-        .w(px(408.0))
-        .p(px(18.0))
+        .w(px(436.0))
+        .p(px(16.0))
         .flex()
         .flex_col()
-        .gap(px(13.0))
+        .gap(px(14.0))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(editorial_heading(theme, "Quick settings"))
-                .child(caldera_button(theme, "Close", false).on_mouse_down(
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(editorial_heading(theme, "Quick settings"))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(color(theme.accent_tint))
+                                .text_size(px(theme.typography.micro))
+                                .font_family(theme.typography.mono)
+                                .text_color(color(theme.accent))
+                                .child(if theme.reduced_effects {
+                                    "REDUCED"
+                                } else {
+                                    "LIQUID GLASS"
+                                }),
+                        ),
+                )
+                .child(icon_button(theme, "×").on_mouse_down(
                     MouseButton::Left,
                     move |_, _, cx| {
                         model_close.update(cx, |m, cx| {
@@ -326,54 +456,113 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
                     },
                 )),
         )
+        // Tactile hardware slider deck
         .child(
-            caldera_card(theme, false)
-                .p(px(12.0))
+            div()
+                .p(px(14.0))
+                .rounded(px(theme.metrics.radius_card))
+                .bg(color(theme.glass_deep))
+                .border_1()
+                .border_color(color(theme.rim))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(12.0))
+                // Output volume row
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(theme.typography.caption))
-                        .child("Output volume")
-                        .child(format!("{volume_pct}%")),
-                )
-                .child(progress_bar(theme, volume))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(theme.typography.caption))
-                        .child("Display brightness")
-                        .child(format!("{brightness_pct}%"))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            let next = model_bright.update(cx, |m, cx| {
-                                let next = if m.state.quick_settings.brightness_percent >= 95 {
-                                    40
-                                } else {
-                                    m.state.quick_settings.brightness_percent.saturating_add(15)
-                                };
-                                m.state.quick_settings.set_brightness(next);
-                                cx.notify();
-                                m.state.quick_settings.brightness_percent
-                            });
-                            ShellModel::show_osd(
-                                &model_bright,
-                                OsdFeedback::show(
-                                    "Brightness",
-                                    format!("{next}%"),
-                                    "brightness",
-                                    Some(next),
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typography.caption))
+                                        .text_color(color(theme.ink_dim))
+                                        .child("Output volume"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon_button(theme, "−").on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_, _, cx| {
+                                                adjust_volume(&model_vol_dn, -0.10, cx);
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .flex()
+                                                .justify_center()
+                                                .font_family(theme.typography.mono)
+                                                .text_size(px(theme.typography.caption))
+                                                .text_color(color(theme.copper))
+                                                .child(format!("{volume_pct}%")),
+                                        )
+                                        .child(icon_button(theme, "+").on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_, _, cx| {
+                                                adjust_volume(&model_vol_up, 0.10, cx);
+                                            },
+                                        )),
                                 ),
-                                cx,
-                            );
-                        }),
+                        )
+                        .child(tactile_slider(theme, volume, false)),
                 )
-                .child(progress_bar(theme, brightness)),
+                // Display brightness row
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typography.caption))
+                                        .text_color(color(theme.ink_dim))
+                                        .child("Display brightness"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(icon_button(theme, "−").on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_, _, cx| {
+                                                adjust_brightness(&model_br_dn, -10, cx);
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .flex()
+                                                .justify_center()
+                                                .font_family(theme.typography.mono)
+                                                .text_size(px(theme.typography.caption))
+                                                .text_color(color(theme.accent))
+                                                .child(format!("{brightness_pct}%")),
+                                        )
+                                        .child(icon_button(theme, "+").on_mouse_down(
+                                            MouseButton::Left,
+                                            move |_, _, cx| {
+                                                adjust_brightness(&model_br_up, 10, cx);
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(tactile_slider(theme, brightness, true)),
+                ),
         )
         .child(grid)
         .child(section_divider(theme))
@@ -391,6 +580,38 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
                         .child(caldera_button(theme, "Power", true)),
                 ),
         )
+}
+
+fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App) {
+    let pct = model.update(cx, |m, cx| {
+        if let Some(dev) = m.state.audio.outputs.iter_mut().find(|d| d.is_default) {
+            dev.muted = false;
+            dev.volume = (dev.volume + delta).clamp(0.0, 1.0);
+            cx.notify();
+            return (dev.volume * 100.0).round() as u8;
+        }
+        0
+    });
+    ShellModel::show_osd(
+        model,
+        OsdFeedback::show("Volume", format!("{pct}%"), "audio", Some(pct)),
+        cx,
+    );
+}
+
+fn adjust_brightness(model: &Entity<ShellModel>, delta: i16, cx: &mut App) {
+    let next = model.update(cx, |m, cx| {
+        let cur = m.state.quick_settings.brightness_percent as i16;
+        let updated = (cur + delta).clamp(5, 100) as u8;
+        m.state.quick_settings.set_brightness(updated);
+        cx.notify();
+        updated
+    });
+    ShellModel::show_osd(
+        model,
+        OsdFeedback::show("Brightness", format!("{next}%"), "brightness", Some(next)),
+        cx,
+    );
 }
 
 fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut App) {
@@ -430,13 +651,13 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
             );
         }
         QuickTileId::Sound => {
-            let muted = model.update(cx, |m, cx| {
+            let (muted, pct) = model.update(cx, |m, cx| {
                 if let Some(dev) = m.state.audio.outputs.iter_mut().find(|d| d.is_default) {
                     dev.muted = !dev.muted;
                     cx.notify();
-                    return dev.muted;
+                    return (dev.muted, (dev.volume * 100.0).round() as u8);
                 }
-                false
+                (false, 0)
             });
             ShellModel::show_osd(
                 model,
@@ -444,7 +665,7 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
                     "Sound",
                     if muted { "Muted" } else { "Unmuted" },
                     "audio",
-                    if muted { Some(0) } else { Some(64) },
+                    if muted { Some(0) } else { Some(pct) },
                 ),
                 cx,
             );
@@ -454,7 +675,7 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
                 model,
                 OsdFeedback::show(
                     "Quick settings",
-                    format!("{id:?} panel scheduled in Phase 3"),
+                    format!("{id:?} overlay lands in Phase 3"),
                     "info",
                     None,
                 ),
@@ -464,25 +685,31 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
     }
 }
 
+/// Cinematic floating Workspace Atlas ribbon projecting `hyprlume-comp` scrollable columns.
 fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
     let cards = state.atlas.cards(&state.comp);
+    let total_ws = cards.len();
+    let total_win = state.comp.windows.len();
 
-    let mut strip = div().flex().gap(px(12.0)).w_full();
+    let mut strip = div().flex().gap(px(14.0)).w_full();
     for (idx, card) in cards.into_iter().enumerate() {
+        let hover_border = color(theme.copper);
         let mut map = div()
             .relative()
-            .w(px(220.0))
-            .h(px(110.0))
-            .rounded(px(8.0))
+            .w(px(266.0))
+            .h(px(138.0))
+            .rounded(px(theme.metrics.radius_tile))
             .bg(color(theme.glass_deep))
             .border_1()
             .border_color(color(if card.is_focused || card.is_selected {
                 theme.copper
             } else {
                 theme.rim
-            }));
+            }))
+            .hover(move |s| s.border_color(hover_border))
+            .overflow_hidden();
 
         if card.tiles.is_empty() {
             map = map.flex().items_center().justify_center().child(
@@ -490,7 +717,7 @@ fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHost
                     .text_size(px(theme.typography.caption))
                     .text_color(color(theme.ink_faint))
                     .font_family(theme.typography.mono)
-                    .child("Empty"),
+                    .child("Empty canvas"),
             );
         } else {
             for tile in card.tiles {
@@ -501,7 +728,7 @@ fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHost
                         .top(relative(tile.y))
                         .w(relative(tile.w))
                         .h(relative(tile.h))
-                        .rounded(px(4.0))
+                        .rounded(px(8.0))
                         .bg(color(if tile.is_focused {
                             theme.copper_tint
                         } else {
@@ -511,14 +738,23 @@ fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHost
                         .border_color(color(if tile.is_focused {
                             theme.copper
                         } else {
-                            theme.rim
+                            theme.rim_highlight
                         }))
                         .flex()
+                        .flex_col()
                         .items_center()
                         .justify_center()
-                        .text_size(px(theme.typography.micro))
-                        .text_color(color(theme.ink))
-                        .child(tile.app),
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.caption))
+                                .text_color(color(if tile.is_focused {
+                                    theme.copper
+                                } else {
+                                    theme.ink
+                                }))
+                                .child(tile.app),
+                        ),
                 );
             }
         }
@@ -530,7 +766,8 @@ fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHost
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
+                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let demo = model_pick.update(cx, |m, cx| {
                         m.state.atlas.selected_index = idx;
@@ -552,41 +789,68 @@ fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHost
                 .child(map)
                 .child(
                     div()
-                        .text_size(px(theme.typography.body))
-                        .text_color(color(theme.ink))
-                        .child(card.label),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(if card.is_focused {
-                            theme.copper
-                        } else {
-                            theme.ink_dim
-                        }))
-                        .child(if card.is_focused {
-                            format!("Current · {} windows", card.window_count)
-                        } else {
-                            format!("{} windows", card.window_count)
-                        }),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .text_color(color(theme.ink))
+                                .child(card.label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.caption))
+                                .font_family(theme.typography.mono)
+                                .text_color(color(if card.is_focused {
+                                    theme.copper
+                                } else {
+                                    theme.ink_dim
+                                }))
+                                .child(if card.is_focused {
+                                    format!("ACTIVE · {}", card.window_count)
+                                } else {
+                                    format!("{} win", card.window_count)
+                                }),
+                        ),
                 ),
         );
     }
 
     let model_close = model.clone();
     glass_surface(theme)
-        .w(px(780.0))
+        .w(px(884.0))
         .p(px(20.0))
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .gap(px(16.0))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(editorial_heading(theme, "Workspace atlas"))
-                .child(caldera_button(theme, "Close", false).on_mouse_down(
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(editorial_heading(theme, "Workspace atlas"))
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(color(theme.glass_deep))
+                                .border_1()
+                                .border_color(color(theme.rim))
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_dim))
+                                .child(format!("{total_ws} spaces · {total_win} windows")),
+                        ),
+                )
+                .child(icon_button(theme, "×").on_mouse_down(
                     MouseButton::Left,
                     move |_, _, cx| {
                         model_close.update(cx, |m, cx| {
@@ -600,6 +864,7 @@ fn render_workspace_atlas(model: &Entity<ShellModel>, cx: &mut Context<SheetHost
         .child(strip)
 }
 
+/// Spotlight-grade Floating Command Lens for Apps & live Windows.
 fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
@@ -607,21 +872,30 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
     let mode = state.launcher.mode;
     let heading = match mode {
         LauncherMode::Apps => "Applications",
-        LauncherMode::Windows => "Windows",
+        LauncherMode::Windows => "Open windows",
     };
 
-    let mut list = div().flex().flex_col().gap(px(6.0)).w_full();
-    for (idx, item) in items.iter().take(8).enumerate() {
+    let mut list = div().flex().flex_col().gap(px(7.0)).w_full();
+    for (idx, item) in items.iter().take(7).enumerate() {
         let active = idx == state.launcher.selected;
         let model_item = model.clone();
         let chosen = item.clone();
+        let monogram: String = item
+            .title()
+            .chars()
+            .next()
+            .unwrap_or('•')
+            .to_uppercase()
+            .collect();
+
         list = list.child(
             caldera_card(theme, active)
                 .px(px(12.0))
-                .py(px(9.0))
+                .py(px(10.0))
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let demo = model_item.update(cx, |m, cx| {
                         m.state.launcher.selected = idx;
@@ -643,14 +917,70 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                 })
                 .child(
                     div()
-                        .text_size(px(theme.typography.body))
-                        .child(item.title().to_owned()),
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(34.0))
+                                .h(px(34.0))
+                                .rounded(px(10.0))
+                                .bg(color(if active {
+                                    theme.copper
+                                } else {
+                                    theme.glass_deep
+                                }))
+                                .border_1()
+                                .border_color(color(if active {
+                                    theme.rim_specular
+                                } else {
+                                    theme.rim
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.caption))
+                                .text_color(color(if active {
+                                    theme.on_accent
+                                } else {
+                                    theme.accent
+                                }))
+                                .child(monogram),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typography.body))
+                                        .text_color(color(theme.ink))
+                                        .child(item.title().to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(theme.typography.caption))
+                                        .text_color(color(theme.ink_dim))
+                                        .child(item.subtitle().to_owned()),
+                                ),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink_dim))
-                        .child(item.subtitle().to_owned()),
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(color(theme.glass_deep))
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(if active {
+                            theme.copper
+                        } else {
+                            theme.ink_faint
+                        }))
+                        .child("↵"),
                 ),
         );
     }
@@ -660,11 +990,11 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
     let model_close = model.clone();
 
     glass_surface(theme)
-        .w(px(580.0))
+        .w(px(620.0))
         .p(px(18.0))
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(14.0))
         .child(
             div()
                 .flex()
@@ -674,28 +1004,37 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                 .child(
                     div()
                         .flex()
-                        .gap(px(6.0))
-                        .child(chip(theme, "Apps", mode == LauncherMode::Apps).on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_apps.update(cx, |m, cx| {
-                                    m.state.launcher.open_mode(LauncherMode::Apps);
-                                    cx.notify();
-                                });
-                            },
-                        ))
+                        .items_center()
+                        .gap(px(8.0))
                         .child(
-                            chip(theme, "Windows", mode == LauncherMode::Windows).on_mouse_down(
-                                MouseButton::Left,
-                                move |_, _, cx| {
-                                    model_wins.update(cx, |m, cx| {
-                                        m.state.launcher.open_mode(LauncherMode::Windows);
-                                        cx.notify();
-                                    });
-                                },
-                            ),
+                            div()
+                                .p(px(3.0))
+                                .rounded_full()
+                                .bg(color(theme.glass_deep))
+                                .border_1()
+                                .border_color(color(theme.rim))
+                                .flex()
+                                .gap(px(4.0))
+                                .child(chip(theme, "Apps", mode == LauncherMode::Apps).on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_, _, cx| {
+                                        model_apps.update(cx, |m, cx| {
+                                            m.state.launcher.open_mode(LauncherMode::Apps);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    chip(theme, "Windows", mode == LauncherMode::Windows)
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            model_wins.update(cx, |m, cx| {
+                                                m.state.launcher.open_mode(LauncherMode::Windows);
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
                         )
-                        .child(caldera_button(theme, "Close", false).on_mouse_down(
+                        .child(icon_button(theme, "×").on_mouse_down(
                             MouseButton::Left,
                             move |_, _, cx| {
                                 model_close.update(cx, |m, cx| {
@@ -710,60 +1049,25 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
         .child(
             div()
                 .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(theme.metrics.radius_tile))
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded(px(theme.metrics.radius_card))
                 .bg(color(theme.field))
                 .border_1()
-                .border_color(color(theme.rim_strong))
-                .text_size(px(theme.typography.body))
+                .border_color(color(theme.rim_highlight))
+                .text_size(px(theme.typography.label))
+                .text_color(color(if state.launcher.query.is_empty() {
+                    theme.ink_faint
+                } else {
+                    theme.ink
+                }))
                 .child(if state.launcher.query.is_empty() {
-                    "Search applications or windows…".to_owned()
+                    "Search applications or jump to a window…".to_owned()
                 } else {
                     state.launcher.query.clone()
                 }),
         )
         .child(list)
-}
-
-pub struct OsdView {
-    pub model: Entity<ShellModel>,
-}
-
-impl Render for OsdView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = &self.model.read(cx).state;
-        let theme = &state.theme;
-        let (title, detail, percent) = match state.active_osd() {
-            Some(osd) => (osd.title.clone(), osd.detail.clone(), osd.percent),
-            None => ("Volume".into(), "Caldera Speakers".into(), Some(64)),
-        };
-
-        let mut card = glass_surface(theme)
-            .w(px(320.0))
-            .p(px(14.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(theme.typography.body)).child(title))
-                    .child(
-                        div()
-                            .text_size(px(theme.typography.caption))
-                            .text_color(color(theme.ink_dim))
-                            .font_family(theme.typography.mono)
-                            .child(detail),
-                    ),
-            );
-        if let Some(pct) = percent {
-            card = card.child(progress_bar(theme, pct as f32 / 100.0));
-        }
-        card
-    }
 }
 
 fn overlay_window_options(
@@ -792,7 +1096,7 @@ fn overlay_window_options(
                     namespace: namespace.to_owned(),
                     layer: gpui::layer_shell::Layer::Overlay,
                     anchor: gpui::layer_shell::Anchor::TOP,
-                    margin: Some((px(52.0), px(0.0), px(0.0), px(0.0))),
+                    margin: Some((px(62.0), px(0.0), px(0.0), px(0.0))),
                     keyboard_interactivity: if exclusive_keyboard {
                         gpui::layer_shell::KeyboardInteractivity::OnDemand
                     } else {
@@ -830,7 +1134,6 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
             state,
             preview,
             sheet_window: None,
-            osd_window: None,
         });
 
         let bar_options = WindowOptions {

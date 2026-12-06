@@ -1,4 +1,4 @@
-//! Caldera editorial glass palette, typography, metrics, and layer-shell namespaces.
+//! Caldera Prism × Liquid Glass design tokens, typography, metrics, and layer-shell namespaces.
 
 use hyprlume_services::config::Accent;
 use serde::{Deserialize, Serialize};
@@ -72,20 +72,26 @@ impl Typography {
             editorial: "Instrument Serif",
             micro: (10.0 * s).round(),
             caption: (12.0 * s).round(),
-            body: (14.0 * s).round(),
+            body: (13.5 * s).round(),
             label: (15.0 * s).round(),
             title: (18.0 * s).round(),
             headline: (22.0 * s).round(),
-            editorial_sheet: (32.0 * s).round(),
+            editorial_sheet: (30.0 * s).round(),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
+    /// Total reserved height for the floating 3-island top bar (`10px` top gap + `38px` capsules + `4px` bottom breathing room).
     pub bar_height: f32,
+    /// Height of each floating glass island capsule in the top bar.
+    pub island_height: f32,
+    /// Outer Liquid Glass sheet radius (concentric with `radius_card` + `padding`).
     pub radius_panel: f32,
+    /// Recessed inner card radius (`radius_panel - 12px`).
     pub radius_card: f32,
+    /// Bento tile / row radius.
     pub radius_tile: f32,
     pub radius_pill: f32,
     pub gap: f32,
@@ -98,20 +104,21 @@ impl Metrics {
     pub fn scaled(scale: f32) -> Self {
         let s = scale.clamp(0.85, 1.20);
         Self {
-            bar_height: (40.0 * s).round(),
-            radius_panel: (20.0 * s).round(),
+            bar_height: (52.0 * s).round(),
+            island_height: (38.0 * s).round(),
+            radius_panel: (26.0 * s).round(),
             radius_card: (16.0 * s).round(),
-            radius_tile: (11.0 * s).round(),
+            radius_tile: (14.0 * s).round(),
             radius_pill: 999.0,
             gap: (16.0 * s).round(),
             gap_small: (10.0 * s).round(),
             gap_tight: (6.0 * s).round(),
-            margin: (20.0 * s).round(),
+            margin: (18.0 * s).round(),
         }
     }
 }
 
-/// Complete Caldera editorial glass token set.
+/// Complete Caldera Prism × Liquid Glass token set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalderaTheme {
     pub high_contrast: bool,
@@ -129,12 +136,15 @@ pub struct CalderaTheme {
     pub copper: RgbaHex,
     pub copper_tint: RgbaHex,
     pub accent: RgbaHex,
+    pub accent_tint: RgbaHex,
     pub mint: RgbaHex,
     pub amber: RgbaHex,
     pub rose: RgbaHex,
 
-    // Surfaces (translucent when compositor Liquid Glass is active, opaque in reduced/high-contrast)
+    // Translucent Liquid Glass & recessed smoked-obsidian surfaces
     pub bar: RgbaHex,
+    pub island: RgbaHex,
+    pub island_hover: RgbaHex,
     pub glass_top: RgbaHex,
     pub glass: RgbaHex,
     pub glass_deep: RgbaHex,
@@ -145,8 +155,9 @@ pub struct CalderaTheme {
     pub control_hover: RgbaHex,
     pub scrim: RgbaHex,
 
-    // Hairline rims & dividers
+    // Optical specular rims & dividers
     pub rim: RgbaHex,
+    pub rim_specular: RgbaHex,
     pub rim_highlight: RgbaHex,
     pub rim_strong: RgbaHex,
     pub divider: RgbaHex,
@@ -163,23 +174,31 @@ impl CalderaTheme {
         reduced_effects: bool,
     ) -> Self {
         let accent = match accent_kind {
-            Accent::Cyan => RgbaHex::rgb(0x82dcd8),
-            Accent::Violet => RgbaHex::rgb(0xbba6ff),
-            Accent::Mint => RgbaHex::rgb(0x94eab9),
+            Accent::Cyan => RgbaHex::rgb(0x7ce8e0),
+            Accent::Violet => RgbaHex::rgb(0xc0abff),
+            Accent::Mint => RgbaHex::rgb(0x8ff0b8),
         };
         let copper = if high_contrast {
-            RgbaHex::rgb(0xffd19e)
+            RgbaHex::rgb(0xffd4a3)
         } else {
-            RgbaHex::rgb(0xf3a56e)
+            RgbaHex::rgb(0xf59e6c)
         };
-        // Over compositor Liquid Glass we keep sheet alpha lower so live-window blur breathes through;
-        // reduced_effects and high_contrast use near-opaque petrol surfaces.
+
+        // True Liquid Glass: keep outer shell alpha airy (~58% over live refracted blur)
+        // while reduced_effects and high_contrast step up to near-opaque/solid petrol.
         let glass_alpha = if high_contrast {
             0xff
         } else if reduced_effects {
             0xf2
         } else {
-            0xd8
+            0x96
+        };
+        let island_alpha = if high_contrast {
+            0xff
+        } else if reduced_effects {
+            0xf4
+        } else {
+            0xa4
         };
 
         Self {
@@ -190,79 +209,88 @@ impl CalderaTheme {
             ink: if high_contrast {
                 RgbaHex::rgb(0xffffff)
             } else {
-                RgbaHex::rgb(0xf5edda)
+                RgbaHex::rgb(0xf7f1e3)
             },
             ink_dim: if high_contrast {
-                RgbaHex::rgb(0xedf5f4)
+                RgbaHex::rgb(0xedf6f5)
             } else {
-                RgbaHex::rgb(0xb8c7c2)
+                RgbaHex::rgb(0xb4c7c3)
             },
             ink_faint: if high_contrast {
-                RgbaHex::rgb(0xd8e9e6)
+                RgbaHex::rgb(0xd8eae7)
             } else {
-                RgbaHex::rgb(0x839691)
+                RgbaHex::rgb(0x7e9490)
             },
-            on_accent: RgbaHex::rgb(0x0b1617),
+            on_accent: RgbaHex::rgb(0x091315),
             copper,
-            copper_tint: copper.with_alpha(if high_contrast { 0x48 } else { 0x2b }),
+            copper_tint: copper.with_alpha(if high_contrast { 0x52 } else { 0x2e }),
             accent,
-            mint: RgbaHex::rgb(0x72e5b2),
-            amber: RgbaHex::rgb(0xf2bf7c),
-            rose: RgbaHex::rgb(0xf28b96),
-            bar: if high_contrast {
-                RgbaHex::rgb(0x080f11)
+            accent_tint: accent.with_alpha(if high_contrast { 0x48 } else { 0x26 }),
+            mint: RgbaHex::rgb(0x6ee7b7),
+            amber: RgbaHex::rgb(0xf5c378),
+            rose: RgbaHex::rgb(0xf48b99),
+            // Transparent bar canvas so floating glass islands breathe over wallpaper/windows
+            bar: RgbaHex::new(0x0000_0000),
+            island: if high_contrast {
+                RgbaHex::rgb(0x070e10)
             } else {
-                RgbaHex::rgb(0x0e1a1b).with_alpha(if reduced_effects { 0xf5 } else { 0xdc })
+                RgbaHex::rgb(0x0b1618).with_alpha(island_alpha)
+            },
+            island_hover: if high_contrast {
+                RgbaHex::rgb(0x111f23)
+            } else {
+                RgbaHex::rgb(0x142629).with_alpha(if reduced_effects { 0xfa } else { 0xc6 })
             },
             glass_top: if high_contrast {
-                RgbaHex::rgb(0x0b1214)
+                RgbaHex::rgb(0x0c1417)
             } else {
-                RgbaHex::rgb(0x1b2e2e).with_alpha(glass_alpha)
+                RgbaHex::rgb(0x172b2d).with_alpha(glass_alpha)
             },
             glass: if high_contrast {
                 RgbaHex::rgb(0x070d0f)
             } else {
-                RgbaHex::rgb(0x101f20).with_alpha(glass_alpha)
+                RgbaHex::rgb(0x0a1416).with_alpha(glass_alpha)
             },
             glass_deep: if high_contrast {
-                RgbaHex::rgb(0x060b0d)
+                RgbaHex::rgb(0x050a0c)
             } else {
-                RgbaHex::rgb(0x0b1617).with_alpha(0xf0)
+                RgbaHex::rgb(0x071012).with_alpha(if reduced_effects { 0xf4 } else { 0xc4 })
             },
             card: if high_contrast {
-                RgbaHex::rgb(0x101c1f)
+                RgbaHex::rgb(0x101d20)
             } else {
-                RgbaHex::rgb(0x172a2b).with_alpha(0x80)
+                RgbaHex::rgb(0x132426).with_alpha(if reduced_effects { 0xec } else { 0x82 })
             },
             card_hover: if high_contrast {
-                RgbaHex::rgb(0x18282c)
+                RgbaHex::rgb(0x192c30)
             } else {
-                RgbaHex::rgb(0x213838).with_alpha(0xa8)
+                RgbaHex::rgb(0x1c3437).with_alpha(if reduced_effects { 0xf5 } else { 0xad })
             },
             field: if high_contrast {
                 RgbaHex::rgb(0x060c0e)
             } else {
-                RgbaHex::rgb(0x0c1718).with_alpha(0xd0)
+                RgbaHex::rgb(0x081113).with_alpha(if reduced_effects { 0xf2 } else { 0xb8 })
             },
             control: if high_contrast {
-                RgbaHex::rgb(0x152326)
+                RgbaHex::rgb(0x152528)
             } else {
-                RgbaHex::rgb(0x1c2e2f).with_alpha(0xb0)
+                RgbaHex::rgb(0x182b2d).with_alpha(if reduced_effects { 0xef } else { 0x9c })
             },
             control_hover: if high_contrast {
-                RgbaHex::rgb(0x1f3236)
+                RgbaHex::rgb(0x20363b)
             } else {
-                RgbaHex::rgb(0x253b3c).with_alpha(0xd4)
+                RgbaHex::rgb(0x233d40).with_alpha(if reduced_effects { 0xf8 } else { 0xc8 })
             },
-            scrim: RgbaHex::rgb(0x071113).with_alpha(if high_contrast { 0xcc } else { 0x80 }),
-            rim: RgbaHex::rgb(0xf5edda).with_alpha(if high_contrast { 0xd8 } else { 0x2c }),
-            rim_highlight: RgbaHex::rgb(0xf5edda).with_alpha(if high_contrast {
-                0xf2
+            scrim: RgbaHex::rgb(0x060e10).with_alpha(if high_contrast { 0xd0 } else { 0x6e }),
+            rim: RgbaHex::rgb(0xdff0ec).with_alpha(if high_contrast { 0xdc } else { 0x28 }),
+            rim_specular: RgbaHex::rgb(0xffffff).with_alpha(if high_contrast { 0xf5 } else { 0x56 }),
+            rim_highlight: RgbaHex::rgb(0xf7f1e3).with_alpha(if high_contrast {
+                0xf5
             } else {
-                0x4d
+                0x46
             }),
-            rim_strong: copper.with_alpha(if high_contrast { 0xf5 } else { 0x94 }),
-            divider: RgbaHex::rgb(0xc2d6cc).with_alpha(if high_contrast { 0x8a } else { 0x24 }),
+            rim_strong: copper.with_alpha(if high_contrast { 0xf5 } else { 0xb4 }),
+            divider: RgbaHex::rgb(0xc8dcd6).with_alpha(if high_contrast { 0x8e } else { 0x22 }),
             typography: Typography::scaled(scale),
             metrics: Metrics::scaled(scale),
         }
@@ -282,9 +310,9 @@ mod tests {
     #[test]
     fn caldera_theme_respects_contrast_and_reduced_effects() {
         let normal = CalderaTheme::default();
-        assert_eq!(normal.ink, RgbaHex::rgb(0xf5edda));
-        assert_eq!(normal.copper, RgbaHex::rgb(0xf3a56e));
-        assert!(normal.glass.a() < 0xf0);
+        assert_eq!(normal.ink, RgbaHex::rgb(0xf7f1e3));
+        assert_eq!(normal.copper, RgbaHex::rgb(0xf59e6c));
+        assert!(normal.glass.a() < 0xb0);
 
         let reduced = CalderaTheme::new(Accent::Cyan, 1.0, false, true);
         assert!(reduced.glass.a() > normal.glass.a());
@@ -292,6 +320,6 @@ mod tests {
         let hc = CalderaTheme::new(Accent::Mint, 1.1, true, false);
         assert_eq!(hc.ink, RgbaHex::rgb(0xffffff));
         assert_eq!(hc.glass.a(), 0xff);
-        assert_eq!(hc.accent, RgbaHex::rgb(0x94eab9));
+        assert_eq!(hc.accent, RgbaHex::rgb(0x8ff0b8));
     }
 }
