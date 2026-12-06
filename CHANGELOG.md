@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.0 — 2026-12-06
+
+- Unify the Quickshell desktop shell around the **Caldera editorial glass**
+  design system across 51 QML files: layered warm-petrol frosted surfaces with a
+  top-edge specular sheen, warm paper ink, sage-mist secondary ink, copper
+  highlights, and Instrument Serif editorial panel headings.
+- Upgrade `GlassSurface`, `GlassButton`, `GlassSlider`, `IconTile`, `ActionRow`,
+  `GlassCheckBox`, `Chip`, `PanelHeader`, `SystemFeedback`, and `Gauge` with
+  Caldera tokens, copper focus rings, gradient slider tracks, and Caldera-tuned
+  liquid-glass shader reflections while preserving high-contrast and
+  reduced-effects modes.
+- Elevate primary surfaces (`topbar`, Workspace Atlas, Quick Settings recessed
+  volume card and icon-badge tiles, `SystemPanel` precision metric cards,
+  Command palette, and App Launcher) and migrate all overlay modules
+  (`connectivity`, `power`, `audio`, `notifications`, `settings`, `tray`,
+  `tools`, `storage`, and `polkit`) away from legacy hardcoded colors.
+- Update the project website (`site/`) and `README.md` to match the Caldera
+  editorial glass palette and design standard.
+
 ## 0.7.0 — 2026-11-21
 
 - Empty workspaces show an atlas of open windows over the new Caldera wallpaper.

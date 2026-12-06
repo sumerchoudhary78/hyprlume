@@ -47,16 +47,16 @@ Caldera wallpaper in **Settings → Desktop**.
 ### Try the desktop in a window
 
 On Linux with Quickshell installed, run the interactive sample session from the
-0.7.0 release. It uses simulated devices and workspaces.
+0.8.0 release. It uses simulated devices and workspaces.
 
 ```sh
-git clone --branch v0.7.0 --depth 1 https://github.com/sumerchoudhary78/hyprlume.git
+git clone --branch v0.8.0 --depth 1 https://github.com/sumerchoudhary78/hyprlume.git
 cd hyprlume
 quickshell -p ./shell/design-preview.qml
 ```
 
 To use the atlas with your own windows, install the Arch package or build the
-release from source. [Install on Arch](#install-on-arch) · [Build from source](#build-from-source) · [v0.7.0 release](https://github.com/sumerchoudhary78/hyprlume/releases/tag/v0.7.0)
+release from source. [Install on Arch](#install-on-arch) · [Build from source](#build-from-source) · [v0.8.0 release](https://github.com/sumerchoudhary78/hyprlume/releases/tag/v0.8.0)
 
 <details>
 <summary>Watch the v0.5.0 demo (39 seconds)</summary>
@@ -116,7 +116,7 @@ There is no cloud endpoint, transcript database, or screen recording by default.
 ## Install on Arch
 
 Install or upgrade the `hyprlume` package from the AUR. The workspace atlas is
-included from **0.7.0-1**. [AUR package](https://aur.archlinux.org/packages/hyprlume)
+included from **0.8.0-1**. [AUR package](https://aur.archlinux.org/packages/hyprlume)
 
 ```sh
 yay -S hyprlume

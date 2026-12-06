@@ -1,6 +1,6 @@
 # Maintainer: sumerjakhar78 (AUR), sumerchoudhary78 (GitHub)
 pkgname=hyprlume
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='Workspace atlas, desktop shell and local English voice companion for Hyprland'
 arch=('x86_64' 'aarch64')
