@@ -101,7 +101,7 @@
         </button>
         <nav class="site-nav" id="site-nav" aria-label="Main navigation">
           <a href="#desktop">The desktop</a>
-          <a href="#intelligence">Local intelligence</a>
+          <a href="#liquid-glass">Liquid Glass</a>
           <a href="#install">Get started</a>
           <a
             class="nav-source"
@@ -119,12 +119,12 @@
         <div class="hero-topline">
           <a
             class="release-pill"
-            href="https://github.com/sumerchoudhary78/hyprlume/releases/tag/v0.8.0"
-            ><span class="status-light"></span>v0.8.0
-            <span class="pill-divider">/</span> desktop preview
+            href="https://github.com/sumerchoudhary78/hyprlume"
+            ><span class="status-light"></span>0.9.0-dev
+            <span class="pill-divider">/</span> pure-Rust GPUI
             <span aria-hidden="true">↗</span></a
           ><span class="eyebrow hero-coordinate"
-            >BUILT FOR LINUX. OPEN BY DESIGN.</span
+            >PURE RUST. GPU-ACCELERATED. WAYLAND NATIVE.</span
           >
         </div>
         <div class="hero-heading">
@@ -133,11 +133,12 @@
           </h1>
           <div class="hero-intro">
             <p>
-              Find a window by its shape and click straight into it. Hyprlume
-              brings a workspace atlas and local voice controls to Hyprland.
+              A pure-Rust Wayland desktop environment built on GPUI and a
+              custom scrollable-tiling niri compositor fork with Caldera
+              Liquid Glass.
             </p>
             <a class="button button-primary" href="#install"
-              >Install on Arch<svg class="icon" aria-hidden="true">
+              >Build on Arch<svg class="icon" aria-hidden="true">
                 <use href="#icon-arrow" /></svg></a
             ><a
               class="text-link hero-secondary"
@@ -163,8 +164,9 @@
           </div>
           <figcaption>
             <span
-              ><span class="tiny-square"></span>Actual Quickshell render
-              <span class="caption-divider">/</span> sample session data</span
+              ><span class="tiny-square"></span>Caldera editorial glass
+              <span class="caption-divider">/</span> Workspace Atlas &amp; Top
+              Bar</span
             ><a href="#desktop"
               >Take a closer look <span aria-hidden="true">↓</span></a
             >
@@ -174,11 +176,9 @@
           <span class="eyebrow">THE FOUNDATION</span>
           <div>
             <span>Rust</span
-            ><span>Quickshell<span class="tech-detail"> / QML</span></span
-            ><span>Wayland</span><span>Hyprland</span
-            ><a href="https://github.com/sumerchoudhary78/HyprPilot"
-              >HyprPilot <span aria-hidden="true">↗</span></a
-            >
+            ><span>GPUI<span class="tech-detail"> / wgpu Vulkan</span></span
+            ><span>Wayland<span class="tech-detail"> / wlr-layer-shell</span></span
+            ><span>hyprlume-comp<span class="tech-detail"> / niri fork</span></span>
           </div>
         </div>
       </section>
@@ -312,40 +312,41 @@
 
       <section
         class="intelligence-section section-space container"
-        id="intelligence"
-        aria-labelledby="intelligence-title"
+        id="liquid-glass"
+        aria-labelledby="liquid-glass-title"
       >
         <div class="intelligence-copy">
           <p class="eyebrow">
-            <span class="section-number">02</span> INTELLIGENCE, CLOSER TO HOME
+            <span class="section-number">02</span> COMPOSITOR-OWNED OPTICS
           </p>
-          <h2 id="intelligence-title">
-            Your voice.<br /><span class="muted">Your machine.</span>
+          <h2 id="liquid-glass-title">
+            Liquid Glass.<br /><span class="muted">Zero compromises.</span>
           </h2>
           <p class="section-intro">
-            Say “Hey Pilot.” Switch a workspace, open your terminal, or set the
-            volume. Small English voice models run locally, and direct commands
-            work without an LLM.
+            <code>hyprlume-comp</code> runs a live-window dual-Kawase blur
+            and luminance-adaptive Caldera Liquid Glass pass behind every
+            <code>hyprlume-*</code> layer-shell surface—blurring real
+            applications, not just static wallpaper.
           </p>
           <a
             class="text-link"
-            href="https://github.com/sumerchoudhary78/hyprlume/blob/main/docs/voice.md"
-            >Meet your local companion <span aria-hidden="true">↗</span></a
+            href="https://github.com/sumerchoudhary78/hyprlume/blob/main/docs/architecture.md"
+            >Read the Liquid Glass spec <span aria-hidden="true">↗</span></a
           >
           <div class="privacy-note">
             <svg class="icon" aria-hidden="true">
               <use href="#icon-spark" />
             </svg>
             <p>
-              The microphone starts off. Voice commands preview by default.
-              Dictation stays text.
+              Toggle Reduced Effects in Quick Settings to switch instantly to
+              high-legibility solid petrol surfaces.
             </p>
           </div>
         </div>
-        <div class="voice-demo" aria-label="Illustrated local command flow">
+        <div class="voice-demo" aria-label="Interactive layer-shell surface preview">
           <div class="demo-heading">
-            <span class="eyebrow">LOCAL COMMAND FLOW</span
-            ><span class="demo-label">ILLUSTRATION</span>
+            <span class="eyebrow">WLR-LAYER-SHELL SURFACES</span
+            ><span class="demo-label">LIVE IPC</span>
           </div>
           <div class="waveform" aria-hidden="true">
             <span></span><span></span><span></span><span></span><span></span
@@ -356,36 +357,36 @@
             ><span></span><span></span><span></span><span></span><span></span
             ><span></span><span></span><span></span>
           </div>
-          <p class="wake-phrase">“Hey Pilot.”</p>
+          <p class="wake-phrase">hyprlume-shell</p>
           <div
             class="command-examples"
             role="group"
-            aria-label="Choose an illustrated command"
+            aria-label="Choose a shell surface"
           >
             <button type="button" aria-pressed="true" data-command="workspace">
-              Workspace</button
+              Atlas</button
             ><button type="button" aria-pressed="false" data-command="terminal">
-              Terminal</button
+              Launcher</button
             ><button type="button" aria-pressed="false" data-command="volume">
-              Volume
+              Quick Settings
             </button>
           </div>
           <div class="command-result" aria-live="polite" aria-atomic="true">
             <p class="demo-transcript" id="demo-transcript">
-              “Switch to workspace two.”
+              Namespace: hyprlume-sheet · Layer::Overlay
             </p>
             <div class="plan-line">
               <span class="plan-number">01</span
-              ><span id="demo-plan">Switch to workspace 2</span
-              ><span class="preview-badge">PREVIEW</span>
+              ><span id="demo-plan">Focus workspace column via hyprlume-comp IPC</span
+              ><span class="preview-badge">GPUI</span>
             </div>
             <p class="confirmation-note">
-              <span class="status-light"></span>Your confirmation comes next.
+              <span class="status-light"></span>Dual-Kawase live-window blur active.
             </p>
           </div>
           <div class="demo-footer">
-            <span>WAKE → RECOGNIZE → REVIEW</span
-            ><span>No audio recorded on this page</span>
+            <span>GPUI → UNIX IPC → HYPRLUME-COMP</span
+            ><span>Two isolated Rust processes</span>
           </div>
         </div>
       </section>
@@ -403,8 +404,9 @@
               Built to belong<br /><span class="muted">on Linux.</span>
             </h2>
             <p class="section-intro">
-              Rust owns the services. Quickshell renders the shell. HyprPilot
-              handles typed desktop actions. Each layer has a clear job.
+              One pure-Rust stack from compositor to pixels. GPUI renders every
+              overlay over Vulkan while <code>hyprlume-comp</code> owns windows,
+              input, and live-window Liquid Glass.
             </p>
             <a
               class="text-link"
@@ -416,25 +418,25 @@
             <div class="stack-layer stack-shell">
               <span class="stack-index">UI</span>
               <div>
-                <h3>Quickshell + QML</h3>
-                <p>Caldera frosted glass, Instrument Serif headers and input</p>
+                <h3>hyprlume-shell (GPUI)</h3>
+                <p>Caldera editorial glass, wgpu Vulkan &amp; wlr-layer-shell</p>
               </div>
               <span class="layer-mark" aria-hidden="true">◇</span>
             </div>
-            <div class="stack-connector"><span>PRIVATE UNIX SOCKET</span></div>
+            <div class="stack-connector"><span>ASYNC UNIX IPC + D-BUS</span></div>
             <div class="stack-layer stack-rust">
               <span class="stack-index">CORE</span>
               <div>
                 <h3>Rust services</h3>
-                <p>Voice · commands · NetworkManager · BlueZ</p>
+                <p>NetworkManager · BlueZ · PipeWire · Polkit · UDisks2</p>
               </div>
               <span class="layer-mark" aria-hidden="true">{ }</span>
             </div>
             <div class="stack-layer stack-base">
-              <span class="stack-index">BASE</span>
+              <span class="stack-index">COMP</span>
               <div>
-                <h3>Hyprland + Wayland</h3>
-                <p>Your windows, workspaces and input</p>
+                <h3>hyprlume-comp (niri fork)</h3>
+                <p>Scrollable tiling, Wayland &amp; live-window Liquid Glass</p>
               </div>
               <span class="layer-mark" aria-hidden="true">↗</span>
             </div>
@@ -543,32 +545,33 @@
           </div>
           <div role="tabpanel" id="panel-arch" aria-labelledby="tab-arch">
             <div class="code-heading">
-              <span>01 / INSTALL FROM THE AUR</span
+              <span>01 / BUILD THE GPUI SHELL</span
               ><button
                 class="copy-button"
                 type="button"
                 data-copy="arch-command"
-                aria-label="Copy AUR install command"
+                aria-label="Copy GPUI shell build command"
               >
                 <svg class="icon" aria-hidden="true">
                   <use href="#icon-copy" /></svg
                 ><span>Copy</span>
               </button>
             </div>
-            <pre><code id="arch-command">yay -S hyprlume</code></pre>
+            <pre><code id="arch-command">cargo build --release -p hyprlume-shell --features gpui-backend</code></pre>
             <p class="code-help">
-              Prefer paru? Use <code>paru -S hyprlume</code>.
+              Requires Rust 1.95+, Wayland, Vulkan, and D-Bus headers on Linux.
             </p>
             <p class="code-heading startup-label">
-              02 / START IN TWO TERMINALS
+              02 / RUN THE INTERACTIVE DEMO
             </p>
             <div class="terminal-pair">
-              <div><span>TERMINAL 01</span><code>hyprlume daemon</code></div>
-              <div><span>TERMINAL 02</span><code>hyprlume shell</code></div>
+              <div><span>LAYER SHELL</span><code>./target/release/hyprlume-shell --demo</code></div>
+              <div><span>WINDOWED</span><code>./target/release/hyprlume-shell --demo --preview</code></div>
             </div>
             <p class="install-footnote">
-              Run inside your Hyprland session. The package does not replace
-              your desktop configuration or enable services automatically.
+              Attaches directly to your active Wayland session via
+              <code>wlr-layer-shell</code> with synthetic sample workspaces and
+              devices.
             </p>
           </div>
           <div
@@ -578,12 +581,12 @@
             hidden
           >
             <div class="code-heading">
-              <span>01 / CLONE &amp; BUILD</span
+              <span>01 / BUILD HYPRLUME-COMP</span
               ><button
                 class="copy-button"
                 type="button"
                 data-copy="source-command"
-                aria-label="Copy source build commands"
+                aria-label="Copy hyprlume-comp build command"
               >
                 <svg class="icon" aria-hidden="true">
                   <use href="#icon-copy" /></svg
@@ -592,30 +595,25 @@
             </div>
             <pre
               class="source-code"
-            ><code id="source-command">git clone https://github.com/sumerchoudhary78/hyprlume.git
-cd hyprlume
-cargo build --release --locked</code></pre>
+            ><code id="source-command">cargo build --release --bin niri</code></pre>
             <p class="code-help">
-              Rust 1.90+, D-Bus development headers and pkg-config. Install the
-              Quickshell/Qt and Hyprland runtime dependencies first; see the
-              <a
-                href="https://github.com/sumerchoudhary78/hyprlume#build-from-source"
-                >source build guide</a
-              >.
+              Custom <code>niri</code> fork with stripped built-in UI chrome
+              and Caldera Liquid Glass blur rules in
+              <code>resources/hyprlume-comp.kdl</code>.
             </p>
             <p class="code-heading startup-label">
-              02 / START IN TWO TERMINALS
+              02 / STARTUP CONFIG
             </p>
             <div class="source-start">
-              <code>./target/release/hyprlume daemon</code
-              ><code>./target/release/hyprlume shell --path ./shell</code>
+              <code>spawn-at-startup "hyprlume-shell"</code
+              ><code>background-effect { blur true; xray false; }</code>
             </div>
           </div>
           <div class="install-panel-footer">
-            <span>Voice models are a separate, opt-in download.</span
+            <span>Unified AUR package for both binaries lands in Phase 4.</span
             ><a
-              href="https://github.com/sumerchoudhary78/hyprlume/blob/main/docs/setup.md"
-              >Full setup guide <span aria-hidden="true">↗</span></a
+              href="https://github.com/sumerchoudhary78/hyprlume/blob/main/README.md"
+              >Read the README <span aria-hidden="true">↗</span></a
             >
           </div>
         </div>
@@ -634,35 +632,35 @@ cargo build --release --locked</code></pre>
               >
             </summary>
             <p>
-              Hyprlume runs on Hyprland and provides a status bar, workspace atlas,
-              launcher and desktop services. Start it in an existing Hyprland
-              session or choose the optional Hyprlume session at login.
+              Yes. Hyprlume pairs <code>hyprlume-comp</code> (a scrollable-tiling
+              Wayland compositor) with <code>hyprlume-shell</code> (a pure-Rust
+              GPUI shell) and native Rust desktop services for audio, wireless,
+              notifications, power, locking, and storage.
             </p>
           </details>
           <details>
             <summary>
-              Does the voice companion need the cloud?<span aria-hidden="true"
+              Why pure Rust + GPUI instead of Qt/Quickshell?<span
+                aria-hidden="true"
                 >+</span
               >
             </summary>
             <p>
-              No. English wake-word detection, speech recognition and Piper
-              speech output run locally after downloading the models. Simple
-              desktop commands use a direct parser. An optional local LLM can
-              plan more complex requests, with confirmation before
-              model-generated actions run.
+              One language, one toolchain, and direct GPU rendering via Vulkan
+              with native <code>wlr-layer-shell</code> surfaces. Keeping
+              <code>hyprlume-comp</code> and <code>hyprlume-shell</code> as two
+              separate Rust binaries gives crash isolation while letting the
+              compositor own real live-window Liquid Glass blur.
             </p>
           </details>
           <details>
             <summary>
-              Can I use it outside Arch Linux?<span aria-hidden="true">+</span>
+              How is Hyprlume licensed?<span aria-hidden="true">+</span>
             </summary>
             <p>
-              The source is available for Linux systems with the required
-              Hyprland, Quickshell, Qt and audio dependencies. The packaged and
-              physical-session checks currently focus on Arch x86_64. Other
-              distributions, aarch64, multiple monitors and driver combinations
-              still need qualification.
+              <code>hyprlume-shell</code> and its workspace crates are dual-licensed
+              under MIT OR Apache-2.0. The <code>hyprlume-comp</code> compositor
+              fork remains GPL-3.0-or-later, matching upstream <code>niri</code>.
             </p>
           </details>
         </div>

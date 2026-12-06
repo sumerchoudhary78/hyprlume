@@ -2,14 +2,14 @@ const viewData = {
   desktop: {
     image: "desktop",
     alt: "Four workspace maps showing tiled and floating windows over a copper relief landscape",
-    caption: "Desktop · Quickshell and Qt Quick",
-    guide: "docs/homescreen.md",
+    caption: "Desktop · GPUI & hyprlume-comp",
+    guide: "docs/plans/hyprlume-comp-gpui-plan.md",
   },
   connections: {
     image: "connections",
     alt: "The Connections overlay with Wi-Fi networks, Bluetooth devices and radio controls",
-    caption: "Connections · NetworkManager + BlueZ",
-    guide: "docs/connectivity.md",
+    caption: "Connections · Native Rust D-Bus",
+    guide: "docs/plans/hyprlume-comp-gpui-plan.md",
   },
 };
 
@@ -59,9 +59,18 @@ for (const group of document.querySelectorAll('[role="tablist"]')) {
 }
 
 const examples = {
-  workspace: ["“Switch to workspace two.”", "Switch to workspace 2"],
-  terminal: ["“Open terminal.”", "Open configured terminal"],
-  volume: ["“Set the volume to thirty-five percent.”", "Set volume to 35%"],
+  workspace: [
+    "Namespace: hyprlume-sheet · Layer::Overlay",
+    "Focus workspace column via hyprlume-comp IPC",
+  ],
+  terminal: [
+    "Namespace: hyprlume-sheet · KeyboardInteractivity::OnDemand",
+    "Search XDG apps & live windows in GPUI",
+  ],
+  volume: [
+    "Namespace: hyprlume-sheet + hyprlume-osd",
+    "Toggle Liquid Glass, DND, volume & brightness",
+  ],
 };
 for (const button of document.querySelectorAll("[data-command]")) {
   button.addEventListener("click", () => {
