@@ -1,0 +1,77 @@
+// Default `hyprlume-comp` configuration — Caldera Editorial Glass preset.
+// Copied to ~/.config/hyprlume/compositor.kdl on first launch.
+
+spawn-at-startup "hyprlume-shell"
+
+prefer-no-csd
+
+layout {
+    gaps 12
+    center-focused-column "never"
+
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        width 2
+        active-color "#f3a56e"
+        inactive-color "#253b3c"
+    }
+
+    border {
+        off
+    }
+
+    shadow {
+        on
+        softness 28
+        spread 4
+        offset x=0 y=8
+        color "#050d0e99"
+    }
+}
+
+animations {
+    // Unified interruptible spring cadence shared with hyprlume-shell.
+    workspace-switch {
+        spring damping-ratio=0.92 stiffness=820 epsilon=0.0001
+    }
+    horizontal-view-movement {
+        spring damping-ratio=0.90 stiffness=780 epsilon=0.0001
+    }
+    window-open {
+        duration-ms 180
+        curve "ease-out-cubic"
+    }
+    window-close {
+        duration-ms 140
+        curve "ease-out-cubic"
+    }
+}
+
+window-rule {
+    geometry-corner-radius 14
+    clip-to-geometry true
+}
+
+// Liquid Glass backdrop pass rules for `hyprlume-shell` wlr-layer-shell namespaces.
+layer-rule {
+    match namespace="^hyprlume-bar$"
+    glass {
+        radius 0
+        blur-passes 3
+        blur-radius 10
+        refraction 0.0
+        specular 0.35
+    }
+}
+
+layer-rule {
+    match namespace="^hyprlume-(sheet|osd|popup|auth)$"
+    glass {
+        radius 20
+        blur-passes 4
+        blur-radius 14
+        refraction 14.0
+        specular 0.85
+    }
+}

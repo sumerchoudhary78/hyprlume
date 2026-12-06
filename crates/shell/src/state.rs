@@ -188,6 +188,8 @@ pub struct ShellState {
     pub comp: CompState,
     pub audio: AudioState,
     pub launcher: LauncherState,
+    pub atlas: crate::atlas::AtlasState,
+    pub quick_settings: crate::quick_settings::QuickSettingsState,
     pub osd: Option<OsdFeedback>,
     pub unread_notifications: usize,
     pub dnd: bool,
@@ -202,18 +204,65 @@ impl ShellState {
         } else {
             AudioState::default()
         };
+        let quick_settings = if demo {
+            crate::quick_settings::QuickSettingsState::sample()
+        } else {
+            crate::quick_settings::QuickSettingsState::default()
+        };
         Self {
             demo,
             theme,
             comp,
             audio,
             launcher: LauncherState::new(apps),
+            atlas: crate::atlas::AtlasState::default(),
+            quick_settings,
             osd: None,
             unread_notifications: if demo { 2 } else { 0 },
             dnd: false,
             recording: false,
             clock_label: "12:00".into(),
         }
+    }
+
+    pub fn close_all_sheets(&mut self) {
+        self.launcher.close();
+        self.atlas.close();
+        self.quick_settings.close();
+    }
+
+    pub fn toggle_atlas(&mut self) {
+        let was_open = self.atlas.open;
+        self.close_all_sheets();
+        if !was_open {
+            self.atlas.open_for(&self.comp);
+        }
+    }
+
+    pub fn toggle_quick_settings(&mut self) {
+        let was_open = self.quick_settings.open;
+        self.close_all_sheets();
+        if !was_open {
+            self.quick_settings.open = true;
+        }
+    }
+
+    pub fn toggle_launcher(&mut self, mode: LauncherMode) {
+        let was_open = self.launcher.open && self.launcher.mode == mode;
+        self.close_all_sheets();
+        if !was_open {
+            self.launcher.open_mode(mode);
+        }
+    }
+
+    pub fn toggle_reduced_effects(&mut self) {
+        let next = !self.theme.reduced_effects;
+        self.theme = CalderaTheme::new(
+            self.theme.accent_kind,
+            self.theme.scale,
+            self.theme.high_contrast,
+            next,
+        );
     }
 
     pub fn active_workspace_label(&self) -> String {
