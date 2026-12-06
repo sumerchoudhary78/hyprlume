@@ -1,11 +1,14 @@
 //! `hyprlume-shell` — Pure-Rust GPUI desktop shell for `hyprlume-comp`.
 
 mod atlas;
+mod overlays;
 mod quick_settings;
 mod state;
 
 #[cfg(feature = "gpui-backend")]
 mod gpui_app;
+#[cfg(feature = "gpui-backend")]
+mod gpui_overlays;
 
 use anyhow::Result;
 use clap::Parser;
@@ -89,11 +92,23 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     if let Some(sheet) = cli.open.as_deref() {
+        use overlays::ActiveSheet;
         match sheet {
-            "atlas" => shell_state.toggle_atlas(),
-            "quick-settings" | "qs" => shell_state.toggle_quick_settings(),
-            "launcher" | "apps" => shell_state.toggle_launcher(state::LauncherMode::Apps),
-            "windows" => shell_state.toggle_launcher(state::LauncherMode::Windows),
+            "atlas" => shell_state.open_sheet(ActiveSheet::Atlas),
+            "quick-settings" | "qs" => shell_state.open_sheet(ActiveSheet::QuickSettings),
+            "launcher" | "apps" => {
+                shell_state.open_sheet(ActiveSheet::Launcher(state::LauncherMode::Apps))
+            }
+            "windows" => {
+                shell_state.open_sheet(ActiveSheet::Launcher(state::LauncherMode::Windows))
+            }
+            "sound" | "audio" => shell_state.open_sheet(ActiveSheet::Sound),
+            "connections" | "wifi" => shell_state.open_sheet(ActiveSheet::Connections),
+            "notifications" | "alerts" => shell_state.open_sheet(ActiveSheet::Notifications),
+            "power" => shell_state.open_sheet(ActiveSheet::Power),
+            "tools" | "storage" => shell_state.open_sheet(ActiveSheet::Tools),
+            "tray" => shell_state.open_sheet(ActiveSheet::Tray),
+            "settings" => shell_state.open_sheet(ActiveSheet::Settings),
             _ => {}
         }
     }

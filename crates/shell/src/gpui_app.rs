@@ -8,6 +8,8 @@
 //! - `hyprlume-sheet`: Bento Quick Settings Deck, Cinematic Workspace Atlas, Spotlight Command Lens
 //! - `hyprlume-osd`: optional standalone OSD pill
 
+use crate::gpui_overlays;
+use crate::overlays::{ActiveSheet, PendingPowerAction};
 use crate::quick_settings::QuickTileId;
 use crate::state::{LauncherItem, LauncherMode, OsdFeedback, ShellState};
 use gpui::{
@@ -16,51 +18,65 @@ use gpui::{
     WindowOptions,
 };
 use hyprlume_comp_client::{CompAction, CompClient, CompRequest, WorkspaceReference};
+use hyprlume_services::audio::apply_pipewire_volume;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, column_pip, editorial_heading, glass_island,
     glass_surface, icon_button, progress_bar, quick_tile, section_divider, tactile_slider,
     vertical_divider,
 };
 use hyprlume_ui::LayerNamespaces;
+use std::borrow::Cow;
+
+const INSTRUMENT_SERIF_TTF: &[u8] =
+    include_bytes!("../../../assets/fonts/instrument-serif/InstrumentSerif-Regular.ttf");
+
+fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
+    match sheet {
+        ActiveSheet::Atlas => gpui::size(px(900.0), px(278.0)),
+        ActiveSheet::Launcher(_) => gpui::size(px(640.0), px(468.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(452.0), px(572.0)),
+        ActiveSheet::Sound => gpui::size(px(476.0), px(524.0)),
+        ActiveSheet::Connections => gpui::size(px(492.0), px(564.0)),
+        ActiveSheet::Notifications => gpui::size(px(460.0), px(432.0)),
+        ActiveSheet::Power => gpui::size(px(460.0), px(460.0)),
+        ActiveSheet::Tools => gpui::size(px(492.0), px(548.0)),
+        ActiveSheet::Tray => gpui::size(px(436.0), px(332.0)),
+        ActiveSheet::Settings => gpui::size(px(492.0), px(456.0)),
+    }
+}
 
 /// Shared reactive GPUI model backing all `hyprlume-shell` layer-shell surfaces.
 pub struct ShellModel {
     pub state: ShellState,
     pub preview: bool,
-    pub sheet_window: Option<WindowHandle<SheetHostView>>,
+    pub sheet_window: Option<(ActiveSheet, WindowHandle<SheetHostView>)>,
 }
 
 impl ShellModel {
-    fn sync_sheet_window(entity: &Entity<Self>, cx: &mut App) {
-        let (needs_sheet, existing, preview, sheet_size) = {
+    pub(crate) fn sync_sheet_window(entity: &Entity<Self>, cx: &mut App) {
+        let (target_sheet, existing, preview) = {
             let model = entity.read(cx);
-            let s = &model.state;
-            let size = if s.atlas.open {
-                Some(gpui::size(px(900.0), px(316.0)))
-            } else if s.launcher.open {
-                Some(gpui::size(px(640.0), px(520.0)))
-            } else if s.quick_settings.open {
-                Some(gpui::size(px(452.0), px(572.0)))
-            } else {
-                None
-            };
-            (size.is_some(), model.sheet_window, model.preview, size)
+            (model.state.active_sheet, model.sheet_window, model.preview)
         };
 
-        if !needs_sheet {
-            if let Some(handle) = existing {
+        let Some(sheet) = target_sheet else {
+            if let Some((_, handle)) = existing {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 entity.update(cx, |m, _| m.sheet_window = None);
             }
             return;
+        };
+
+        if let Some((opened_sheet, handle)) = existing {
+            if opened_sheet == sheet {
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
+                return;
+            }
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            entity.update(cx, |m, _| m.sheet_window = None);
         }
 
-        if let Some(handle) = existing {
-            let _ = handle.update(cx, |_, _, cx| cx.notify());
-            return;
-        }
-
-        let size = sheet_size.unwrap_or_else(|| gpui::size(px(640.0), px(480.0)));
+        let size = sheet_dimensions(sheet);
         let options = overlay_window_options(LayerNamespaces::SHEET, size, preview, true, cx);
         let model_for_sheet = entity.clone();
         if let Ok(handle) = cx.open_window(options, |_, cx| {
@@ -70,11 +86,11 @@ impl ShellModel {
                 SheetHostView { model: view_model }
             })
         }) {
-            entity.update(cx, |m, _| m.sheet_window = Some(handle));
+            entity.update(cx, |m, _| m.sheet_window = Some((sheet, handle)));
         }
     }
 
-    fn show_osd(entity: &Entity<Self>, feedback: OsdFeedback, cx: &mut App) {
+    pub(crate) fn show_osd(entity: &Entity<Self>, feedback: OsdFeedback, cx: &mut App) {
         entity.update(cx, |m, cx| {
             m.state.trigger_osd(feedback);
             cx.notify();
@@ -304,25 +320,11 @@ impl Render for TopBarView {
                     }))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let now_dnd = model_dnd.update(cx, |m, cx| {
-                            m.state.dnd = !m.state.dnd;
+                        model_dnd.update(cx, |m, cx| {
+                            m.state.toggle_sheet(ActiveSheet::Notifications);
                             cx.notify();
-                            m.state.dnd
                         });
-                        ShellModel::show_osd(
-                            &model_dnd,
-                            OsdFeedback::show(
-                                "Do not disturb",
-                                if now_dnd {
-                                    "Silenced"
-                                } else {
-                                    "Allowing alerts"
-                                },
-                                "dnd",
-                                None,
-                            ),
-                            cx,
-                        );
+                        ShellModel::sync_sheet_window(&model_dnd, cx);
                     })
                     .child(if dnd {
                         "DND".to_owned()
@@ -356,19 +358,21 @@ pub struct SheetHostView {
 
 impl Render for SheetHostView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (atlas_open, launcher_open, qs_open) = {
-            let s = &self.model.read(cx).state;
-            (s.atlas.open, s.launcher.open, s.quick_settings.open)
-        };
-
-        if atlas_open {
-            render_workspace_atlas(&self.model, cx)
-        } else if launcher_open {
-            render_launcher(&self.model, cx)
-        } else if qs_open {
-            render_quick_settings(&self.model, cx)
-        } else {
-            div()
+        let active = self.model.read(cx).state.active_sheet;
+        match active {
+            Some(ActiveSheet::Atlas) => render_workspace_atlas(&self.model, cx),
+            Some(ActiveSheet::Launcher(_)) => render_launcher(&self.model, cx),
+            Some(ActiveSheet::QuickSettings) => render_quick_settings(&self.model, cx),
+            Some(ActiveSheet::Sound) => gpui_overlays::render_sound(&self.model, cx),
+            Some(ActiveSheet::Connections) => gpui_overlays::render_connections(&self.model, cx),
+            Some(ActiveSheet::Notifications) => {
+                gpui_overlays::render_notifications(&self.model, cx)
+            }
+            Some(ActiveSheet::Power) => gpui_overlays::render_power(&self.model, cx),
+            Some(ActiveSheet::Tools) => gpui_overlays::render_tools(&self.model, cx),
+            Some(ActiveSheet::Tray) => gpui_overlays::render_tray(&self.model, cx),
+            Some(ActiveSheet::Settings) => gpui_overlays::render_settings(&self.model, cx),
+            None => div(),
         }
     }
 }
@@ -562,32 +566,63 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
         )
         .child(grid)
         .child(section_divider(theme))
-        .child(
+        .child({
+            let model_settings = model.clone();
+            let model_lock = model.clone();
+            let model_power = model.clone();
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(caldera_button(theme, "Settings", false))
+                .child(caldera_button(theme, "Settings", false).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        model_settings.update(cx, |m, cx| {
+                            m.state.open_sheet(ActiveSheet::Settings);
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_settings, cx);
+                    },
+                ))
                 .child(
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .child(caldera_button(theme, "Lock", false))
-                        .child(caldera_button(theme, "Power", true)),
-                ),
-        )
+                        .child(caldera_button(theme, "Lock", false).on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _, cx| {
+                                model_lock.update(cx, |m, cx| {
+                                    m.state.open_sheet(ActiveSheet::Power);
+                                    m.state.overlays.power.pending_confirm =
+                                        Some(PendingPowerAction::Lock);
+                                    cx.notify();
+                                });
+                                ShellModel::sync_sheet_window(&model_lock, cx);
+                            },
+                        ))
+                        .child(caldera_button(theme, "Power", true).on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _, cx| {
+                                model_power.update(cx, |m, cx| {
+                                    m.state.open_sheet(ActiveSheet::Power);
+                                    cx.notify();
+                                });
+                                ShellModel::sync_sheet_window(&model_power, cx);
+                            },
+                        )),
+                )
+        })
 }
 
 fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App) {
-    let pct = model.update(cx, |m, cx| {
-        if let Some(dev) = m.state.audio.outputs.iter_mut().find(|d| d.is_default) {
-            dev.muted = false;
-            dev.volume = (dev.volume + delta).clamp(0.0, 1.0);
-            cx.notify();
-            return (dev.volume * 100.0).round() as u8;
-        }
-        0
+    let (demo, pct) = model.update(cx, |m, cx| {
+        let pct = m.state.audio.adjust_output_volume(delta);
+        cx.notify();
+        (m.state.demo, pct)
     });
+    if !demo {
+        apply_pipewire_volume(pct as f32 / 100.0);
+    }
     ShellModel::show_osd(
         model,
         OsdFeedback::show("Volume", format!("{pct}%"), "audio", Some(pct)),
@@ -647,36 +682,32 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
             );
         }
         QuickTileId::Sound => {
-            let (muted, pct) = model.update(cx, |m, cx| {
-                if let Some(dev) = m.state.audio.outputs.iter_mut().find(|d| d.is_default) {
-                    dev.muted = !dev.muted;
-                    cx.notify();
-                    return (dev.muted, (dev.volume * 100.0).round() as u8);
-                }
-                (false, 0)
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Sound);
+                cx.notify();
             });
-            ShellModel::show_osd(
-                model,
-                OsdFeedback::show(
-                    "Sound",
-                    if muted { "Muted" } else { "Unmuted" },
-                    "audio",
-                    if muted { Some(0) } else { Some(pct) },
-                ),
-                cx,
-            );
+            ShellModel::sync_sheet_window(model, cx);
         }
-        QuickTileId::Connections | QuickTileId::DesktopTools | QuickTileId::AppTray => {
-            ShellModel::show_osd(
-                model,
-                OsdFeedback::show(
-                    "Quick settings",
-                    format!("{id:?} overlay lands in Phase 3"),
-                    "info",
-                    None,
-                ),
-                cx,
-            );
+        QuickTileId::Connections => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Connections);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(model, cx);
+        }
+        QuickTileId::DesktopTools => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Tools);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(model, cx);
+        }
+        QuickTileId::AppTray => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Tray);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(model, cx);
         }
     }
 }
@@ -1131,6 +1162,11 @@ pub fn run(state: ShellState, preview: bool) -> anyhow::Result<()> {
     let bar_height = state.theme.metrics.bar_height;
 
     gpui_platform::application().run(move |cx: &mut App| {
+        // Register bundled Instrument Serif so editorial sheet headings render crisply.
+        let _ = cx
+            .text_system()
+            .add_fonts(vec![Cow::Borrowed(INSTRUMENT_SERIF_TTF)]);
+
         let model = cx.new(|_| ShellModel {
             state,
             preview,

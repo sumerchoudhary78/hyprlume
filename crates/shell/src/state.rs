@@ -190,6 +190,8 @@ pub struct ShellState {
     pub launcher: LauncherState,
     pub atlas: crate::atlas::AtlasState,
     pub quick_settings: crate::quick_settings::QuickSettingsState,
+    pub active_sheet: Option<crate::overlays::ActiveSheet>,
+    pub overlays: crate::overlays::OverlayStates,
     pub osd: Option<OsdFeedback>,
     pub unread_notifications: usize,
     pub dnd: bool,
@@ -199,16 +201,25 @@ pub struct ShellState {
 
 impl ShellState {
     pub fn new(demo: bool, theme: CalderaTheme, comp: CompState, apps: Vec<AppEntry>) -> Self {
-        let audio = if demo {
+        let mut audio = if demo {
             AudioState::sample()
         } else {
             AudioState::default()
         };
+        if !demo {
+            let _ = audio.refresh_from_pipewire();
+        }
         let quick_settings = if demo {
             crate::quick_settings::QuickSettingsState::sample()
         } else {
             crate::quick_settings::QuickSettingsState::default()
         };
+        let overlays = if demo {
+            crate::overlays::OverlayStates::sample()
+        } else {
+            crate::overlays::OverlayStates::default()
+        };
+        let unread_notifications = overlays.notifications.items.len();
         Self {
             demo,
             theme,
@@ -217,8 +228,10 @@ impl ShellState {
             launcher: LauncherState::new(apps),
             atlas: crate::atlas::AtlasState::default(),
             quick_settings,
+            active_sheet: None,
+            overlays,
             osd: None,
-            unread_notifications: if demo { 2 } else { 0 },
+            unread_notifications,
             dnd: false,
             recording: false,
             clock_label: "12:00".into(),
@@ -229,30 +242,39 @@ impl ShellState {
         self.launcher.close();
         self.atlas.close();
         self.quick_settings.close();
+        self.overlays.power.pending_confirm = None;
+        self.active_sheet = None;
+    }
+
+    pub fn open_sheet(&mut self, sheet: crate::overlays::ActiveSheet) {
+        self.close_all_sheets();
+        match sheet {
+            crate::overlays::ActiveSheet::Atlas => self.atlas.open_for(&self.comp),
+            crate::overlays::ActiveSheet::Launcher(mode) => self.launcher.open_mode(mode),
+            crate::overlays::ActiveSheet::QuickSettings => self.quick_settings.open = true,
+            _ => {}
+        }
+        self.active_sheet = Some(sheet);
+    }
+
+    pub fn toggle_sheet(&mut self, sheet: crate::overlays::ActiveSheet) {
+        if self.active_sheet == Some(sheet) {
+            self.close_all_sheets();
+        } else {
+            self.open_sheet(sheet);
+        }
     }
 
     pub fn toggle_atlas(&mut self) {
-        let was_open = self.atlas.open;
-        self.close_all_sheets();
-        if !was_open {
-            self.atlas.open_for(&self.comp);
-        }
+        self.toggle_sheet(crate::overlays::ActiveSheet::Atlas);
     }
 
     pub fn toggle_quick_settings(&mut self) {
-        let was_open = self.quick_settings.open;
-        self.close_all_sheets();
-        if !was_open {
-            self.quick_settings.open = true;
-        }
+        self.toggle_sheet(crate::overlays::ActiveSheet::QuickSettings);
     }
 
     pub fn toggle_launcher(&mut self, mode: LauncherMode) {
-        let was_open = self.launcher.open && self.launcher.mode == mode;
-        self.close_all_sheets();
-        if !was_open {
-            self.launcher.open_mode(mode);
-        }
+        self.toggle_sheet(crate::overlays::ActiveSheet::Launcher(mode));
     }
 
     pub fn toggle_reduced_effects(&mut self) {
@@ -262,6 +284,34 @@ impl ShellState {
             self.theme.scale,
             self.theme.high_contrast,
             next,
+        );
+    }
+
+    pub fn toggle_high_contrast(&mut self) {
+        let next = !self.theme.high_contrast;
+        self.theme = CalderaTheme::new(
+            self.theme.accent_kind,
+            self.theme.scale,
+            next,
+            self.theme.reduced_effects,
+        );
+    }
+
+    pub fn set_accent(&mut self, accent: hyprlume_services::config::Accent) {
+        self.theme = CalderaTheme::new(
+            accent,
+            self.theme.scale,
+            self.theme.high_contrast,
+            self.theme.reduced_effects,
+        );
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        self.theme = CalderaTheme::new(
+            self.theme.accent_kind,
+            scale,
+            self.theme.high_contrast,
+            self.theme.reduced_effects,
         );
     }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1 — 2026-12-06
+
+- Phase 3 desktop service parity & complete Caldera Prism × Liquid Glass overlays:
+  - Added PipeWire (`wpctl`) volume/mute & MPRIS transport controls in `crates/services/src/audio.rs`
+    and `StatusNotifierWatcher` D-Bus discovery in `crates/services/src/tray.rs`.
+  - Built and wired all 7 interactive GPUI overlays (`Sound & Media`, `Connections`,
+    `Notifications`, `Power & Session` with two-step confirmation, `Desktop Tools & Storage`,
+    `App Tray`, and `Settings`) through a unified `ActiveSheet` router and `--open <sheet>` CLI.
+  - Embedded `InstrumentSerif-Regular.ttf` in GPUI's font loader for crisp editorial sheet headings.
+
 ## 1.0.0 — 2026-12-06
 
 - Complete pure-Rust architecture rewrite: removed Qt/QML/Quickshell, Hyprland,

@@ -1,9 +1,7 @@
-//! Audio (PipeWire) and media (MPRIS) state models for `hyprlume-shell`.
-//!
-//! Native PipeWire/MPRIS D-Bus wiring lands in Phase 3; this module provides
-//! the shared state contract and sample data for Phase 1 UI surfaces.
+//! Audio (PipeWire/WirePlumber) and media (MPRIS over D-Bus) controller for `hyprlume-shell`.
 
 use serde::{Deserialize, Serialize};
+use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioDevice {
@@ -39,30 +37,208 @@ impl AudioState {
             .or_else(|| self.outputs.first())
     }
 
+    pub fn default_input(&self) -> Option<&AudioDevice> {
+        self.inputs
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| self.inputs.first())
+    }
+
+    pub fn set_default_output(&mut self, id: u32) {
+        for dev in &mut self.outputs {
+            dev.is_default = dev.id == id;
+        }
+    }
+
+    pub fn set_default_input(&mut self, id: u32) {
+        for dev in &mut self.inputs {
+            dev.is_default = dev.id == id;
+        }
+    }
+
+    pub fn toggle_output_mute(&mut self) -> bool {
+        if let Some(dev) = self.outputs.iter_mut().find(|d| d.is_default) {
+            dev.muted = !dev.muted;
+            return dev.muted;
+        }
+        false
+    }
+
+    pub fn toggle_input_mute(&mut self) -> bool {
+        if let Some(dev) = self.inputs.iter_mut().find(|d| d.is_default) {
+            dev.muted = !dev.muted;
+            return dev.muted;
+        }
+        false
+    }
+
+    pub fn adjust_output_volume(&mut self, delta: f32) -> u8 {
+        if let Some(dev) = self.outputs.iter_mut().find(|d| d.is_default) {
+            dev.muted = false;
+            dev.volume = (dev.volume + delta).clamp(0.0, 1.0);
+            return (dev.volume * 100.0).round() as u8;
+        }
+        0
+    }
+
+    pub fn toggle_playback(&mut self) -> Option<bool> {
+        if let Some(player) = &mut self.active_player {
+            player.playing = !player.playing;
+            return Some(player.playing);
+        }
+        None
+    }
+
+    /// Query live default sink volume/mute from WirePlumber (`wpctl`), falling back cleanly if unavailable.
+    pub fn refresh_from_pipewire(&mut self) -> bool {
+        let output = match Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .output()
+        {
+            Ok(out) if out.status.success() => out,
+            _ => return false,
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let Some((volume, muted)) = parse_wpctl_volume(&text) else {
+            return false;
+        };
+        self.available = true;
+        if let Some(dev) = self.outputs.iter_mut().find(|d| d.is_default) {
+            dev.volume = volume;
+            dev.muted = muted;
+        } else {
+            self.outputs.push(AudioDevice {
+                id: 1,
+                name: "System Output".into(),
+                is_default: true,
+                volume,
+                muted,
+            });
+        }
+        true
+    }
+
     pub fn sample() -> Self {
         Self {
             available: true,
-            outputs: vec![AudioDevice {
-                id: 1,
-                name: "Caldera Speakers".into(),
-                is_default: true,
-                volume: 0.64,
-                muted: false,
-            }],
-            inputs: vec![AudioDevice {
-                id: 2,
-                name: "Built-in Microphone".into(),
-                is_default: true,
-                volume: 0.80,
-                muted: true,
-            }],
+            outputs: vec![
+                AudioDevice {
+                    id: 1,
+                    name: "Caldera Studio Monitors".into(),
+                    is_default: true,
+                    volume: 0.64,
+                    muted: false,
+                },
+                AudioDevice {
+                    id: 2,
+                    name: "AirPods Pro · Bluetooth".into(),
+                    is_default: false,
+                    volume: 0.52,
+                    muted: false,
+                },
+                AudioDevice {
+                    id: 3,
+                    name: "HDMI Display Audio".into(),
+                    is_default: false,
+                    volume: 0.80,
+                    muted: false,
+                },
+            ],
+            inputs: vec![
+                AudioDevice {
+                    id: 10,
+                    name: "Built-in Array Mic".into(),
+                    is_default: true,
+                    volume: 0.80,
+                    muted: true,
+                },
+                AudioDevice {
+                    id: 11,
+                    name: "USB Condenser".into(),
+                    is_default: false,
+                    volume: 0.72,
+                    muted: false,
+                },
+            ],
             active_player: Some(MediaPlayer {
                 bus_name: "org.mpris.MediaPlayer2.sample".into(),
                 identity: "Music".into(),
                 title: "Obsidian Drift".into(),
                 artist: "Caldera Sessions".into(),
-                playing: false,
+                playing: true,
             }),
         }
+    }
+}
+
+/// Apply volume to `@DEFAULT_AUDIO_SINK@` via `wpctl` on live Linux sessions.
+pub fn apply_pipewire_volume(fraction: f32) {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let _ = Command::new("wpctl")
+        .args([
+            "set-volume",
+            "@DEFAULT_AUDIO_SINK@",
+            &format!("{clamped:.2}"),
+        ])
+        .spawn();
+}
+
+/// Toggle `@DEFAULT_AUDIO_SINK@` mute via `wpctl` on live Linux sessions.
+pub fn apply_pipewire_mute(muted: bool) {
+    let _ = Command::new("wpctl")
+        .args([
+            "set-mute",
+            "@DEFAULT_AUDIO_SINK@",
+            if muted { "1" } else { "0" },
+        ])
+        .spawn();
+}
+
+/// Dispatch an MPRIS transport action (`PlayPause`, `Next`, `Previous`) via `playerctl` or `busctl`.
+pub fn dispatch_mpris_action(action: &str) {
+    let playerctl_arg = match action {
+        "PlayPause" => "play-pause",
+        "Next" => "next",
+        "Previous" => "previous",
+        _ => return,
+    };
+    let _ = Command::new("playerctl").arg(playerctl_arg).spawn();
+}
+
+/// Parse `wpctl get-volume` stdout such as `"Volume: 0.64"` or `"Volume: 0.40 [MUTED]"`.
+pub fn parse_wpctl_volume(raw: &str) -> Option<(f32, bool)> {
+    let trimmed = raw.trim();
+    let muted = trimmed.contains("[MUTED]");
+    let number = trimmed
+        .strip_prefix("Volume:")?
+        .split_whitespace()
+        .next()?
+        .parse::<f32>()
+        .ok()?;
+    Some((number.clamp(0.0, 1.5), muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_wpctl_volume_and_mutates_audio_state() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.64\n"), Some((0.64, false)));
+        assert_eq!(
+            parse_wpctl_volume("Volume: 0.40 [MUTED]\n"),
+            Some((0.40, true))
+        );
+        assert_eq!(parse_wpctl_volume("unexpected"), None);
+
+        let mut state = AudioState::sample();
+        assert_eq!(state.default_output().unwrap().id, 1);
+        state.set_default_output(2);
+        assert_eq!(state.default_output().unwrap().id, 2);
+
+        let pct = state.adjust_output_volume(0.10);
+        assert_eq!(pct, 62);
+        assert!(state.toggle_output_mute());
+        assert_eq!(state.toggle_playback(), Some(false));
     }
 }
