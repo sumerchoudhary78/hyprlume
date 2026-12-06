@@ -32,6 +32,13 @@ Watch the map follow a changing split and jump to the window under the pointer.
 opens the command palette. Click the clock for notifications. While the microphone
 or screen recorder is active, you can stop it directly from the bar.
 
+Every shell surface—the status bar, Workspace Atlas, Quick Settings, Command
+palette, App Launcher, Connections, Audio, Power, Notifications, Settings,
+Tools, Storage, Tray, and Polkit dialogs—shares the **Caldera editorial glass**
+design system: layered warm-petrol frosted surfaces with a top-edge specular
+sheen, warm paper ink, copper highlights, and Instrument Serif panel headings.
+All surfaces preserve high-contrast and reduced-effects modes.
+
 The starter session binds `Super+W` to the atlas and `Super+,` to Quick Settings
 when those shortcuts are free. Press `Esc` to dismiss either. Change the
 Caldera wallpaper in **Settings → Desktop**.
