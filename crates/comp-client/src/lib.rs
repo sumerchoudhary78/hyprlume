@@ -702,7 +702,7 @@ mod tests {
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             // No newline: one byte past the test cap.
-            w.write_all(&vec![b'x'; 65]).await.unwrap();
+            w.write_all(&[b'x'; 65]).await.unwrap();
             w.flush().await.unwrap();
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
