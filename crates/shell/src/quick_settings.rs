@@ -100,11 +100,11 @@ impl QuickSettingsState {
             QuickTileModel {
                 id: QuickTileId::GlassEffects,
                 badge: "LG",
-                title: "Liquid glass",
+                title: "Animations",
                 detail: if reduced_effects {
                     "Reduced".into()
                 } else {
-                    "Active".into()
+                    "Full".into()
                 },
                 highlighted: !reduced_effects,
             },

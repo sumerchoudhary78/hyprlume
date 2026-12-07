@@ -14,4 +14,5 @@ gpui-backend = ["dep:gpui"]
 [dependencies]
 gpui = { workspace = true, optional = true }
 hyprlume-services = { path = "../services" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde.workspace = true

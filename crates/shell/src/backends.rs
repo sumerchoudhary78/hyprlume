@@ -725,6 +725,141 @@ pub fn unmount_drive(device: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Wallpaper
+// ---------------------------------------------------------------------------
+
+/// Wallpaper shipped with the session, used when none is configured.
+pub const DEFAULT_WALLPAPER: &str = "/usr/share/hyprlume/backgrounds/caldera.jpg";
+
+fn is_wallpaper_image(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp"
+            )
+        })
+}
+
+/// Images offered by `>wall`, dedicated wallpaper folders first. Only those
+/// folders are searched a level deep; `~/Pictures` itself contributes loose
+/// files only, so screenshots and photo albums never show up. Bounded so a
+/// huge folder cannot stall a keystroke.
+pub fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut roots: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    if let Some(home) = &home {
+        for rel in [
+            "Pictures/Wallpapers",
+            "Pictures/wallpapers",
+            ".local/share/backgrounds",
+        ] {
+            roots.push((home.join(rel), true));
+        }
+    }
+    roots.push(("/usr/share/hyprlume/backgrounds".into(), false));
+    roots.push(("/usr/share/backgrounds".into(), true));
+    if let Some(home) = &home {
+        roots.push((home.join("Pictures"), false));
+    }
+
+    let mut found = Vec::new();
+    for (root, recurse) in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        let mut here = Vec::new();
+        for entry in entries.flatten().take(512) {
+            let path = entry.path();
+            if path.is_dir() {
+                if recurse {
+                    if let Ok(inner) = std::fs::read_dir(&path) {
+                        here.extend(inner.flatten().take(256).map(|e| e.path()));
+                    }
+                }
+            } else {
+                here.push(path);
+            }
+        }
+        here.retain(|p| {
+            is_wallpaper_image(p)
+                && !p.file_name().is_some_and(|n| {
+                    n.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("screenshot")
+                })
+        });
+        here.sort_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()));
+        for path in here {
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Wallpaper path from the user's config, or the session default.
+pub fn configured_wallpaper() -> String {
+    Config::load(None)
+        .ok()
+        .map(|config| config.preferences.desktop.wallpaper)
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| DEFAULT_WALLPAPER.to_owned())
+}
+
+/// Show `path` with swaybg. The new instance starts before the old ones are
+/// stopped, so the desktop never flashes empty.
+pub fn apply_wallpaper(path: &str) -> Result<(), String> {
+    let previous: Vec<String> = Command::new("pgrep")
+        .args(["-x", "swaybg"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut command = Command::new("swaybg");
+    command
+        .args(["-m", "fill", "-i", path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not start swaybg: {error}"))?;
+    // Reap it when a later wallpaper replaces it, so no zombie is left behind.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    if !previous.is_empty() {
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = Command::new("kill").args(&previous).status();
+    }
+    Ok(())
+}
+
+/// Persist the chosen wallpaper to `~/.config/hyprlume/config.toml`.
+pub fn persist_wallpaper(path: &str) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.desktop.wallpaper = path.to_owned();
+    config
+        .validate()
+        .map_err(|error| format!("Invalid wallpaper: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+// ---------------------------------------------------------------------------
 // Settings persistence
 // ---------------------------------------------------------------------------
 

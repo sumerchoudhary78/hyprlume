@@ -1,6 +1,6 @@
 //! GPUI Wayland layer-shell host for `hyprlume-shell` (`--features gpui-backend`).
 //!
-//! Caldera Prism × Liquid Glass spatial shell:
+//! Graphite glass spatial shell:
 //! - `hyprlume-bar`: transparent full-width canvas hosting 3 floating Liquid Glass islands:
 //!   - Left Island (The Compass): live scrollable-column pips, workspace pill, Apps lens
 //!   - Center Island (Chrono / Live Activity): tabular clock that morphs into inline OSD feedback
@@ -11,27 +11,38 @@
 use crate::gpui_overlays;
 use crate::overlays::{ActiveSheet, DashboardTab, PendingPowerAction};
 use crate::quick_settings::QuickTileId;
-use crate::state::{LauncherItem, LauncherMode, LauncherState, OsdFeedback, ShellState};
+use crate::state::{
+    LauncherCommand, LauncherItem, LauncherMode, LauncherState, OsdFeedback, ShellState,
+};
 use gpui::{
-    div, px, relative, Animation, AnimationExt, App, AppContext, Context, Entity, Filter,
+    div, prelude::FluentBuilder, px, Animation, AnimationExt, App, AppContext, Context, Entity,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, Render, Styled, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use hyprlume_comp_client::{CompAction, CompClient, CompEvent, CompRequest, WorkspaceReference};
 use hyprlume_services::audio::apply_pipewire_volume;
-use hyprlume_ui::gpui_components::{
-    caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon_button,
-    liquid_glass_rail, quick_tile, section_divider, tactile_slider, workspace_rail_pill,
+use hyprlume_services::services::notifications::{
+    Controller as NotifyController, Request as NotifyRequest, State as NotifyState,
 };
+use hyprlume_ui::frame::{self, DrawerEdge};
+use hyprlume_ui::gpui_components::{
+    caldera_button, color, editorial_heading, glass_surface, icon, icon_button, progress_bar,
+    quick_tile, section_divider, segmented_glass_tabs, tactile_slider,
+};
+use hyprlume_ui::icons;
 use hyprlume_ui::motion;
 use hyprlume_ui::theme::{CalderaTheme, RgbaHex};
 use hyprlume_ui::LayerNamespaces;
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 
 const INSTRUMENT_SERIF_TTF: &[u8] =
     include_bytes!("../../../assets/fonts/instrument-serif/InstrumentSerif-Regular.ttf");
+/// Lucide line icons (ISC), referenced by `hyprlume_ui::icons`.
+const LUCIDE_TTF: &[u8] = include_bytes!("../../../assets/fonts/lucide/lucide.ttf");
 
 /// OSD expiry is checked at 10 Hz so a 1.7 s pill disappears within 100 ms.
 const OSD_TICK: Duration = Duration::from_millis(100);
@@ -41,7 +52,12 @@ const TELEMETRY_EVERY_TICKS: u64 = 15_000 / OSD_TICK.as_millis() as u64;
 /// Screen edge the morphing drawer extrudes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SheetEdge {
+    /// Centered under the bar: dashboard (from the clock) and the launcher.
     Top,
+    /// Under the status cluster, like Control Center: quick settings, its
+    /// sub-pages and notifications.
+    TopRight,
+    /// Legacy `atlas` target; it opens niri's overview and never draws.
     Bottom,
 }
 
@@ -49,8 +65,9 @@ enum SheetEdge {
 /// Workspace Atlas filmstrip rise from the bottom center.
 fn sheet_edge(sheet: ActiveSheet) -> SheetEdge {
     match sheet {
-        ActiveSheet::Launcher(_) | ActiveSheet::Atlas => SheetEdge::Bottom,
-        _ => SheetEdge::Top,
+        ActiveSheet::Atlas => SheetEdge::Bottom,
+        ActiveSheet::Dashboard(_) | ActiveSheet::Launcher(_) => SheetEdge::Top,
+        _ => SheetEdge::TopRight,
     }
 }
 
@@ -59,6 +76,7 @@ fn sheet_edge(sheet: ActiveSheet) -> SheetEdge {
 fn sheet_namespace(sheet: ActiveSheet) -> &'static str {
     match sheet_edge(sheet) {
         SheetEdge::Top => LayerNamespaces::DRAWER_TOP,
+        SheetEdge::TopRight => LayerNamespaces::SHEET,
         SheetEdge::Bottom => LayerNamespaces::DRAWER_BOTTOM,
     }
 }
@@ -90,6 +108,17 @@ pub struct ShellModel {
     pub preview: bool,
     pub sheet_window: Option<(ActiveSheet, WindowHandle<SheetHostView>)>,
     pub osd_active: Arc<AtomicBool>,
+    /// When the last sheet request arrived, for open-latency tracing.
+    pub sheet_requested_at: Option<Instant>,
+    /// Wallpaper currently shown (and seeding the color scheme).
+    pub wallpaper: String,
+    /// Desktop notification daemon (`org.freedesktop.Notifications`).
+    pub notifications: Option<Arc<NotifyController>>,
+    /// Newest notification awaiting a toast, and the toast surface.
+    pub toast: Option<crate::overlays::NotificationItem>,
+    pub toast_window: Option<WindowHandle<ToastView>>,
+    /// Spectrum capture, alive only while the Media tab is open.
+    pub visualizer: Option<crate::visualizer::Visualizer>,
 }
 
 impl ShellModel {
@@ -98,16 +127,45 @@ impl ShellModel {
             let model = entity.read(cx);
             (model.state.active_sheet, model.sheet_window, model.preview)
         };
+        // The daemon marks notices read and holds popups while the list is open.
+        let was_list = existing.map(|(sheet, _)| sheet) == Some(ActiveSheet::Notifications);
+        let is_list = target_sheet == Some(ActiveSheet::Notifications);
+        if is_list && !was_list {
+            notify_request(entity, NotifyRequest::Toggle, cx);
+        } else if was_list && !is_list {
+            notify_request(entity, NotifyRequest::Close, cx);
+        }
+        sync_toast(entity, cx);
+        let wants_spectrum = target_sheet == Some(ActiveSheet::Dashboard(DashboardTab::Media));
+        entity.update(cx, |m, _| {
+            if wants_spectrum && m.visualizer.is_none() && !m.state.demo && !preview {
+                m.visualizer = crate::visualizer::Visualizer::start();
+            } else if !wants_spectrum {
+                m.visualizer = None;
+            }
+        });
+
+        // The workspace overview is niri's own live, zoomed-out desktop.
+        if target_sheet == Some(ActiveSheet::Atlas) {
+            entity.update(cx, |m, _| m.state.close_all_sheets());
+            if !preview {
+                send_compositor_action(CompAction::ToggleOverview {});
+            }
+            return Self::sync_sheet_window(entity, cx);
+        }
 
         let Some(sheet) = target_sheet else {
+            // The drawer retracts into the frame, then removes its own surface.
             if let Some((_, handle)) = existing {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                entity.update(cx, |m, _| m.sheet_window = None);
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
             }
             return;
         };
 
-        let size = sheet_dimensions(sheet);
+        let size = drawer_window_size(sheet, {
+            let dims = sheet_dimensions(sheet);
+            (f32::from(dims.width), f32::from(dims.height))
+        });
         if let Some((opened_sheet, handle)) = existing {
             if opened_sheet == sheet {
                 let _ = handle.update(cx, |_, _, cx| cx.notify());
@@ -117,7 +175,6 @@ impl ShellModel {
                 // Reuse the live Wayland layer-shell surface & Vulkan swapchain in place
                 // instead of tearing down and recreating the GPU window on sheet switches.
                 let resized = handle.update(cx, |view, window, cx| {
-                    window.resize(size);
                     window.focus(&view.focus_handle, cx);
                     cx.notify();
                 });
@@ -147,10 +204,7 @@ impl ShellModel {
                 let focus_handle = cx.focus_handle();
                 window.focus(&focus_handle, cx);
                 cx.observe(&view_model, |_, _, cx| cx.notify()).detach();
-                SheetHostView {
-                    model: view_model,
-                    focus_handle,
-                }
+                SheetHostView::new(view_model, focus_handle, sheet)
             })
         }) {
             entity.update(cx, |m, _| m.sheet_window = Some((sheet, handle)));
@@ -164,73 +218,6 @@ impl ShellModel {
             cx.notify();
         });
     }
-}
-
-/// Extract the tabular `HH` / `MM` pair from a clock label such as
-/// `Mon 07 Dec · 14:05`, falling back to `12:00` when no time is present.
-fn rail_clock_parts(label: &str) -> (String, String) {
-    let bytes = label.as_bytes();
-    if let Some(colon) = bytes.iter().position(|&b| b == b':') {
-        let start = bytes[..colon]
-            .iter()
-            .rposition(|b| !b.is_ascii_digit())
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let end = bytes[colon + 1..]
-            .iter()
-            .position(|b| !b.is_ascii_digit())
-            .map(|index| colon + 1 + index)
-            .unwrap_or(bytes.len());
-        let hour = label[start..colon].trim();
-        let minute = label[colon + 1..end].trim();
-        if !hour.is_empty() && hour.len() <= 2 && !minute.is_empty() {
-            return (format!("{hour:0>2}"), format!("{minute:0>2}"));
-        }
-    }
-    ("12".into(), "00".into())
-}
-
-/// One stacked monochrome status/control button in the rail's bottom cluster.
-fn rail_status_button(
-    theme: &CalderaTheme,
-    glyph: &'static str,
-    caption: String,
-    active: bool,
-    accent: RgbaHex,
-) -> gpui::Div {
-    div()
-        .w(px(theme.metrics.rail_width - 20.0))
-        .h(px(36.0))
-        .rounded(px(10.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(1.0))
-        .bg(color(if active {
-            theme.copper_tint
-        } else {
-            theme.glass_deep
-        }))
-        .hover(move |s| s.bg(color(theme.control_hover)))
-        .transitions(|t| {
-            t.bg(motion::FAST)
-                .border_color(motion::FAST)
-                .text_color(motion::FAST)
-        })
-        .border_1()
-        .border_color(color(if active { accent } else { theme.rim }))
-        .text_size(px(theme.typography.caption))
-        .text_color(color(if active { accent } else { theme.ink_dim }))
-        .cursor_pointer()
-        .child(glyph)
-        .child(
-            div()
-                .font_family(theme.typography.mono)
-                .text_size(px(7.0))
-                .text_color(color(theme.ink_faint))
-                .child(caption),
-        )
 }
 
 /// Open (or toggle closed) the Dashboard drawer on one segment and morph the
@@ -265,22 +252,73 @@ fn focus_workspace(model: &Entity<ShellModel>, idx: u8, cx: &mut App) {
     }
 }
 
-/// Left Vertical Liquid Glass Rail (`hyprlume-rail`).
-///
-/// Replaces the legacy horizontal top bar: prism mark, glowing workspace
-/// capsules, atlas lens, live OSD/clock column, and stacked telemetry controls.
-pub struct RailView {
-    pub model: Entity<ShellModel>,
+/// Lucide glyph for an OSD feedback's semantic icon name.
+fn osd_icon(name: &str, muted: bool) -> &'static str {
+    match name {
+        "audio" | "volume" if muted => icons::VOLUME_MUTED,
+        "audio" | "volume" | "sound" => icons::VOLUME,
+        "mic" | "microphone" => icons::MIC,
+        "brightness" | "display" => icons::SUN,
+        "wifi" | "network" => icons::WIFI,
+        "bluetooth" => icons::BLUETOOTH,
+        "media" | "music" => icons::MUSIC,
+        "battery" | "power" => icons::BATTERY,
+        "clipboard" => icons::CLIPBOARD,
+        "screenshot" | "capture" => icons::CAMERA,
+        "dnd" | "focus" => icons::MOON,
+        _ => icons::INFO,
+    }
 }
 
-impl Render for RailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+/// Hoverable round hit target for one top-bar icon.
+fn bar_icon_button(theme: &CalderaTheme, glyph: &str, active: bool) -> gpui::Div {
+    div()
+        .h(px(26.0))
+        .min_w(px(26.0))
+        .px(px(5.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .bg(color(if active {
+            theme.control_hover
+        } else {
+            RgbaHex::new(0)
+        }))
+        .hover(|s| s.bg(color(theme.control)))
+        .cursor_pointer()
+        .child(icon(theme, glyph, 15.0))
+}
+
+/// Top bar (`hyprlume-bar`), the top edge of the screen frame: launcher +
+/// workspaces + focused window on the left, clock (or live OSD) centered,
+/// status cluster on the right.
+pub struct BarView {
+    pub model: Entity<ShellModel>,
+    /// Animated centre of the active-workspace blob, in row coordinates.
+    ws_x: Option<f32>,
+    last_tick: Option<Instant>,
+}
+
+/// Width of one workspace slot in the bar.
+const WS_SLOT: f32 = 18.0;
+/// Resting size of the active-workspace blob.
+const WS_BLOB: (f32, f32) = (24.0, 8.0);
+
+impl Render for BarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .replace(now)
+            .map(|t| (now - t).as_secs_f32().min(1.0 / 30.0))
+            .unwrap_or(1.0 / 144.0);
         let state = &self.model.read(cx).state;
         let theme = &state.theme;
 
         let active_osd = state.active_osd().cloned();
-        let clock_label = state.clock_label.clone();
-        let (hour, minute) = rail_clock_parts(&clock_label);
+        let clock_label = state.clock_label.replace(" · ", "   ");
         let unread = state.unread_notifications;
         let wifi_connected = state.quick_settings.wifi_connected;
         let bt_enabled = state.overlays.connections.bluetooth_enabled;
@@ -292,291 +330,721 @@ impl Render for RailView {
             .map(|d| ((d.volume * 100.0).round() as u8, d.muted))
             .unwrap_or((0, false));
         let dnd = state.dnd;
-        let dashboard_open = matches!(state.active_sheet, Some(ActiveSheet::Dashboard(_)));
-        let atlas_open = state.atlas.open;
+        let sheet = state.active_sheet;
         let launcher_open = state.launcher.open;
-        let workspaces: Vec<(u8, bool, bool, usize)> = state
+        let focused_title = state
+            .comp
+            .windows
+            .iter()
+            .find(|w| w.is_focused)
+            .and_then(|w| w.title.clone().or_else(|| w.app_id.clone()));
+        let workspaces: Vec<(u8, bool, usize)> = state
             .comp
             .workspaces
             .iter()
-            .map(|ws| {
-                (
-                    ws.idx,
-                    ws.is_active,
-                    ws.is_focused,
-                    state.comp.windows_on(ws.id).len(),
-                )
-            })
+            .map(|ws| (ws.idx, ws.is_active, state.comp.windows_on(ws.id).len()))
             .collect();
 
-        // Prism mark: toggles the Top-Center Morphing Dashboard Drawer.
-        let model_mark = self.model.clone();
-        let mark = div()
-            .w(px(theme.metrics.rail_width - 20.0))
-            .h(px(36.0))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(color(if dashboard_open {
-                theme.copper_tint
-            } else {
-                theme.glass_deep
-            }))
-            .border_1()
-            .border_color(color(if dashboard_open {
-                theme.rim_strong
-            } else {
-                theme.rim_highlight
-            }))
-            .text_size(px(theme.typography.title))
-            .text_color(color(if dashboard_open {
-                theme.copper
-            } else {
-                theme.ink
-            }))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                toggle_dashboard(&model_mark, DashboardTab::Dashboard, cx);
-            })
-            .child("◇");
-
-        // Glowing vertical workspace capsules (actual workspaces, padded to 5).
-        let mut workspace_list = div().flex().flex_col().items_center().gap(px(6.0));
-        let highest = workspaces.iter().map(|row| row.0).max().unwrap_or(0).max(5);
-        for idx in 1..=highest {
-            if let Some((_, active, focused, count)) =
-                workspaces.iter().find(|row| row.0 == idx).copied()
-            {
-                let model_ws = self.model.clone();
-                let full_w = theme.metrics.rail_width - 20.0;
-                let pill = workspace_rail_pill(theme, idx, active, focused, count).with_animation(
-                    ("ws-pill", idx as u64 * 2 + active as u64),
-                    Animation::new(motion::BASE).with_easing(gpui::ease_out_quint()),
-                    move |el, delta| {
-                        if active {
-                            el.w(px(full_w - 4.0 + 4.0 * delta))
-                                .opacity(0.7 + 0.3 * delta)
-                        } else {
-                            el.w(px(full_w))
-                        }
-                    },
-                );
-                workspace_list = workspace_list.child(
-                    div()
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            focus_workspace(&model_ws, idx, cx);
-                        })
-                        .child(pill),
-                );
-            } else {
-                workspace_list = workspace_list
-                    .child(workspace_rail_pill(theme, idx, false, false, 0).opacity(0.35));
-            }
-        }
-
-        let model_atlas = self.model.clone();
-        let atlas_button = div()
-            .w(px(theme.metrics.rail_width - 20.0))
-            .h(px(30.0))
-            .rounded(px(9.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(color(if atlas_open || launcher_open {
-                theme.copper_tint
-            } else {
-                theme.control
-            }))
-            .hover(move |s| s.bg(color(theme.control_hover)))
-            .transitions(|t| {
-                t.bg(motion::FAST)
-                    .border_color(motion::FAST)
-                    .text_color(motion::FAST)
-            })
-            .border_1()
-            .border_color(color(if atlas_open || launcher_open {
-                theme.rim_strong
-            } else {
-                theme.rim
-            }))
-            .text_size(px(theme.typography.caption))
-            .text_color(color(if atlas_open || launcher_open {
-                theme.copper
-            } else {
-                theme.ink_dim
-            }))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                model_atlas.update(cx, |m, cx| {
-                    m.state.toggle_atlas();
+        // Left: launcher, workspaces, focused window.
+        let model_launcher = self.model.clone();
+        let launcher = bar_icon_button(theme, icons::GRID, launcher_open).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                model_launcher.update(cx, |m, cx| {
+                    m.state.toggle_launcher(LauncherMode::Apps);
                     cx.notify();
                 });
-                ShellModel::sync_sheet_window(&model_atlas, cx);
-            })
-            .child("▦");
+                ShellModel::sync_sheet_window(&model_launcher, cx);
+            },
+        );
 
-        // Lower-middle: compact live OSD dot + vertical tabular clock (HH / MM).
-        let mut clock_group = div().flex().flex_col().items_center().gap(px(7.0));
-        if let Some(osd) = active_osd {
-            let detail = osd
-                .percent
-                .map(|pct| format!("{pct}%"))
-                .unwrap_or_else(|| osd.detail.chars().take(4).collect());
-            clock_group = clock_group.child(
+        // Workspaces: one dot per slot, and an accent blob that springs to
+        // the active slot, stretching while it travels.
+        let highest = workspaces.iter().map(|row| row.0).max().unwrap_or(0).max(4);
+        let active_idx = workspaces
+            .iter()
+            .find(|row| row.1)
+            .map(|row| row.0)
+            .unwrap_or(1);
+        let target_x = (active_idx.max(1) - 1) as f32 * WS_SLOT + WS_SLOT / 2.0;
+        let stiffness = if theme.reduced_effects {
+            f32::INFINITY
+        } else {
+            16.0
+        };
+        let blob_x = frame::spring_step(self.ws_x.unwrap_or(target_x), target_x, dt, stiffness);
+        self.ws_x = Some(blob_x);
+        if blob_x != target_x {
+            window.request_animation_frame();
+        }
+        let stretch = ((target_x - blob_x).abs() * 0.5).min(WS_SLOT * 1.2);
+        let blob_w = WS_BLOB.0 + stretch;
+
+        let mut workspace_row = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(22.0))
+            .mx(px(4.0));
+        for idx in 1..=highest {
+            let occupied = workspaces
+                .iter()
+                .find(|row| row.0 == idx)
+                .is_some_and(|row| row.2 > 0);
+            let model_ws = self.model.clone();
+            workspace_row = workspace_row.child(
                 div()
+                    .w(px(WS_SLOT))
+                    .h_full()
                     .flex()
-                    .flex_col()
+                    .flex_none()
                     .items_center()
-                    .gap(px(3.0))
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        focus_workspace(&model_ws, idx, cx);
+                    })
+                    .child(div().size(px(6.0)).rounded_full().bg(color(if occupied {
+                        theme.ink_dim
+                    } else {
+                        theme.ink_faint
+                    }))),
+            );
+        }
+        workspace_row = workspace_row.child(
+            div()
+                .absolute()
+                .top(px((22.0 - WS_BLOB.1) / 2.0))
+                .left(px(blob_x - blob_w / 2.0))
+                .w(px(blob_w))
+                .h(px(WS_BLOB.1))
+                .rounded_full()
+                .bg(color(theme.accent)),
+        );
+
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .min_w_0()
+            .child(launcher)
+            .child(workspace_row);
+        if let Some(title) = focused_title {
+            left = left.child(
+                div()
+                    .max_w(px(360.0))
+                    .pl(px(6.0))
+                    .text_size(px(theme.typography.caption))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(theme.ink_dim))
+                    .truncate()
+                    .child(title),
+            );
+        }
+
+        // Center: clock, or the live OSD while one is showing.
+        let model_clock = self.model.clone();
+        let center_content = if let Some(osd) = active_osd {
+            let glyph = osd_icon(&osd.icon, volume_muted);
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(theme.typography.caption))
+                .child(icon(theme, glyph, 14.0));
+            row = match osd.percent {
+                Some(pct) => row
                     .child(
                         div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(color(theme.copper)),
+                            .w(px(120.0))
+                            .child(progress_bar(theme, pct as f32 / 100.0)),
                     )
                     .child(
                         div()
-                            .font_family(theme.typography.mono)
-                            .text_size(px(theme.typography.micro))
-                            .text_color(color(theme.copper))
-                            .child(detail),
+                            .w(px(34.0))
+                            .text_color(color(theme.ink_dim))
+                            .child(format!("{pct}%")),
+                    ),
+                None => row.child(
+                    div()
+                        .max_w(px(320.0))
+                        .truncate()
+                        .child(format!("{}  ·  {}", osd.title, osd.detail)),
+                ),
+            };
+            row.with_animation(
+                "bar-osd",
+                Animation::new(motion::BASE).with_easing(gpui::ease_out_quint()),
+                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -4.0)),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .text_size(px(theme.typography.body))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(clock_label)
+                .into_any_element()
+        };
+        let center = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .bg(color(if matches!(sheet, Some(ActiveSheet::Dashboard(_))) {
+                        theme.control_hover
+                    } else {
+                        RgbaHex::new(0)
+                    }))
+                    .hover(|s| s.bg(color(theme.control)))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        toggle_dashboard(&model_clock, DashboardTab::Dashboard, cx);
+                    })
+                    .child(center_content),
+            );
+
+        // Right: status cluster opens Quick Settings; the bell opens notifications.
+        let model_qs = self.model.clone();
+        let battery_glyph = if charging {
+            icons::BATTERY_CHARGING
+        } else if battery <= 20 {
+            icons::BATTERY_LOW
+        } else {
+            icons::BATTERY
+        };
+        let mut status = div()
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .bg(color(if sheet == Some(ActiveSheet::QuickSettings) {
+                theme.control_hover
+            } else {
+                RgbaHex::new(0)
+            }))
+            .hover(|s| s.bg(color(theme.control)))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_qs.update(cx, |m, cx| {
+                    m.state.toggle_sheet(ActiveSheet::QuickSettings);
+                    cx.notify();
+                });
+                ShellModel::sync_sheet_window(&model_qs, cx);
+            })
+            .child(icon(
+                theme,
+                if wifi_connected {
+                    icons::WIFI
+                } else {
+                    icons::WIFI_OFF
+                },
+                15.0,
+            ));
+        if bt_enabled {
+            status = status.child(icon(theme, icons::BLUETOOTH, 15.0));
+        }
+        status = status
+            .child(icon(
+                theme,
+                if volume_muted || volume_pct == 0 {
+                    icons::VOLUME_MUTED
+                } else {
+                    icons::VOLUME
+                },
+                15.0,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(icon(theme, battery_glyph, 16.0))
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.caption))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(format!("{battery}%")),
                     ),
             );
-        } else {
-            clock_group = clock_group.child(
+
+        let model_notif = self.model.clone();
+        let mut bell = bar_icon_button(
+            theme,
+            if dnd { icons::BELL_OFF } else { icons::BELL },
+            sheet == Some(ActiveSheet::Notifications),
+        )
+        .relative()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            model_notif.update(cx, |m, cx| {
+                m.state.toggle_sheet(ActiveSheet::Notifications);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(&model_notif, cx);
+        });
+        if unread > 0 && !dnd {
+            bell = bell.child(
                 div()
-                    .w(px(7.0))
-                    .h(px(7.0))
+                    .absolute()
+                    .top(px(4.0))
+                    .right(px(4.0))
+                    .size(px(7.0))
                     .rounded_full()
                     .bg(color(theme.accent)),
             );
         }
-        clock_group = clock_group.child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.label))
-                        .text_color(color(theme.ink))
-                        .child(hour),
-                )
-                .child(div().w(px(14.0)).h(px(1.0)).bg(color(theme.rim)))
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.body))
-                        .text_color(color(theme.ink_dim))
-                        .child(minute),
-                ),
-        );
 
-        // Bottom: stacked telemetry/control icons, each opening its drawer tab.
-        let wifi_icon =
-            {
-                let model_click = self.model.clone();
-                rail_status_button(theme, "≋", "NET".into(), wifi_connected, theme.mint)
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        toggle_dashboard(&model_click, DashboardTab::System, cx);
-                    })
-            };
-        let bt_icon = {
-            let model_click = self.model.clone();
-            rail_status_button(theme, "◉", "BT".into(), bt_enabled, theme.accent).on_mouse_down(
-                MouseButton::Left,
-                move |_, _, cx| {
-                    toggle_dashboard(&model_click, DashboardTab::System, cx);
-                },
-            )
-        };
-        let audio_icon = {
-            let model_click = self.model.clone();
-            rail_status_button(
-                theme,
-                "♪",
-                if volume_muted {
-                    "MUTE".into()
-                } else {
-                    format!("{volume_pct}")
-                },
-                !volume_muted && volume_pct > 0,
-                theme.copper,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                toggle_dashboard(&model_click, DashboardTab::Media, cx);
-            })
-        };
-        let battery_icon = {
-            let model_click = self.model.clone();
-            rail_status_button(theme, "▮", format!("{battery}%"), charging, theme.mint)
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    toggle_dashboard(&model_click, DashboardTab::Performance, cx);
-                })
-        };
-        let notifications_icon = {
-            let model_click = self.model.clone();
-            rail_status_button(
-                theme,
-                "✳",
-                if unread > 0 {
-                    format!("{unread}")
-                } else {
-                    "N".into()
-                },
-                dnd || unread > 0,
-                theme.amber,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                toggle_dashboard(&model_click, DashboardTab::Dashboard, cx);
-            })
-        };
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(status)
+            .child(bell);
 
-        liquid_glass_rail(theme)
-            .h_full()
+        // Flush, opaque top edge of the screen frame.
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .items_center()
             .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(mark)
-                    .child(div().w(px(20.0)).h(px(1.0)).bg(color(theme.divider))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(workspace_list)
-                    .child(atlas_button),
-            )
-            .child(clock_group)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(wifi_icon)
-                    .child(bt_icon)
-                    .child(audio_icon)
-                    .child(battery_icon)
-                    .child(notifications_icon),
-            )
+            .pl(px(frame::THICKNESS))
+            .pr(px(frame::THICKNESS))
+            .bg(color(theme.bar))
+            .font_family(theme.typography.sans)
+            .text_color(color(theme.ink))
+            .child(center)
+            .child(left)
+            .child(right)
     }
 }
 
-/// Hosts whichever Caldera Prism sheet is currently open in `hyprlume-sheet`.
+/// The rest of the screen frame (`hyprlume-frame`): left, right and bottom
+/// edges plus rounded inner corners, on the bottom layer below windows and
+/// click-through. The bar covers its top edge in the same color.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct FrameView {
+    model: Entity<ShellModel>,
+    surface: RgbaHex,
+}
+
+impl Render for FrameView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.model.read(cx).state.theme;
+        let surface = color(theme.bar);
+        let top = theme.metrics.bar_height;
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if let Some(path) =
+                    frame::ring_path(bounds, top, frame::THICKNESS, frame::INNER_RADIUS)
+                {
+                    window.paint_path(path, surface);
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+/// Send a request to the notification daemon, if one is running.
+pub(crate) fn notify_request(model: &Entity<ShellModel>, request: NotifyRequest, cx: &App) {
+    if let Some(controller) = model.read(cx).notifications.clone() {
+        tokio::spawn(async move {
+            if let Err(error) = controller.handle(request).await {
+                tracing::debug!(%error, "notification request failed");
+            }
+        });
+    }
+}
+
+fn relative_time(created_at: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(created_at);
+    match now.saturating_sub(created_at) {
+        0..=59 => "now".into(),
+        s @ 60..=3599 => format!("{}m ago", s / 60),
+        s @ 3600..=86_399 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86_400),
+    }
+}
+
+fn notice_item(
+    notice: &hyprlume_services::services::notifications::Notice,
+) -> crate::overlays::NotificationItem {
+    crate::overlays::NotificationItem {
+        id: notice.id,
+        revision: notice.revision,
+        app: if notice.app_name.is_empty() {
+            "Notification".into()
+        } else {
+            notice.app_name.clone()
+        },
+        title: notice.summary.clone(),
+        body: notice.body.clone(),
+        time_label: relative_time(notice.created_at),
+    }
+}
+
+/// Mirror the daemon's state into the shell: list, unread count, DND, toast.
+fn apply_notify_state(model: &Entity<ShellModel>, state: NotifyState, cx: &mut App) {
+    model.update(cx, |m, cx| {
+        let active: Vec<_> = state.items.iter().filter(|n| n.active).collect();
+        m.state.overlays.notifications.items = active.iter().map(|n| notice_item(n)).collect();
+        m.state.unread_notifications = state.unread;
+        m.state.dnd = state.dnd;
+        m.toast = active.iter().find(|n| n.popup).map(|n| notice_item(n));
+        cx.notify();
+    });
+    sync_toast(model, cx);
+}
+
+/// Width of a notification toast panel.
+const TOAST_WIDTH: f32 = 380.0;
+
+/// Open the toast surface when a popup is pending and the top-right corner is
+/// free; an open toast retracts itself once its popup ends.
+fn sync_toast(model: &Entity<ShellModel>, cx: &mut App) {
+    let (want, window, preview) = {
+        let m = model.read(cx);
+        let corner_busy = m
+            .state
+            .active_sheet
+            .is_some_and(|sheet| sheet_edge(sheet) == SheetEdge::TopRight);
+        (m.toast.is_some() && !corner_busy, m.toast_window, m.preview)
+    };
+    if let Some(handle) = window {
+        let _ = handle.update(cx, |_, _, cx| cx.notify());
+        return;
+    }
+    if !want || preview {
+        return;
+    }
+    let size = drawer_window_size_for(DrawerEdge::TopRight, (TOAST_WIDTH, 96.0));
+    let mut options = overlay_window_options(
+        LayerNamespaces::POPUP,
+        size,
+        preview,
+        false,
+        SheetEdge::TopRight,
+        cx,
+    );
+    options.focus = false;
+    let toast_model = model.clone();
+    if let Ok(handle) = cx.open_window(options, |_, cx| {
+        cx.new(|cx| {
+            cx.observe(&toast_model, |_, _, cx| cx.notify()).detach();
+            ToastView {
+                model: toast_model.clone(),
+                shown: None,
+                panel_h: 0.0,
+                alloc_h: 96.0,
+                natural: Default::default(),
+                last_tick: None,
+            }
+        })
+    }) {
+        model.update(cx, |m, _| m.toast_window = Some(handle));
+    }
+}
+
+/// A notification toast growing out of the frame's top-right corner.
+pub struct ToastView {
+    model: Entity<ShellModel>,
+    shown: Option<crate::overlays::NotificationItem>,
+    panel_h: f32,
+    alloc_h: f32,
+    natural: Rc<Cell<Option<f32>>>,
+    last_tick: Option<Instant>,
+}
+
+impl Render for ToastView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .replace(now)
+            .map(|t| (now - t).as_secs_f32().min(1.0 / 30.0))
+            .unwrap_or(1.0 / 144.0);
+        let (pending, corner_busy, reduced, surface, theme) = {
+            let m = self.model.read(cx);
+            let busy = m
+                .state
+                .active_sheet
+                .is_some_and(|sheet| sheet_edge(sheet) == SheetEdge::TopRight);
+            (
+                m.toast.clone(),
+                busy,
+                m.state.theme.reduced_effects,
+                color(m.state.theme.glass),
+                m.state.theme.clone(),
+            )
+        };
+        let closing = pending.is_none() || corner_busy;
+        if let Some(item) = pending.filter(|_| !corner_busy) {
+            if self.shown.as_ref().map(|s| (s.id, s.revision)) != Some((item.id, item.revision)) {
+                self.natural.set(None);
+            }
+            self.shown = Some(item);
+        }
+        let Some(item) = self.shown.clone() else {
+            window.remove_window();
+            self.model.update(cx, |m, _| m.toast_window = None);
+            return div().into_any_element();
+        };
+
+        let content_h = self.natural.get().unwrap_or(self.alloc_h);
+        let target = if closing { 0.0 } else { content_h };
+        let stiffness = if reduced {
+            f32::INFINITY
+        } else if closing {
+            26.0
+        } else {
+            18.0
+        };
+        self.panel_h = frame::spring_step(self.panel_h, target, dt, stiffness);
+        let settled = self.panel_h == target;
+        if closing && settled {
+            window.remove_window();
+            self.model.update(cx, |m, _| m.toast_window = None);
+            // A newer popup may have arrived while this one retracted.
+            let model = self.model.clone();
+            cx.defer(move |cx| sync_toast(&model, cx));
+            return div().into_any_element();
+        }
+        if !settled {
+            window.request_animation_frame();
+        }
+        let alloc = if settled && !closing {
+            content_h
+        } else {
+            self.alloc_h.max(content_h)
+        };
+        if (alloc - self.alloc_h).abs() > 0.5 {
+            self.alloc_h = alloc;
+            window.resize(drawer_window_size_for(
+                DrawerEdge::TopRight,
+                (TOAST_WIDTH, alloc),
+            ));
+        }
+
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let (x0, y0, w, h) = DrawerEdge::TopRight.panel_rect((vw, vh), (TOAST_WIDTH, self.panel_h));
+        window.set_input_region(Some(&[gpui::Bounds::new(
+            gpui::point(px(x0), px(y0)),
+            gpui::size(px(w), px(h.max(1.0))),
+        )]));
+
+        let panel_h = self.panel_h;
+        let shape = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if let Some(path) = frame::drawer_path(
+                    bounds,
+                    DrawerEdge::TopRight,
+                    TOAST_WIDTH,
+                    panel_h,
+                    frame::SHOULDER,
+                ) {
+                    window.paint_path(path, surface);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let measured = self.natural.clone();
+        let probe = gpui::canvas(
+            move |bounds, window, _| {
+                let height = f32::from(bounds.size.height).ceil();
+                if measured.get().is_none_or(|h| (h - height).abs() > 0.5) {
+                    measured.set(Some(height));
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let model_click = self.model.clone();
+        let (id, revision) = (item.id, item.revision);
+        let body = div()
+            .relative()
+            .w(px(TOAST_WIDTH))
+            .p(px(16.0))
+            .flex()
+            .gap(px(12.0))
+            .font_family(theme.typography.sans)
+            .text_color(color(theme.ink))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_click.update(cx, |m, cx| {
+                    m.toast = None;
+                    cx.notify();
+                });
+                notify_request(&model_click, NotifyRequest::Dismiss { id, revision }, cx);
+                sync_toast(&model_click, cx);
+            })
+            .child(
+                div()
+                    .size(px(34.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(color(theme.accent_tint))
+                    .text_color(color(theme.on_accent_container))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(&theme, icons::MESSAGE, 16.0)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(theme.typography.micro))
+                            .text_color(color(theme.ink_faint))
+                            .child(div().truncate().child(item.app.clone()))
+                            .child(item.time_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.body))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(item.title.clone()),
+                    )
+                    .when(!item.body.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(theme.typography.caption))
+                                .text_color(color(theme.ink_dim))
+                                .line_clamp(3)
+                                .child(item.body.clone()),
+                        )
+                    }),
+            )
+            .child(probe);
+
+        let reveal = if content_h > 0.0 {
+            (h / content_h).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        div()
+            .size_full()
+            .relative()
+            .child(shape)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(y0))
+                    .w(px(w))
+                    .h(px(h))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(h - content_h))
+                            .opacity(reveal * reveal)
+                            .child(body),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// Hosts the open sheet as a drawer that grows out of the screen frame.
+///
+/// The drawer silhouette (panel + concave shoulders) is painted as one path
+/// and its size is spring-animated every frame inside a surface that is only
+/// resized when the target changes, so the morph never waits on the compositor.
 pub struct SheetHostView {
     pub model: Entity<ShellModel>,
     pub focus_handle: FocusHandle,
+    /// `HYPRLUME_FRAME_STATS=1`: previous render time, for frame-interval tracing.
+    last_render: Option<Instant>,
+    /// Sheet being drawn; outlives `active_sheet` while the drawer retracts.
+    shown: Option<ActiveSheet>,
+    closing: bool,
+    /// Natural content height measured during the last prepaint.
+    natural: Rc<Cell<Option<f32>>>,
+    /// Animated panel size (without shoulders).
+    panel: (f32, f32),
+    /// Panel size the surface is currently allocated for.
+    alloc: (f32, f32),
+    last_tick: Option<Instant>,
+    input_region: Option<(f32, f32, f32, f32)>,
+}
+
+impl SheetHostView {
+    fn new(model: Entity<ShellModel>, focus_handle: FocusHandle, sheet: ActiveSheet) -> Self {
+        let dims = sheet_dimensions(sheet);
+        let (w, h) = (f32::from(dims.width), f32::from(dims.height));
+        Self {
+            model,
+            focus_handle,
+            last_render: None,
+            shown: Some(sheet),
+            closing: false,
+            natural: Default::default(),
+            panel: (w, 0.0),
+            alloc: (w, h),
+            last_tick: None,
+            input_region: None,
+        }
+    }
+}
+
+/// Surface size for a drawer whose panel is allocated `panel`.
+fn drawer_window_size(sheet: ActiveSheet, panel: (f32, f32)) -> gpui::Size<gpui::Pixels> {
+    drawer_window_size_for(drawer_edge(sheet), panel)
+}
+
+fn drawer_window_size_for(edge: DrawerEdge, panel: (f32, f32)) -> gpui::Size<gpui::Pixels> {
+    let (sx, sy) = edge.shoulder_extent(frame::SHOULDER);
+    gpui::size(px(panel.0 + sx), px(panel.1 + sy))
+}
+
+fn drawer_edge(sheet: ActiveSheet) -> DrawerEdge {
+    match sheet_edge(sheet) {
+        SheetEdge::Top => DrawerEdge::Top,
+        SheetEdge::TopRight => DrawerEdge::TopRight,
+        SheetEdge::Bottom => DrawerEdge::Bottom,
+    }
+}
+
+fn frame_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HYPRLUME_FRAME_STATS").is_some())
 }
 
 impl Focusable for SheetHostView {
@@ -666,26 +1134,13 @@ impl SheetHostView {
                     });
                 }
                 "enter" => {
-                    let action = self.model.update(cx, |m, cx| {
-                        let chosen = m.state.launcher.selected_item(&m.state.comp);
-                        let demo = m.state.demo;
-                        if chosen.is_some() {
-                            m.state.close_all_sheets();
-                            cx.notify();
-                        }
-                        (demo, chosen)
-                    });
-                    if let (false, Some(item)) = action {
-                        match item {
-                            LauncherItem::Window { id, .. } => {
-                                send_compositor_action(CompAction::FocusWindow { id });
-                            }
-                            LauncherItem::App { id, .. } => {
-                                launch_app_by_id(&self.model, &id, cx);
-                            }
-                        }
+                    let chosen = {
+                        let state = &self.model.read(cx).state;
+                        state.launcher.selected_item(&state.comp)
+                    };
+                    if let Some(item) = chosen {
+                        activate_launcher_item(&self.model, item, cx);
                     }
-                    ShellModel::sync_sheet_window(&self.model, cx);
                 }
                 _ => {
                     let mods = &event.keystroke.modifiers;
@@ -701,60 +1156,6 @@ impl SheetHostView {
                         }
                     }
                 }
-            },
-            Some(ActiveSheet::Atlas) => match key {
-                "left" => {
-                    self.model.update(cx, |m, cx| {
-                        let total = m.state.comp.workspaces.len();
-                        m.state.atlas.move_selection(-1, total);
-                        cx.notify();
-                    });
-                }
-                "right" => {
-                    self.model.update(cx, |m, cx| {
-                        let total = m.state.comp.workspaces.len();
-                        m.state.atlas.move_selection(1, total);
-                        cx.notify();
-                    });
-                }
-                "home" => {
-                    self.model.update(cx, |m, cx| {
-                        m.state.atlas.select_first();
-                        cx.notify();
-                    });
-                }
-                "end" => {
-                    self.model.update(cx, |m, cx| {
-                        let total = m.state.comp.workspaces.len();
-                        m.state.atlas.select_last(total);
-                        cx.notify();
-                    });
-                }
-                "enter" => {
-                    let picked = self.model.update(cx, |m, cx| {
-                        let target = m
-                            .state
-                            .atlas
-                            .selected_workspace(&m.state.comp)
-                            .map(|ws| (ws.id, ws.idx));
-                        if let Some((ws_id, _)) = target {
-                            for ws in &mut m.state.comp.workspaces {
-                                ws.is_focused = ws.id == ws_id;
-                                ws.is_active = ws.id == ws_id;
-                            }
-                            m.state.close_all_sheets();
-                            cx.notify();
-                        }
-                        (m.state.demo, target)
-                    });
-                    if let (false, Some((_, ws_idx))) = picked {
-                        send_compositor_action(CompAction::FocusWorkspace {
-                            reference: WorkspaceReference::Index(ws_idx),
-                        });
-                    }
-                    ShellModel::sync_sheet_window(&self.model, cx);
-                }
-                _ => {}
             },
             Some(ActiveSheet::Dashboard(tab)) => {
                 let next = match key {
@@ -784,74 +1185,193 @@ impl SheetHostView {
 }
 
 impl Render for SheetHostView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active, reduced_effects) = {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        if frame_stats_enabled() {
+            if let Some(last) = self.last_render.replace(now) {
+                tracing::info!(target: "hyprlume_shell::perf", dt_ms = (now - last).as_secs_f64() * 1000.0, "sheet frame");
+            }
+        }
+        if let Some(at) = self.model.read(cx).sheet_requested_at {
+            tracing::info!(target: "hyprlume_shell::perf", ms = at.elapsed().as_secs_f64() * 1000.0, "sheet first render");
+            self.model.update(cx, |m, _| m.sheet_requested_at = None);
+        }
+        let dt = self
+            .last_tick
+            .replace(now)
+            .map(|t| (now - t).as_secs_f32().min(1.0 / 30.0))
+            .unwrap_or(1.0 / 144.0);
+
+        let (active, reduced_effects, surface, bar_height) = {
             let state = &self.model.read(cx).state;
-            (state.active_sheet, state.theme.reduced_effects)
+            (
+                state.active_sheet,
+                state.theme.reduced_effects,
+                color(state.theme.glass),
+                state.theme.metrics.bar_height,
+            )
         };
-        let content = match active {
-            Some(ActiveSheet::Atlas) => render_workspace_atlas(&self.model, cx),
-            Some(ActiveSheet::Launcher(_)) => render_launcher(&self.model, cx),
-            Some(ActiveSheet::QuickSettings) => render_quick_settings(&self.model, cx),
-            Some(ActiveSheet::Dashboard(tab)) => {
-                gpui_overlays::render_dashboard(&self.model, tab, cx)
+        match active {
+            Some(sheet) => {
+                if self.shown != Some(sheet) {
+                    self.natural.set(None);
+                }
+                self.shown = Some(sheet);
+                self.closing = false;
             }
-            Some(ActiveSheet::Sound) => gpui_overlays::render_sound(&self.model, cx),
-            Some(ActiveSheet::Connections) => gpui_overlays::render_connections(&self.model, cx),
-            Some(ActiveSheet::Notifications) => {
-                gpui_overlays::render_notifications(&self.model, cx)
-            }
-            Some(ActiveSheet::Power) => gpui_overlays::render_power(&self.model, cx),
-            Some(ActiveSheet::Tools) => gpui_overlays::render_tools(&self.model, cx),
-            Some(ActiveSheet::Tray) => gpui_overlays::render_tray(&self.model, cx),
-            Some(ActiveSheet::Settings) => gpui_overlays::render_settings(&self.model, cx),
-            None => div(),
+            None => self.closing = true,
+        }
+        let Some(sheet) = self.shown else {
+            return div().into_any_element();
         };
-        let root = div()
+        let edge = drawer_edge(sheet);
+        let dims = sheet_dimensions(sheet);
+        let target_w = f32::from(dims.width);
+        let screen_h = window
+            .display(cx)
+            .map(|d| f32::from(d.bounds().size.height))
+            .unwrap_or(1080.0);
+        let max_h = screen_h - bar_height - frame::THICKNESS * 2.0 - frame::SHOULDER;
+        let content_h = self
+            .natural
+            .get()
+            .unwrap_or(f32::from(dims.height))
+            .min(max_h);
+        let target_h = if self.closing { 0.0 } else { content_h };
+
+        // Springs: opening eases out over ~200 ms, closing is a little quicker.
+        let stiffness = if reduced_effects {
+            f32::INFINITY
+        } else if self.closing {
+            26.0
+        } else {
+            18.0
+        };
+        self.panel.0 = frame::spring_step(self.panel.0, target_w, dt, stiffness);
+        self.panel.1 = frame::spring_step(self.panel.1, target_h, dt, stiffness);
+        let settled = self.panel == (target_w, target_h);
+
+        if self.closing && settled {
+            window.remove_window();
+            self.model.update(cx, |m, _| {
+                if m.state.active_sheet.is_none() {
+                    m.sheet_window = None;
+                }
+            });
+            return div().into_any_element();
+        }
+        let spectrum_live = sheet == ActiveSheet::Dashboard(DashboardTab::Media)
+            && self.model.read(cx).visualizer.is_some();
+        if !settled || spectrum_live {
+            window.request_animation_frame();
+        }
+
+        // Grow the surface at once when needed, shrink it only once settled.
+        let goal = (target_w, content_h);
+        let alloc = if settled {
+            goal
+        } else {
+            (self.alloc.0.max(goal.0), self.alloc.1.max(goal.1))
+        };
+        if alloc != self.alloc {
+            self.alloc = alloc;
+            window.resize(drawer_window_size(sheet, alloc));
+        }
+
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let (x0, y0, w, h) = edge.panel_rect((vw, vh), self.panel);
+        let region = (x0, y0, w, h);
+        if self.input_region != Some(region) {
+            self.input_region = Some(region);
+            window.set_input_region(Some(&[gpui::Bounds::new(
+                gpui::point(px(x0), px(y0)),
+                gpui::size(px(w.max(1.0)), px(h.max(1.0))),
+            )]));
+        }
+
+        let content = match sheet {
+            ActiveSheet::Atlas => div(),
+            ActiveSheet::Launcher(_) => render_launcher(&self.model, cx),
+            ActiveSheet::QuickSettings => render_quick_settings(&self.model, cx),
+            ActiveSheet::Dashboard(tab) => gpui_overlays::render_dashboard(&self.model, tab, cx),
+            ActiveSheet::Sound => gpui_overlays::render_sound(&self.model, cx),
+            ActiveSheet::Connections => gpui_overlays::render_connections(&self.model, cx),
+            ActiveSheet::Notifications => gpui_overlays::render_notifications(&self.model, cx),
+            ActiveSheet::Power => gpui_overlays::render_power(&self.model, cx),
+            ActiveSheet::Tools => gpui_overlays::render_tools(&self.model, cx),
+            ActiveSheet::Tray => gpui_overlays::render_tray(&self.model, cx),
+            ActiveSheet::Settings => gpui_overlays::render_settings(&self.model, cx),
+        };
+
+        let measured = self.natural.clone();
+        let probe = gpui::canvas(
+            move |bounds, window, _| {
+                let height = f32::from(bounds.size.height).ceil();
+                if measured.get().is_none_or(|h| (h - height).abs() > 0.5) {
+                    measured.set(Some(height));
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let (panel_w, panel_h) = self.panel;
+        let shape = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                if let Some(path) =
+                    frame::drawer_path(bounds, edge, panel_w, panel_h, frame::SHOULDER)
+                {
+                    window.paint_path(path, surface);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        // Content rides on the panel's moving edge and fades in as it grows.
+        let reveal = if content_h > 0.0 {
+            (h / content_h).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let content_top = match edge {
+            DrawerEdge::Top | DrawerEdge::TopRight => h - content_h,
+            DrawerEdge::Bottom => 0.0,
+        };
+        let clip = div()
+            .absolute()
+            .left(px(x0))
+            .top(px(y0))
+            .w(px(w))
+            .h(px(h))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(content_top))
+                    .w(px(target_w))
+                    .opacity(reveal * reveal)
+                    .child(content)
+                    .child(probe),
+            );
+
+        div()
+            .size_full()
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(content);
-
-        if reduced_effects || active.is_none() {
-            root.into_any_element()
-        } else {
-            let anim_id = match active.unwrap() {
-                ActiveSheet::Atlas => "sheet-enter-atlas",
-                ActiveSheet::Launcher(_) => "sheet-enter-launcher",
-                ActiveSheet::QuickSettings => "sheet-enter-qs",
-                ActiveSheet::Dashboard(tab) => match tab {
-                    crate::overlays::DashboardTab::Dashboard => "drawer-enter-dashboard",
-                    crate::overlays::DashboardTab::Media => "drawer-enter-media",
-                    crate::overlays::DashboardTab::Performance => "drawer-enter-performance",
-                    crate::overlays::DashboardTab::System => "drawer-enter-system",
-                },
-                ActiveSheet::Sound => "sheet-enter-sound",
-                ActiveSheet::Connections => "sheet-enter-conn",
-                ActiveSheet::Notifications => "sheet-enter-notif",
-                ActiveSheet::Power => "sheet-enter-power",
-                ActiveSheet::Tools => "sheet-enter-tools",
-                ActiveSheet::Tray => "sheet-enter-tray",
-                ActiveSheet::Settings => "sheet-enter-settings",
-            };
-            let edge = active.map(sheet_edge).unwrap_or(SheetEdge::Top);
-            root.with_animation(
-                anim_id,
-                Animation::new(motion::SLOW).with_easing(gpui::ease_out_quint()),
-                move |el, delta| {
-                    let el = match edge {
-                        SheetEdge::Top => el.mt(px((1.0 - delta) * 14.0)),
-                        SheetEdge::Bottom => el.mb(px((1.0 - delta) * 14.0)),
-                    }
-                    .opacity(0.25 + 0.75 * delta);
-                    if reduced_effects {
-                        el
-                    } else {
-                        el.filter(vec![Filter::Blur(px((1.0 - delta) * 4.0))])
-                    }
-                },
-            )
+            .child(shape)
+            .child(clip)
             .into_any_element()
-        }
     }
 }
 
@@ -906,22 +1426,7 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(editorial_heading(theme, "Quick settings"))
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(color(theme.accent_tint))
-                                .text_size(px(theme.typography.micro))
-                                .font_family(theme.typography.mono)
-                                .text_color(color(theme.accent))
-                                .child(if theme.reduced_effects {
-                                    "REDUCED"
-                                } else {
-                                    "LIQUID GLASS"
-                                }),
-                        ),
+                        .child(editorial_heading(theme, "Quick settings")),
                 )
                 .child(icon_button(theme, "×").on_mouse_down(
                     MouseButton::Left,
@@ -980,7 +1485,7 @@ fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostV
                                                 .justify_center()
                                                 .font_family(theme.typography.mono)
                                                 .text_size(px(theme.typography.caption))
-                                                .text_color(color(theme.copper))
+                                                .text_color(color(theme.accent))
                                                 .child(format!("{volume_pct}%")),
                                         )
                                         .child(icon_button(theme, "+").on_mouse_down(
@@ -1172,8 +1677,8 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
             ShellModel::show_osd(
                 model,
                 OsdFeedback::show(
-                    "Effects",
-                    if reduced { "Reduced" } else { "Liquid Glass" },
+                    "Animations",
+                    if reduced { "Reduced" } else { "Full" },
                     "effects",
                     None,
                 ),
@@ -1228,476 +1733,252 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
     }
 }
 
-/// Cinematic floating Workspace Atlas ribbon projecting `hyprlume-comp` scrollable columns.
-fn render_workspace_atlas(
-    model: &Entity<ShellModel>,
-    cx: &mut Context<SheetHostView>,
-) -> gpui::Div {
-    let state = &model.read(cx).state;
-    let theme = &state.theme;
-    let cards = state.atlas.cards(&state.comp);
-    let total_ws = cards.len();
-    let total_win = state.comp.windows.len();
-
-    let mut strip = div().flex().gap(px(14.0)).w_full();
-    for (idx, card) in cards.into_iter().enumerate() {
-        let hover_border = color(theme.copper);
-        let mut map = div()
-            .relative()
-            .w(px(266.0))
-            .h(px(138.0))
-            .rounded(px(theme.metrics.radius_tile))
-            .bg(color(theme.glass_deep))
-            .border_1()
-            .border_color(color(if card.is_focused || card.is_selected {
-                theme.copper
-            } else {
-                theme.rim
-            }))
-            .hover(move |s| s.border_color(hover_border))
-            .overflow_hidden();
-
-        if card.tiles.is_empty() {
-            map = map.flex().items_center().justify_center().child(
-                div()
-                    .text_size(px(theme.typography.caption))
-                    .text_color(color(theme.ink_faint))
-                    .font_family(theme.typography.mono)
-                    .child("Empty canvas"),
-            );
-        } else {
-            for tile in card.tiles {
-                map = map.child(
-                    div()
-                        .absolute()
-                        .left(relative(tile.x))
-                        .top(relative(tile.y))
-                        .w(relative(tile.w))
-                        .h(relative(tile.h))
-                        .rounded(px(8.0))
-                        .bg(color(if tile.is_focused {
-                            theme.copper_tint
-                        } else {
-                            theme.card
-                        }))
-                        .border_1()
-                        .border_color(color(if tile.is_focused {
-                            theme.copper
-                        } else {
-                            theme.rim_highlight
-                        }))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.caption))
-                                .text_color(color(if tile.is_focused {
-                                    theme.copper
-                                } else {
-                                    theme.ink
-                                }))
-                                .child(tile.app),
-                        ),
-                );
-            }
+/// Spotlight-grade Floating Command Lens for Apps & live Windows.
+/// Leading visual for a launcher row: the app's themed icon, else a glyph.
+fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) -> gpui::AnyElement {
+    let path = match item {
+        LauncherItem::App {
+            icon: Some(name), ..
+        } => crate::app_icons::resolve(name),
+        LauncherItem::Command {
+            command: LauncherCommand::SetWallpaper(path),
+            ..
+        } => {
+            return gpui::img(path.clone())
+                .w(px(44.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .flex_none()
+                .into_any_element();
         }
-
-        let model_pick = model.clone();
-        let ws_id = card.workspace_id;
-        let ws_idx = card.idx;
-        strip = strip.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let demo = model_pick.update(cx, |m, cx| {
-                        m.state.atlas.selected_index = idx;
-                        for ws in &mut m.state.comp.workspaces {
-                            ws.is_focused = ws.id == ws_id;
-                            ws.is_active = ws.id == ws_id;
-                        }
-                        m.state.close_all_sheets();
-                        cx.notify();
-                        m.state.demo
-                    });
-                    if !demo {
-                        send_compositor_action(CompAction::FocusWorkspace {
-                            reference: WorkspaceReference::Index(ws_idx),
-                        });
-                    }
-                    ShellModel::sync_sheet_window(&model_pick, cx);
-                })
-                .child(map)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.body))
-                                .text_color(color(theme.ink))
-                                .child(card.label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.caption))
-                                .font_family(theme.typography.mono)
-                                .text_color(color(if card.is_focused {
-                                    theme.copper
-                                } else {
-                                    theme.ink_dim
-                                }))
-                                .child(if card.is_focused {
-                                    format!("ACTIVE · {}", card.window_count)
-                                } else {
-                                    format!("{} win", card.window_count)
-                                }),
-                        ),
-                ),
-        );
+        _ => None,
+    };
+    match path {
+        Some(path) => gpui::img(path)
+            .size(px(28.0))
+            .flex_none()
+            .into_any_element(),
+        None => div()
+            .size(px(28.0))
+            .flex_none()
+            .rounded(px(7.0))
+            .bg(color(if active {
+                RgbaHex::rgb(0xffffff).with_alpha(0x33)
+            } else {
+                theme.control
+            }))
+            .text_color(color(theme.ink))
+            .child(icon(
+                theme,
+                match item {
+                    LauncherItem::Window { .. } => icons::APP_WINDOW,
+                    LauncherItem::Command { glyph, .. } => glyph,
+                    LauncherItem::App { .. } => icons::TERMINAL,
+                },
+                15.0,
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .into_any_element(),
     }
-
-    let model_close = model.clone();
-    glass_surface(theme)
-        .w(px(884.0))
-        .p(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(editorial_heading(theme, "Workspace atlas"))
-                        .child(
-                            div()
-                                .px(px(10.0))
-                                .py(px(3.0))
-                                .rounded_full()
-                                .bg(color(theme.glass_deep))
-                                .border_1()
-                                .border_color(color(theme.rim))
-                                .font_family(theme.typography.mono)
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_dim))
-                                .child(format!("{total_ws} spaces · {total_win} windows")),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .font_family(theme.typography.mono)
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_faint))
-                                .child("←/→ select · Enter focus · Esc close"),
-                        )
-                        .child(icon_button(theme, "×").on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_close.update(cx, |m, cx| {
-                                    m.state.close_all_sheets();
-                                    cx.notify();
-                                });
-                                ShellModel::sync_sheet_window(&model_close, cx);
-                            },
-                        )),
-                ),
-        )
-        .child(div().flex_1().flex().items_center().child(strip))
 }
 
-/// Spotlight-grade Floating Command Lens for Apps & live Windows.
 fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
     let items = state.launcher.results(&state.comp);
     let mode = state.launcher.mode;
-    let heading = match mode {
-        LauncherMode::Apps => "Applications",
-        LauncherMode::Windows => "Open windows",
-    };
 
-    let mut list = div()
-        .flex()
-        .flex_col()
-        .gap(px(7.0))
-        .w_full()
-        .flex_1()
-        .overflow_hidden();
+    let mut list = div().flex().flex_col().gap(px(2.0)).w_full();
     for (idx, item) in items.iter().take(LauncherState::VISIBLE_ROWS).enumerate() {
         let active = idx == state.launcher.selected;
         let model_item = model.clone();
         let chosen = item.clone();
-        let monogram: String = item
-            .title()
-            .chars()
-            .next()
-            .unwrap_or('•')
-            .to_uppercase()
-            .collect();
-
+        let mut row = div()
+            .h(px(46.0))
+            .px(px(10.0))
+            .rounded(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_item.update(cx, |m, _| m.state.launcher.selected = idx);
+                activate_launcher_item(&model_item, chosen.clone(), cx);
+            })
+            .child(launcher_row_icon(theme, item, active))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.body + 1.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(color(if active { theme.on_accent } else { theme.ink }))
+                            .truncate()
+                            .child(item.title().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.caption))
+                            .text_color(if active {
+                                color(RgbaHex::rgb(0xffffff).with_alpha(0xc0))
+                            } else {
+                                color(theme.ink_faint)
+                            })
+                            .truncate()
+                            .child(item.subtitle().to_owned()),
+                    ),
+            );
+        row = if active {
+            row.bg(color(theme.accent))
+                .child(div().text_color(color(theme.on_accent)).child(icon(
+                    theme,
+                    icons::ENTER,
+                    14.0,
+                )))
+        } else {
+            row.hover(|s| s.bg(color(theme.control)))
+        };
+        list = list.child(row);
+    }
+    if items.is_empty() {
         list = list.child(
-            caldera_card(theme, active)
-                .px(px(12.0))
-                .py(px(10.0))
+            div()
+                .h(px(92.0))
                 .flex()
                 .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let demo = model_item.update(cx, |m, cx| {
-                        m.state.launcher.selected = idx;
-                        m.state.close_all_sheets();
-                        cx.notify();
-                        m.state.demo
-                    });
-                    if !demo {
-                        match &chosen {
-                            LauncherItem::Window { id, .. } => {
-                                send_compositor_action(CompAction::FocusWindow { id: *id });
-                            }
-                            LauncherItem::App { id, .. } => {
-                                launch_app_by_id(&model_item, id, cx);
-                            }
-                        }
-                    }
-                    ShellModel::sync_sheet_window(&model_item, cx);
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .w(px(3.0))
-                                .h(px(28.0))
-                                .rounded_full()
-                                .bg(color(if active { theme.copper } else { theme.divider }))
-                                .transitions(|t| t.bg(motion::BASE)),
-                        )
-                        .child(
-                            div()
-                                .w(px(34.0))
-                                .h(px(34.0))
-                                .rounded(px(10.0))
-                                .bg(color(if active {
-                                    theme.copper
-                                } else {
-                                    theme.glass_deep
-                                }))
-                                .border_1()
-                                .border_color(color(if active {
-                                    theme.rim_specular
-                                } else {
-                                    theme.rim
-                                }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(theme.typography.mono)
-                                .text_size(px(theme.typography.caption))
-                                .text_color(color(if active {
-                                    theme.on_accent
-                                } else {
-                                    theme.accent
-                                }))
-                                .child(monogram),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typography.body))
-                                        .text_color(color(theme.ink))
-                                        .child(item.title().to_owned()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typography.caption))
-                                        .text_color(color(theme.ink_dim))
-                                        .child(item.subtitle().to_owned()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(color(theme.glass_deep))
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.micro))
-                        .text_color(color(if active {
-                            theme.copper
-                        } else {
-                            theme.ink_faint
-                        }))
-                        .child("↵"),
-                ),
+                .justify_center()
+                .text_color(color(theme.ink_faint))
+                .child(if state.launcher.query.is_empty() {
+                    "Nothing here yet".to_owned()
+                } else {
+                    format!("No results for “{}”", state.launcher.query)
+                }),
         );
     }
 
-    let model_apps = model.clone();
-    let model_wins = model.clone();
     let model_close = model.clone();
+    let query_empty = state.launcher.query.is_empty();
+    let mode_tabs = segmented_glass_tabs(
+        theme,
+        &["Apps", "Windows"],
+        usize::from(mode == LauncherMode::Windows),
+        {
+            let model = model.clone();
+            move |index, cx| {
+                model.update(cx, |m, cx| {
+                    m.state.launcher.open_mode(if index == 0 {
+                        LauncherMode::Apps
+                    } else {
+                        LauncherMode::Windows
+                    });
+                    cx.notify();
+                });
+            }
+        },
+    );
+
+    let search = div()
+        .h(px(52.0))
+        .px(px(16.0))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .text_color(color(theme.ink_dim))
+                .child(icon(theme, icons::SEARCH, 18.0)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .text_size(px(theme.typography.headline - 2.0))
+                .text_color(color(if query_empty {
+                    theme.ink_faint
+                } else {
+                    theme.ink
+                }))
+                .child(div().truncate().child(if query_empty {
+                    match mode {
+                        LauncherMode::Apps => "Search apps".to_owned(),
+                        LauncherMode::Windows => "Search open windows".to_owned(),
+                    }
+                } else {
+                    state.launcher.query.clone()
+                }))
+                .child(
+                    div()
+                        .ml(px(1.0))
+                        .w(px(2.0))
+                        .h(px(22.0))
+                        .rounded_full()
+                        .bg(color(theme.accent)),
+                ),
+        )
+        .child(mode_tabs)
+        .child(
+            icon_button(theme, icons::X).on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_close.update(cx, |m, cx| {
+                    m.state.close_all_sheets();
+                    cx.notify();
+                });
+                ShellModel::sync_sheet_window(&model_close, cx);
+            }),
+        );
+
+    let hint = |keys: &'static str, label: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .px(px(5.0))
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.0))
+                    .bg(color(theme.control))
+                    .text_color(color(theme.ink_dim))
+                    .child(keys),
+            )
+            .child(label)
+    };
 
     glass_surface(theme)
-        .w(px(620.0))
-        .p(px(18.0))
         .flex()
         .flex_col()
-        .gap(px(14.0))
+        .child(search)
+        .child(section_divider(theme))
+        .child(div().p(px(6.0)).child(list))
+        .child(section_divider(theme))
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(editorial_heading(theme, heading))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .p(px(3.0))
-                                .rounded_full()
-                                .bg(color(theme.glass_deep))
-                                .border_1()
-                                .border_color(color(theme.rim))
-                                .flex()
-                                .gap(px(4.0))
-                                .child(
-                                    chip(theme, "Apps", mode == LauncherMode::Apps).on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, _, cx| {
-                                            model_apps.update(cx, |m, cx| {
-                                                m.state.launcher.open_mode(LauncherMode::Apps);
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    chip(theme, "Windows", mode == LauncherMode::Windows)
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            model_wins.update(cx, |m, cx| {
-                                                m.state.launcher.open_mode(LauncherMode::Windows);
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(icon_button(theme, "×").on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_close.update(cx, |m, cx| {
-                                    m.state.close_all_sheets();
-                                    cx.notify();
-                                });
-                                ShellModel::sync_sheet_window(&model_close, cx);
-                            },
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
+                .h(px(34.0))
                 .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(theme.metrics.radius_card))
-                .bg(color(theme.field))
-                .border_1()
-                .border_color(color(theme.rim_highlight))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.caption))
-                                .text_color(color(theme.copper))
-                                .child("⌕"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.label))
-                                .text_color(color(if state.launcher.query.is_empty() {
-                                    theme.ink_faint
-                                } else {
-                                    theme.ink
-                                }))
-                                .child(if state.launcher.query.is_empty() {
-                                    "Search apps, windows, or commands…".to_owned()
-                                } else {
-                                    state.launcher.query.clone()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(color(theme.glass_deep))
-                                .border_1()
-                                .border_color(color(theme.rim))
-                                .font_family(theme.typography.mono)
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_dim))
-                                .child("⌘K"),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme.typography.mono)
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_faint))
-                                .child(format!("{} hits", items.len().min(24))),
-                        ),
-                ),
-        )
-        .child(list)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .font_family(theme.typography.mono)
                 .text_size(px(theme.typography.micro))
                 .text_color(color(theme.ink_faint))
-                .child("↑↓ move · PgUp/PgDn jump · Tab apps/windows · Enter open")
-                .child("Esc close"),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(hint("↑↓", "Navigate"))
+                        .child(hint("Tab", "Apps / Windows"))
+                        .child(hint("↵", "Open")),
+                )
+                .child(hint("Esc", "Close")),
         )
 }
 
@@ -1719,6 +2000,10 @@ fn overlay_window_options(
         #[cfg(target_os = "macos")]
         macos_window_background: gpui::MacosWindowBackground::Transparent,
         app_id: Some("hyprlume-shell".to_owned()),
+        // Layer-shell surfaces are never "active" in GPUI's sense, and GPUI's
+        // default caps inactive windows at ~30 fps: shell animations ran at
+        // 27 fps on a 144 Hz panel. Draw at the compositor's full rate.
+        inactive_frame_interval: None,
         kind: if preview {
             WindowKind::Normal
         } else {
@@ -1729,11 +2014,17 @@ fn overlay_window_options(
                     layer: gpui::layer_shell::Layer::Overlay,
                     anchor: match edge {
                         SheetEdge::Top => gpui::layer_shell::Anchor::TOP,
+                        SheetEdge::TopRight => {
+                            gpui::layer_shell::Anchor::TOP | gpui::layer_shell::Anchor::RIGHT
+                        }
                         SheetEdge::Bottom => gpui::layer_shell::Anchor::BOTTOM,
                     },
+                    // Flush against the bar and the frame edges, so the
+                    // drawer's shoulders join them seamlessly.
                     margin: Some(match edge {
-                        SheetEdge::Top => (px(8.0), px(0.0), px(0.0), px(0.0)),
-                        SheetEdge::Bottom => (px(0.0), px(0.0), px(8.0), px(0.0)),
+                        SheetEdge::Top => (px(0.0), px(0.0), px(0.0), px(0.0)),
+                        SheetEdge::TopRight => (px(0.0), px(frame::THICKNESS), px(0.0), px(0.0)),
+                        SheetEdge::Bottom => (px(0.0), px(0.0), px(frame::THICKNESS), px(0.0)),
                     }),
                     keyboard_interactivity: if exclusive_keyboard {
                         gpui::layer_shell::KeyboardInteractivity::OnDemand
@@ -1751,6 +2042,119 @@ fn overlay_window_options(
         },
         ..Default::default()
     }
+}
+
+/// Run the chosen launcher row: launch, focus, or a `>` command.
+fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &mut App) {
+    let demo = model.read(cx).state.demo;
+    match item {
+        LauncherItem::Command {
+            command: LauncherCommand::Complete(query),
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.launcher.set_query(query);
+                cx.notify();
+            });
+            return;
+        }
+        LauncherItem::Command {
+            command: LauncherCommand::Power(action),
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Power);
+                m.state.overlays.power.pending_confirm = Some(action);
+                cx.notify();
+            });
+        }
+        LauncherItem::Command {
+            command: LauncherCommand::OpenSettings,
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Settings);
+                cx.notify();
+            });
+        }
+        other => {
+            model.update(cx, |m, cx| {
+                m.state.close_all_sheets();
+                cx.notify();
+            });
+            match other {
+                _ if demo => {}
+                LauncherItem::Window { id, .. } => {
+                    send_compositor_action(CompAction::FocusWindow { id });
+                }
+                LauncherItem::App { id, .. } => launch_app_by_id(model, &id, cx),
+                LauncherItem::Command {
+                    command: LauncherCommand::Copy(text),
+                    ..
+                } => {
+                    let shown = text.clone();
+                    gpui_overlays::spawn_backend(
+                        model.clone(),
+                        cx,
+                        move || crate::backends::write_clipboard(&text),
+                        move |_, result| {
+                            Some(match result {
+                                Ok(()) => OsdFeedback::show("Copied", shown, "clip", None),
+                                Err(error) => OsdFeedback::show("Copy failed", error, "clip", None),
+                            })
+                        },
+                    );
+                }
+                LauncherItem::Command {
+                    command: LauncherCommand::SetWallpaper(path),
+                    ..
+                } => set_wallpaper(model, path.display().to_string(), true, cx),
+                LauncherItem::Command { .. } => {}
+            }
+        }
+    }
+    ShellModel::sync_sheet_window(model, cx);
+}
+
+/// Show `path`, regenerate the color scheme from it and (when `persist`)
+/// save it as the configured wallpaper. Decoding runs off the UI thread.
+fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: bool, cx: &mut App) {
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let task_path = path.clone();
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                crate::backends::apply_wallpaper(&task_path)?;
+                if persist {
+                    crate::backends::persist_wallpaper(&task_path)?;
+                }
+                Ok::<_, String>(hyprlume_ui::palette::seed_from_image(std::path::Path::new(
+                    &task_path,
+                )))
+            })
+            .await;
+        let _ = cx.update(|cx| match result {
+            Ok(seed) => {
+                if let Some(seed) = seed {
+                    hyprlume_ui::palette::set_wallpaper_seed(seed);
+                }
+                model.update(cx, |m, cx| {
+                    m.wallpaper = path;
+                    m.state.refresh_theme();
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                ShellModel::show_osd(
+                    &model,
+                    OsdFeedback::show("Wallpaper not set", error, "settings", None),
+                    cx,
+                );
+            }
+        });
+    })
+    .detach();
 }
 
 /// Launch an indexed app through its parsed `.desktop` Exec line, falling back
@@ -1827,15 +2231,17 @@ pub fn run(
     state: ShellState,
     preview: bool,
     ipc_listener: Option<std::os::unix::net::UnixListener>,
+    wallpaper: String,
 ) -> anyhow::Result<()> {
     let demo = state.demo;
-    let rail_width = state.theme.metrics.rail_width;
+    let bar_height = state.theme.metrics.bar_height;
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Register bundled Instrument Serif so editorial sheet headings render crisply.
-        let _ = cx
-            .text_system()
-            .add_fonts(vec![Cow::Borrowed(INSTRUMENT_SERIF_TTF)]);
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(INSTRUMENT_SERIF_TTF),
+            Cow::Borrowed(LUCIDE_TTF),
+        ]);
 
         let osd_active = Arc::new(AtomicBool::new(state.osd.is_some()));
         let model = cx.new(|_| ShellModel {
@@ -1843,15 +2249,21 @@ pub fn run(
             preview,
             sheet_window: None,
             osd_active: osd_active.clone(),
+            sheet_requested_at: None,
+            wallpaper,
+            notifications: None,
+            toast: None,
+            toast_window: None,
+            visualizer: None,
         });
 
-        // Left Vertical Liquid Glass Rail (`hyprlume-rail`): replaces the legacy
-        // top bar and reserves a 56px exclusive zone on the left edge.
-        let rail_options = WindowOptions {
+        // Top bar (`hyprlume-bar`): flush full-width top edge of the frame;
+        // reserves its height so windows tile below it.
+        let bar_options = WindowOptions {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
                 None,
-                gpui::size(px(rail_width), px(900.0)),
+                gpui::size(px(1280.0), px(bar_height)),
                 cx,
             ))),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1859,39 +2271,132 @@ pub fn run(
             #[cfg(target_os = "macos")]
             macos_window_background: gpui::MacosWindowBackground::Transparent,
             app_id: Some("hyprlume-shell".to_owned()),
+            // Never focused, so it would be capped at ~30 fps otherwise.
+            inactive_frame_interval: None,
             kind: if preview {
                 WindowKind::Normal
             } else {
                 #[cfg(target_os = "linux")]
                 {
                     WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
-                        namespace: LayerNamespaces::RAIL.to_owned(),
+                        namespace: LayerNamespaces::BAR.to_owned(),
                         layer: gpui::layer_shell::Layer::Top,
                         anchor: gpui::layer_shell::Anchor::LEFT
                             | gpui::layer_shell::Anchor::TOP
-                            | gpui::layer_shell::Anchor::BOTTOM,
-                        exclusive_zone: Some(px(rail_width)),
+                            | gpui::layer_shell::Anchor::RIGHT,
+                        exclusive_zone: Some(px(bar_height)),
                         keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
                         ..Default::default()
                     })
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    let _ = LayerNamespaces::RAIL;
+                    let _ = LayerNamespaces::BAR;
                     WindowKind::Normal
                 }
             },
             ..Default::default()
         };
 
-        let rail_model = model.clone();
-        let _ = cx.open_window(rail_options, |_, cx| {
-            let observed = rail_model.clone();
+        let bar_model = model.clone();
+        let _ = cx.open_window(bar_options, |_, cx| {
+            let observed = bar_model.clone();
             cx.new(|cx| {
                 cx.observe(&observed, |_, _, cx| cx.notify()).detach();
-                RailView { model: observed }
+                BarView {
+                    model: observed,
+                    ws_x: None,
+                    last_tick: None,
+                }
             })
         });
+
+        // Frame edges (`hyprlume-frame`): full screen on the bottom layer,
+        // ignoring exclusive zones so it reaches under the bar, click-through.
+        #[cfg(target_os = "linux")]
+        if !preview {
+            let screen = cx
+                .primary_display()
+                .map(|d| d.bounds().size)
+                .unwrap_or(gpui::size(px(1920.0), px(1080.0)));
+            let frame_options = WindowOptions {
+                titlebar: None,
+                window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
+                    None, screen, cx,
+                ))),
+                linux_window_background: gpui::LinuxWindowBackground::Transparent,
+                app_id: Some("hyprlume-shell".to_owned()),
+                inactive_frame_interval: None,
+                kind: WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+                    namespace: LayerNamespaces::FRAME.to_owned(),
+                    layer: gpui::layer_shell::Layer::Bottom,
+                    anchor: gpui::layer_shell::Anchor::LEFT
+                        | gpui::layer_shell::Anchor::TOP
+                        | gpui::layer_shell::Anchor::RIGHT
+                        | gpui::layer_shell::Anchor::BOTTOM,
+                    exclusive_zone: Some(px(-1.0)),
+                    keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let frame_model = model.clone();
+            let _ = cx.open_window(frame_options, |window, cx| {
+                window.set_input_region(Some(&[]));
+                cx.new(|cx| {
+                    // Repaint only when the frame color changes (accent or
+                    // wallpaper), not on every clock or OSD tick.
+                    cx.observe(&frame_model, |view: &mut FrameView, model, cx| {
+                        let surface = model.read(cx).state.theme.bar;
+                        if surface != view.surface {
+                            view.surface = surface;
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    let surface = frame_model.read(cx).state.theme.bar;
+                    FrameView {
+                        model: frame_model.clone(),
+                        surface,
+                    }
+                })
+            });
+        }
+
+        // Notification daemon: owns `org.freedesktop.Notifications` and feeds
+        // the list, the unread badge and the toasts.
+        if !demo && !preview {
+            let controller = NotifyController::new(false);
+            tokio::spawn(controller.clone().run());
+            let mut changes = controller.subscribe();
+            model.update(cx, |m, _| m.notifications = Some(controller));
+            let notify_model = model.clone();
+            cx.spawn(async move |cx| {
+                while changes.changed().await.is_ok() {
+                    let state = changes.borrow_and_update().clone();
+                    cx.update(|cx| apply_notify_state(&notify_model, state, cx));
+                }
+            })
+            .detach();
+
+            // Follow wallpaper changes made outside the launcher (config edits,
+            // the settings app): re-show and recolor within a few seconds.
+            let wall_model = model.clone();
+            cx.spawn(async move |cx| loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let configured = cx
+                    .background_executor()
+                    .spawn(async { crate::backends::configured_wallpaper() })
+                    .await;
+                cx.update(|cx| {
+                    let current = wall_model.read(cx).wallpaper.clone();
+                    if current != configured {
+                        set_wallpaper(&wall_model, configured.clone(), false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
 
         // If a sheet was requested on startup (`--open`), open it immediately.
         ShellModel::sync_sheet_window(&model, cx);
@@ -1916,6 +2421,7 @@ pub fn run(
                 while let Some(command) = rx.recv().await {
                     let _ = cx.update(|cx| {
                         ipc_model.update(cx, |m, cx| {
+                            m.sheet_requested_at = Some(Instant::now());
                             match command {
                                 crate::ipc::IpcCommand::Toggle(target) => {
                                     m.state.toggle_sheet(crate::active_sheet_for(target));
@@ -2083,34 +2589,18 @@ mod tests {
     }
 
     #[test]
-    fn rail_clock_extracts_tabular_hour_and_minute() {
-        assert_eq!(
-            rail_clock_parts("Mon 07 Dec · 14:05"),
-            ("14".to_owned(), "05".to_owned())
-        );
-        assert_eq!(
-            rail_clock_parts("12:00"),
-            ("12".to_owned(), "00".to_owned())
-        );
-        assert_eq!(rail_clock_parts("9:5"), ("09".to_owned(), "05".to_owned()));
-        assert_eq!(
-            rail_clock_parts("no time here"),
-            ("12".to_owned(), "00".to_owned())
-        );
-        assert_eq!(rail_clock_parts(""), ("12".to_owned(), "00".to_owned()));
-    }
-
-    #[test]
     fn drawer_extrudes_from_the_expected_screen_edges() {
         assert_eq!(
             sheet_edge(ActiveSheet::Dashboard(DashboardTab::Dashboard)),
             SheetEdge::Top
         );
-        assert_eq!(sheet_edge(ActiveSheet::QuickSettings), SheetEdge::Top);
+        assert_eq!(sheet_edge(ActiveSheet::QuickSettings), SheetEdge::TopRight);
+        assert_eq!(sheet_edge(ActiveSheet::Connections), SheetEdge::TopRight);
+        assert_eq!(sheet_edge(ActiveSheet::Notifications), SheetEdge::TopRight);
         assert_eq!(sheet_edge(ActiveSheet::Atlas), SheetEdge::Bottom);
         assert_eq!(
             sheet_edge(ActiveSheet::Launcher(LauncherMode::Apps)),
-            SheetEdge::Bottom
+            SheetEdge::Top
         );
 
         // Top-family sheets share one namespace so tab morphs keep the surface.

@@ -2,7 +2,7 @@
 
 <h1 align="center">Hyprlume</h1>
 
-<p align="center">A pure-Rust Wayland desktop environment with scrollable tiling and Liquid Glass.</p>
+<p align="center">A pure-Rust Wayland desktop environment with scrollable tiling and a morphing screen frame.</p>
 
 <p align="center">
   <a href="https://sumerchoudhary78.github.io/hyprlume/">Website</a> ·
@@ -11,7 +11,18 @@
   <a href="docs/plans/v2-caelestia-liquid-glass.md">v2 Design Plan</a>
 </p>
 
-Hyprlume is a pure-Rust Wayland desktop environment pairing a custom scrollable-tiling `niri` fork (`hyprlume-comp`) with a GPUI Vulkan shell (`hyprlume-shell`) in Caelestia Morphing Frame × Pure Liquid Glass. Zero Qt, zero QML, zero X11, zero voice or LLM runtime.
+<p align="center"><img src="docs/screenshots/dashboard.jpg" alt="Hyprlume desktop: the dashboard drawer grows out of the top bar over two tiled windows"></p>
+
+Hyprlume is a pure-Rust Wayland desktop environment pairing a custom scrollable-tiling `niri` fork (`hyprlume-comp`) with a GPUI Vulkan shell (`hyprlume-shell`). The shell draws a thin frame around the screen; every panel grows out of that frame and is colored from your wallpaper. Zero Qt, zero QML, zero X11, zero voice or LLM runtime.
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![Desktop with two tiled windows inside the screen frame](docs/screenshots/desktop.jpg) | ![Overview of every workspace with live windows](docs/screenshots/overview.jpg) |
+| **Desktop** — the bar and frame wrap the tiled windows | **Overview** (`Mod`+`W`) — live, zoomed-out workspaces |
+| ![Launcher listing its > commands](docs/screenshots/launcher.jpg) | ![A notification toast growing out of the top-right corner](docs/screenshots/toast.jpg) |
+| **Launcher** — apps, windows, inline math and `>` commands | **Notifications** — toasts grow out of the frame corner |
 
 ## Install (Arch Linux)
 
@@ -21,14 +32,17 @@ yay -S hyprlume
 
 Start it from your display manager by choosing **Hyprlume**, or run `hyprlume-session` from a TTY.
 
-## What's Inside (v2.0.1)
+## What's Inside
 
-- **Left Vertical Liquid Glass Rail** (`56px`) — prism mark, glowing workspace capsules, Atlas lens, live clock/OSD, and status controls for network, Bluetooth, audio, battery, and notifications.
-- **Top-Center Morphing Dashboard Drawer** — one shared surface with four tabs: `Dashboard` | `Media` | `Performance` | `System`.
-- **Command Prism Launcher & Workspace Atlas** — fuzzy app/window search with full keyboard navigation, plus a filmstrip of live proportional workspace cards.
-- **Single-instance `--toggle` IPC** (`hyprlume-shell.sock`) — ~4 ms round trip on `$XDG_RUNTIME_DIR/hyprlume-shell.sock`; hotkeys toggle sheets in the running shell instead of spawning duplicates.
-- **In-place Vulkan surface reuse** — the sheet host resizes its existing window instead of tearing down the swapchain, animated with a 160 ms quintic ease-out glide.
-- **Real Linux backends off the UI thread** — `wpctl`, `playerctl`, `nmcli`, `bluetoothctl`, `powerprofilesctl`, `brightnessctl`, `wl-clipboard`, `grim`/`slurp`, `udisks2`, `swaybg`, and appearance persisted to `~/.config/hyprlume/config.toml`.
+- **Screen frame** — a flush top bar (launcher, workspaces, focused window, clock, status, notifications) joined to thin left, right and bottom edges with rounded inner corners. Windows tile inside it.
+- **Drawers that grow out of the frame** — the dashboard, launcher, quick settings, notifications and power panels extrude from the bar or the top-right corner with curved shoulders, spring-animated at the display's full refresh rate (144 Hz tested).
+- **Wallpaper colors** — the whole palette is generated in OKLCH from the wallpaper's dominant color, with readable contrast for any hue. Pick fixed Blue, Cyan, Violet or Mint in Settings instead.
+- **Launcher** — fuzzy app and window search with app icons, inline arithmetic (`(12+3)*7` → Enter copies the result), and `>` commands: `>calc`, `>wall` (wallpaper picker that recolors the shell), `>settings`, `>lock`, `>suspend`, `>reboot`, `>shutdown`.
+- **Notifications** — the shell is the session's `org.freedesktop.Notifications` server: toasts, an unread badge, Do not disturb and a history list.
+- **Media** — now playing, output switching and a live spectrum of what the speakers play (`parec` + FFT, captured only while the tab is open).
+- **Native overview and switcher** — `Mod`+`W` opens niri's live overview; `Mod`+`Tab` / `Alt`+`Tab` cycle recent windows.
+- **Single-instance `--toggle` IPC** (`$XDG_RUNTIME_DIR/hyprlume-shell.sock`) — hotkeys toggle panels in the running shell instead of spawning duplicates.
+- **Real Linux backends off the UI thread** — `wpctl`, `playerctl`, `nmcli`, `bluetoothctl`, `powerprofilesctl`, `brightnessctl`, `wl-clipboard`, `grim`/`slurp`, `udisks2`, `swaybg`, with settings persisted to `~/.config/hyprlume/config.toml`.
 
 ## Default Keybindings
 
@@ -37,9 +51,11 @@ Start it from your display manager by choosing **Hyprlume**, or run `hyprlume-se
 | Keys | Action |
 | --- | --- |
 | `Mod`+`Return` | Terminal (`$TERMINAL`, else ghostty → foot → kitty → alacritty → xterm) |
-| `Mod`+`Space`, `Mod`+`D` | Command Prism launcher |
-| `Mod`+`Tab`, `Mod`+`W` | Workspace Atlas |
+| `Mod`+`Space`, `Mod`+`D` | Launcher |
+| `Mod`+`W`, `Mod`+`O` | Overview |
+| `Mod`+`Tab`, `Alt`+`Tab` (`+Shift` reverses) | Recent windows |
 | `Mod`+`S`, `Mod`+`A` | Dashboard drawer |
+| `Mod`+`Shift`+`M` | Media |
 | `Mod`+`N` | Notifications |
 | `Mod`+`Shift`+`/` | Hotkey overlay |
 | `Mod`+`Q` | Close window |
@@ -61,7 +77,6 @@ Start it from your display manager by choosing **Hyprlume**, or run `hyprlume-se
 | `Mod`+`[` / `Mod`+`]` | Consume or expel window left / right |
 | `Mod`+`,` / `Mod`+`.` | Consume window into column / expel from column |
 | `Mod`+`Home` / `Mod`+`End` | Focus first / last column |
-| `Mod`+`O` | Overview |
 | `Mod`+wheel | Scroll workspaces; `Ctrl` moves the column |
 | `Mod`+wheel ←/→ | Focus columns; `Ctrl` moves the column |
 | `Print` / `Shift`+`Print` / `Alt`+`Print` | Screenshot region / screen / window |
@@ -81,13 +96,12 @@ Start it from your display manager by choosing **Hyprlume**, or run `hyprlume-se
 ```text
 hyprlume-comp  (niri fork, GLES, GPL-3.0-or-later)
   ├─ Wayland compositor: input, scrollable-tiling layout, outputs
-  └─ Dual-Kawase live-window blur + Liquid Glass post-processing
+  └─ Overview, recent-windows switcher, struts for the shell frame
         ↕  Unix socket (typed IPC + event stream)
 hyprlume-shell (GPUI / wgpu Vulkan, MIT OR Apache-2.0)
-  ├─ Left Vertical Rail (hyprlume-rail)
-  ├─ Morphing Dashboard Drawer (hyprlume-drawer-top / -bottom)
-  ├─ Command Prism launcher + Workspace Atlas (hyprlume-sheet)
-  ├─ OSD, popups, auth prompts (hyprlume-osd / -popup / -auth)
+  ├─ Top bar (hyprlume-bar) + frame edges (hyprlume-frame, click-through)
+  ├─ Drawers grown from the frame (hyprlume-drawer-top / hyprlume-sheet)
+  ├─ Notification toasts (hyprlume-popup)
   └─ Rust services: D-Bus, PipeWire, XDG, PAM, UDisks2, NetworkManager, BlueZ
 ```
 
@@ -95,9 +109,9 @@ hyprlume-shell (GPUI / wgpu Vulkan, MIT OR Apache-2.0)
 | --- | --- |
 | `crates/comp-client` (`hyprlume-comp-client`) | Typed async Unix-socket IPC client for workspaces, window geometry, outputs, actions, and live `EventStream` updates |
 | `crates/services` (`hyprlume-services`) | Pure-Rust desktop services: connectivity, notifications, power/brightness, Polkit, UDisks2, credentials, clipboard, capture, idle, PAM locking, portals, displays, preferences, and XDG app indexing |
-| `crates/ui` (`hyprlume-ui`) | Liquid Glass theme tokens (normal, reduced effects, high contrast), layer-shell namespace registry, and GPUI primitives |
-| `crates/shell` (`hyprlume-shell`) | GPUI Wayland shell binary: rail, dashboard drawer, launcher, atlas, OSD, and real async backends |
-| `hyprlume-comp` | Custom `niri` fork (GPL-3.0-or-later): scrollable-tiling compositor with Liquid Glass post-processing and the starter KDL config |
+| `crates/ui` (`hyprlume-ui`) | Wallpaper-tonal theme (OKLCH palette; reduced-motion and high-contrast variants), frame and drawer geometry, Lucide icons, layer-shell namespaces, and GPUI primitives |
+| `crates/shell` (`hyprlume-shell`) | GPUI Wayland shell binary: bar, frame, drawers, launcher, toasts, OSD, and real async backends |
+| `hyprlume-comp` | Custom `niri` fork (GPL-3.0-or-later): scrollable-tiling compositor and the starter KDL config |
 
 ## Build from Source & Checks
 
@@ -129,4 +143,4 @@ On machines without Wayland/Vulkan, omit `--features gpui-backend` for headless 
 
 ## License
 
-`hyprlume-shell` and the workspace crates are **MIT OR Apache-2.0**; `hyprlume-comp` is **GPL-3.0-or-later**. See [NOTICE](NOTICE) for details.
+`hyprlume-shell` and the workspace crates are **MIT OR Apache-2.0**; `hyprlume-comp` is **GPL-3.0-or-later**. Icons are [Lucide](https://lucide.dev) (ISC). The frame-and-drawer look is inspired by [Caelestia](https://github.com/caelestia-dots/shell); no code is shared. See [NOTICE](NOTICE) for details.

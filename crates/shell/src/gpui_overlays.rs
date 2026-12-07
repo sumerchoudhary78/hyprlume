@@ -12,14 +12,19 @@
 use crate::gpui_app::{SheetHostView, ShellModel};
 use crate::overlays::{ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind};
 use crate::state::OsdFeedback;
-use gpui::{div, px, Context, Entity, InteractiveElement, MouseButton, ParentElement, Styled};
+use gpui::{
+    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
+    ParentElement, Styled,
+};
 use hyprlume_services::audio::{apply_pipewire_mute, apply_pipewire_volume, dispatch_mpris_action};
 use hyprlume_services::config::Accent;
+use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
-    caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon_button,
+    caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
     liquid_glass_drawer, luminous_slider, progress_bar, section_divider, segmented_glass_tabs,
     spherical_glass_toggle, tactile_slider,
 };
+use hyprlume_ui::icons;
 use hyprlume_ui::theme::RgbaHex;
 use hyprlume_ui::CalderaTheme;
 
@@ -28,7 +33,7 @@ use hyprlume_ui::CalderaTheme;
 ///
 /// Mirrors the `cx.spawn` pattern used by the session actions: subprocesses
 /// never run on the GPUI UI thread.
-fn spawn_backend<T>(
+pub(crate) fn spawn_backend<T>(
     model: Entity<ShellModel>,
     cx: &gpui::App,
     work: impl FnOnce() -> T + Send + 'static,
@@ -102,17 +107,9 @@ fn sheet_header(
             },
         ));
     }
-    left = left.child(editorial_heading(theme, title)).child(
-        div()
-            .px(px(8.0))
-            .py(px(2.0))
-            .rounded_full()
-            .bg(color(theme.accent_tint))
-            .font_family(theme.typography.mono)
-            .text_size(px(theme.typography.micro))
-            .text_color(color(theme.accent))
-            .child(badge),
-    );
+    // Badges were developer jargon ("NM + BLUEZ"); the title says enough.
+    let _ = badge;
+    left = left.child(editorial_heading(theme, title));
 
     div()
         .flex()
@@ -210,7 +207,7 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
                         .text_color(color(if dev.is_default {
-                            theme.copper
+                            theme.accent
                         } else {
                             theme.ink_faint
                         }))
@@ -302,7 +299,7 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                         .justify_center()
                                         .font_family(theme.typography.mono)
                                         .text_size(px(theme.typography.caption))
-                                        .text_color(color(theme.copper))
+                                        .text_color(color(theme.accent))
                                         .child(format!("{output_pct}%")),
                                 )
                                 .child(icon_button(theme, "+").on_mouse_down(
@@ -708,7 +705,7 @@ pub fn render_connections(
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.caption))
                         .text_color(color(if dev.connected && bt_on {
-                            theme.copper
+                            theme.accent
                         } else {
                             theme.ink_dim
                         }))
@@ -925,7 +922,7 @@ pub fn render_notifications(
         );
     } else {
         for item in items {
-            let id = item.id;
+            let (id, revision) = (item.id, item.revision);
             let model_dismiss = model.clone();
             list = list.child(
                 caldera_card(theme, false)
@@ -947,7 +944,7 @@ pub fn render_notifications(
                                         div()
                                             .font_family(theme.typography.mono)
                                             .text_size(px(theme.typography.micro))
-                                            .text_color(color(theme.copper))
+                                            .text_color(color(theme.accent))
                                             .child(item.app.to_uppercase()),
                                     )
                                     .child(
@@ -966,6 +963,11 @@ pub fn render_notifications(
                                             m.state.overlays.notifications.items.len();
                                         cx.notify();
                                     });
+                                    crate::gpui_app::notify_request(
+                                        &model_dismiss,
+                                        NotifyRequest::Remove { id, revision },
+                                        cx,
+                                    );
                                 },
                             )),
                     )
@@ -1014,10 +1016,16 @@ pub fn render_notifications(
                         dnd,
                     )
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        model_dnd.update(cx, |m, cx| {
+                        let enabled = model_dnd.update(cx, |m, cx| {
                             m.state.dnd = !m.state.dnd;
                             cx.notify();
+                            m.state.dnd
                         });
+                        crate::gpui_app::notify_request(
+                            &model_dnd,
+                            NotifyRequest::Dnd { enabled },
+                            cx,
+                        );
                     }),
                 )
                 .child(caldera_button(theme, "Clear all", false).on_mouse_down(
@@ -1028,6 +1036,7 @@ pub fn render_notifications(
                             m.state.unread_notifications = 0;
                             cx.notify();
                         });
+                        crate::gpui_app::notify_request(&model_clear, NotifyRequest::Clear, cx);
                     },
                 )),
         )
@@ -1290,6 +1299,22 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let theme = &state.theme;
     let clip_items = state.overlays.tools.clipboard_history.clone();
     let drives = state.overlays.tools.drives.clone();
+    let empty_hint = |glyph: &'static str, text: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(theme.metrics.radius_tile))
+            .bg(color(theme.card))
+            .text_size(px(theme.typography.caption))
+            .text_color(color(theme.ink_faint))
+            .child(icon(theme, glyph, 14.0))
+            .child(text)
+    };
+    let clip_empty = clip_items.is_empty();
+    let drives_empty = drives.is_empty();
 
     let model_shot = model.clone();
     let model_rec = model.clone();
@@ -1342,7 +1367,20 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
+    if clip_empty {
+        clip_list = clip_list.child(empty_hint(
+            icons::CLIPBOARD,
+            "Nothing copied yet. Text you copy shows up here.",
+        ));
+    }
+
     let mut drive_list = div().flex().flex_col().gap(px(6.0));
+    if drives_empty {
+        drive_list = drive_list.child(empty_hint(
+            icons::DISK,
+            "No removable drives. Plug one in to mount it here.",
+        ));
+    }
     for drv in drives {
         let drv_id = drv.id.clone();
         let drv_label = drv.label.clone();
@@ -1449,7 +1487,7 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
                         .text_color(color(if drv.mounted {
-                            theme.copper
+                            theme.accent
                         } else {
                             theme.accent
                         }))
@@ -1663,9 +1701,11 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
 
     let mut accents = div().flex().gap(px(8.0));
     for (kind, label) in [
-        (Accent::Cyan, "Glacial Teal"),
-        (Accent::Violet, "Nebula Violet"),
-        (Accent::Mint, "Phosphor Mint"),
+        (Accent::Dynamic, "Wallpaper"),
+        (Accent::Blue, "Blue"),
+        (Accent::Cyan, "Cyan"),
+        (Accent::Violet, "Violet"),
+        (Accent::Mint, "Mint"),
     ] {
         let model_a = model.clone();
         accents = accents.child(chip(theme, label, accent == kind).on_mouse_down(
@@ -1883,7 +1923,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                     div()
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
-                        .text_color(color(theme.copper))
+                        .text_color(color(theme.accent))
                         .child("hyprlume-comp + GPUI 0.3"),
                 ),
         )
@@ -2139,7 +2179,7 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
                 .font_family(theme.typography.mono)
                 .text_size(px(theme.typography.caption))
                 .text_color(color(if is_today {
-                    theme.copper
+                    theme.accent
                 } else if day.is_some() {
                     theme.ink_dim
                 } else {
@@ -2148,9 +2188,9 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
             if is_today {
                 cell_div = cell_div
                     .rounded_full()
-                    .bg(color(theme.copper_tint))
+                    .bg(color(theme.accent_tint))
                     .border_1()
-                    .border_color(color(theme.copper))
+                    .border_color(color(theme.accent))
                     .shadow_md();
             }
             row = row.child(cell_div.child(day.map(|d| d.to_string()).unwrap_or_default()));
@@ -2507,7 +2547,7 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
     );
 
     let model_power = model.clone();
-    let power = spherical_glass_toggle(&theme, "⏻", "Power", power_on, theme.copper).on_mouse_down(
+    let power = spherical_glass_toggle(&theme, "⏻", "Power", power_on, theme.accent).on_mouse_down(
         MouseButton::Left,
         move |_, _, cx| {
             model_power.update(cx, |m, cx| {
@@ -2612,7 +2652,7 @@ fn dashboard_sliders(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
             &theme,
             "Volume",
             volume_pct,
-            theme.copper,
+            theme.accent,
             false,
             move |cx| crate::gpui_app::adjust_volume(&model_vol_dn, -0.10, cx),
             move |cx| crate::gpui_app::adjust_volume(&model_vol_up, 0.10, cx),
@@ -2704,7 +2744,7 @@ fn master_volume_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) 
                                 .justify_center()
                                 .font_family(theme.typography.mono)
                                 .text_size(px(theme.typography.caption))
-                                .text_color(color(theme.copper))
+                                .text_color(color(theme.accent))
                                 .child(format!("{percent}%")),
                         )
                         .child(icon_button(&theme, "+").on_mouse_down(
@@ -2827,7 +2867,7 @@ fn sink_selector(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpu
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
                         .text_color(color(if device.is_default {
-                            theme.copper
+                            theme.accent
                         } else {
                             theme.ink_faint
                         }))
@@ -2843,8 +2883,32 @@ fn sink_selector(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpu
 }
 
 /// Media segment: master volume + mute, sink selector and expanded MPRIS card.
+/// Spectrum bars mirrored around a centre line, drawn from the live capture.
+fn spectrum(theme: &CalderaTheme, levels: [f32; crate::visualizer::BARS]) -> gpui::Div {
+    const HEIGHT: f32 = 72.0;
+    let mut row = div()
+        .h(px(HEIGHT))
+        .w_full()
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0));
+    for level in levels {
+        let h = (level * HEIGHT).max(3.0);
+        row = row.child(
+            div().flex_1().h(px(h)).rounded_full().bg(color(
+                theme
+                    .accent
+                    .with_alpha((0x60 as f32 + level * 0x9f as f32) as u8),
+            )),
+        );
+    }
+    row
+}
+
 fn render_media_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
     let theme = model.read(cx).state.theme.clone();
+    let levels = model.read(cx).visualizer.as_ref().map(|v| v.levels());
     div()
         .flex()
         .flex_col()
@@ -2852,6 +2916,7 @@ fn render_media_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
         .w_full()
         .child(master_volume_panel(model, cx))
         .child(now_playing_card(model, cx, true))
+        .when_some(levels, |el, levels| el.child(spectrum(&theme, levels)))
         .child(
             div()
                 .flex()
@@ -3000,7 +3065,7 @@ fn render_performance_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView
                         "{} / {} MiB",
                         system.memory_used_mib, system.memory_total_mib
                     ),
-                    theme.copper,
+                    theme.accent,
                     Some(system.memory_percent as f32 / 100.0),
                 ))
                 .child(perf_tile(
@@ -3118,9 +3183,11 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
 
     let mut accents = div().flex().gap(px(8.0));
     for (kind, label) in [
-        (Accent::Cyan, "Glacial Teal"),
-        (Accent::Violet, "Nebula Violet"),
-        (Accent::Mint, "Phosphor Mint"),
+        (Accent::Dynamic, "Wallpaper"),
+        (Accent::Blue, "Blue"),
+        (Accent::Cyan, "Cyan"),
+        (Accent::Violet, "Violet"),
+        (Accent::Mint, "Mint"),
     ] {
         let model_accent = model.clone();
         accents = accents.child(chip(&theme, label, accent == kind).on_mouse_down(

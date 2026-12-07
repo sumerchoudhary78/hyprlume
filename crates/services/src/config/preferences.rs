@@ -77,7 +77,7 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             reduced_effects: false,
-            accent: Accent::Cyan,
+            accent: Accent::Dynamic,
             scale: 1.0,
             refraction: 16.0,
             metrics: true,
@@ -89,7 +89,10 @@ impl Default for Appearance {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
+    /// Seeded from the wallpaper's dominant color.
     #[default]
+    Dynamic,
+    Blue,
     Cyan,
     Violet,
     Mint,
