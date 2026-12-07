@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.1 — 2026-12-07
+
+- UI polish release: rebuilt the Liquid Glass primitives with top-lit gradients,
+  specular hairlines and layered ambient/glow shadows, plus hover/press motion on
+  every interactive surface.
+- Added a shared motion language (110/180/260 ms) and an edge-aware 260 ms
+  quintic sheet entrance with blur, fade and slide.
+- Tightened sheet layouts (Quick Settings and the dashboard tabs) so content fills
+  the glass instead of floating in empty space, and bumped the type scale.
+- Animated the rail workspace capsule and the Command Prism launcher selection.
+- Inter and JetBrains Mono are now hard Arch dependencies so the intended
+  typography is always present.
+
 ## 1.0.1 — 2026-12-06
 
 - Phase 3 desktop service parity & complete Caldera Prism × Liquid Glass overlays:

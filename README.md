@@ -21,7 +21,7 @@ yay -S hyprlume
 
 Start it from your display manager by choosing **Hyprlume**, or run `hyprlume-session` from a TTY.
 
-## What's Inside (v2.0.0)
+## What's Inside (v2.0.1)
 
 - **Left Vertical Liquid Glass Rail** (`56px`) — prism mark, glowing workspace capsules, Atlas lens, live clock/OSD, and status controls for network, Bluetooth, audio, battery, and notifications.
 - **Top-Center Morphing Dashboard Drawer** — one shared surface with four tabs: `Dashboard` | `Media` | `Performance` | `System`.
