@@ -660,6 +660,16 @@ impl Render for FrameView {
     }
 }
 
+/// Await a tokio primitive from a GPUI task without tokio's coop budget.
+///
+/// The GPUI event loop runs inside `#[tokio::main]`'s `block_on` and never
+/// yields back to tokio, so the budget never refills: after ~128 channel reads
+/// every poll returned Pending and woke itself at once, spinning the UI
+/// thread at 100% CPU while idle.
+fn unbudgeted<F: std::future::Future>(future: F) -> tokio::task::Unconstrained<F> {
+    tokio::task::unconstrained(future)
+}
+
 /// Send a request to the notification daemon, if one is running.
 pub(crate) fn notify_request(model: &Entity<ShellModel>, request: NotifyRequest, cx: &App) {
     if let Some(controller) = model.read(cx).notifications.clone() {
@@ -1663,7 +1673,7 @@ fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut
                         })
                         .await;
                     if let Err(error) = result {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             ShellModel::show_osd(
                                 &task_model,
                                 OsdFeedback::show("Settings not saved", error, "settings", None),
@@ -2134,7 +2144,7 @@ fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: bool, cx: &m
                 )))
             })
             .await;
-        let _ = cx.update(|cx| match result {
+        cx.update(|cx| match result {
             Ok(seed) => {
                 if let Some(seed) = seed {
                     hyprlume_ui::palette::set_wallpaper_seed(seed);
@@ -2372,7 +2382,7 @@ pub fn run(
             model.update(cx, |m, _| m.notifications = Some(controller));
             let notify_model = model.clone();
             cx.spawn(async move |cx| {
-                while changes.changed().await.is_ok() {
+                while unbudgeted(changes.changed()).await.is_ok() {
                     let state = changes.borrow_and_update().clone();
                     cx.update(|cx| apply_notify_state(&notify_model, state, cx));
                 }
@@ -2418,8 +2428,8 @@ pub fn run(
 
             let ipc_model = model.clone();
             cx.spawn(async move |cx| {
-                while let Some(command) = rx.recv().await {
-                    let _ = cx.update(|cx| {
+                while let Some(command) = unbudgeted(rx.recv()).await {
+                    cx.update(|cx| {
                         ipc_model.update(cx, |m, cx| {
                             m.sheet_requested_at = Some(Instant::now());
                             match command {
@@ -2450,7 +2460,7 @@ pub fn run(
                 let (handle, mut snapshots) = crate::telemetry::spawn_worker();
                 let snapshot_model = model.clone();
                 cx.spawn(async move |cx| {
-                    while let Some(snapshot) = snapshots.recv().await {
+                    while let Some(snapshot) = unbudgeted(snapshots.recv()).await {
                         let _ = cx.update(|cx| {
                             snapshot_model.update(cx, |m, cx| {
                                 crate::telemetry::apply_snapshot(&mut m.state, snapshot);
@@ -2483,7 +2493,7 @@ pub fn run(
 
             let tick_model = model.clone();
             cx.spawn(async move |cx| {
-                while osd_rx.recv().await.is_some() {
+                while unbudgeted(osd_rx.recv()).await.is_some() {
                     let _ = cx.update(|cx| {
                         tick_model.update(cx, |m, cx| {
                             if let Some(osd) = &m.state.osd {
@@ -2548,7 +2558,7 @@ pub fn run(
 
             let stream_model = model.clone();
             cx.spawn(async move |cx| {
-                while let Some(event) = rx.recv().await {
+                while let Some(event) = unbudgeted(rx.recv()).await {
                     let _ = cx.update(|cx| {
                         stream_model.update(cx, |m, cx| {
                             m.state.comp.apply_event(event);
