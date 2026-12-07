@@ -19,6 +19,21 @@ pub struct MediaPlayer {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    /// Playback position reported by MPRIS, in microseconds.
+    #[serde(default)]
+    pub position_us: Option<u64>,
+    /// Track length reported by MPRIS, in microseconds.
+    #[serde(default)]
+    pub duration_us: Option<u64>,
+}
+
+impl MediaPlayer {
+    /// Position as a `0.0..=1.0` fraction when both position and length are known.
+    pub fn progress_fraction(&self) -> Option<f32> {
+        let duration = self.duration_us.filter(|duration| *duration > 0)?;
+        let position = self.position_us.unwrap_or(0).min(duration);
+        Some((position as f32 / duration as f32).clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -173,6 +188,8 @@ impl AudioState {
                 title: "Obsidian Drift".into(),
                 artist: "Caldera Sessions".into(),
                 playing: true,
+                position_us: Some(96_000_000),
+                duration_us: Some(240_000_000),
             }),
         }
     }

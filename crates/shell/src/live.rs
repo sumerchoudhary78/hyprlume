@@ -55,17 +55,47 @@ pub fn read_backlight_sysfs() -> Option<u8> {
     read_backlight_from_dir(Path::new("/sys/class/backlight"))
 }
 
+fn backlight_driver_priority(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("amdgpu_bl")
+        || lower.starts_with("intel_backlight")
+        || lower.starts_with("apple-panel-bl")
+    {
+        3
+    } else if lower.starts_with("nvidia_") || lower.contains("backlight") {
+        2
+    } else if lower.starts_with("acpi_video") {
+        0
+    } else {
+        1
+    }
+}
+
 pub fn read_backlight_from_dir(root: &Path) -> Option<u8> {
     let entries = std::fs::read_dir(root).ok()?;
+    let mut best: Option<(u8, f64, u8)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
-        let cur = std::fs::read_to_string(path.join("brightness")).ok()?;
-        let max = std::fs::read_to_string(path.join("max_brightness")).ok()?;
-        if let Some(pct) = parse_backlight_percent(&cur, &max) {
-            return Some(pct);
+        let Ok(cur_raw) = std::fs::read_to_string(path.join("brightness")) else {
+            continue;
+        };
+        let Ok(max_raw) = std::fs::read_to_string(path.join("max_brightness")) else {
+            continue;
+        };
+        let Some(pct) = parse_backlight_percent(&cur_raw, &max_raw) else {
+            continue;
+        };
+        let max_val = max_raw.trim().parse::<f64>().unwrap_or(0.0);
+        let prio = backlight_driver_priority(&entry.file_name().to_string_lossy());
+        let candidate = (prio, max_val, pct);
+        if best
+            .map(|b| (candidate.0, candidate.1) > (b.0, b.1))
+            .unwrap_or(true)
+        {
+            best = Some(candidate);
         }
     }
-    None
+    best.map(|(_, _, pct)| pct)
 }
 
 pub fn parse_backlight_percent(current_raw: &str, max_raw: &str) -> Option<u8> {
@@ -216,6 +246,262 @@ pub fn capture_screenshot() -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust calendar (Howard Hinnant's days-from-civil / civil-from-days).
+// ---------------------------------------------------------------------------
+
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// One month rendered as a Sunday-first calendar grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonthCalendar {
+    pub year: i32,
+    pub month: u32,
+    pub month_name: &'static str,
+    /// Blank cells before day 1 (Sunday-first, matching `S M T W T F S`).
+    pub leading_blanks: usize,
+    pub days_in_month: u32,
+    /// Leading blanks followed by day numbers, padded to whole weeks.
+    pub cells: Vec<Option<u32>>,
+    /// Day number to highlight when it belongs to this month.
+    pub today: Option<u32>,
+}
+
+/// English month name for `month` (1..=12), `None` outside that range.
+pub fn month_name(month: u32) -> Option<&'static str> {
+    MONTH_NAMES.get((month as usize).checked_sub(1)?).copied()
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (m + 9) % 12; // March = 0 .. February = 11
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe - 719_468
+}
+
+/// Civil `(year, month, day)` for days since 1970-01-01 (Hinnant's algorithm).
+pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    ((y + i64::from(month <= 2)) as i32, month as u32, day as u32)
+}
+
+/// Sunday-first weekday index (Sunday = 0) for days since 1970-01-01.
+/// 1970-01-01 was a Thursday, index 4.
+fn weekday_sunday_first(days: i64) -> usize {
+    (days + 4).rem_euclid(7) as usize
+}
+
+/// Build the Sunday-first month grid, or `None` when `month` is not 1..=12.
+pub fn build_month_calendar(year: i32, month: u32, today: Option<u32>) -> Option<MonthCalendar> {
+    let month_name = month_name(month)?;
+    let days = days_in_month(year, month);
+    if days == 0 {
+        return None;
+    }
+    let leading_blanks = weekday_sunday_first(days_from_civil(year, month, 1));
+    let mut cells = vec![None; leading_blanks];
+    cells.extend((1..=days).map(Some));
+    while cells.len() % 7 != 0 {
+        cells.push(None);
+    }
+    Some(MonthCalendar {
+        year,
+        month,
+        month_name,
+        leading_blanks,
+        days_in_month: days,
+        cells,
+        today: today.filter(|day| (1..=days).contains(day)),
+    })
+}
+
+/// Today's local date, via `date` when available and UTC epoch days otherwise.
+pub fn local_today() -> (i32, u32, u32) {
+    if let Ok(out) = Command::new("date").arg("+%Y %m %d").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(year), Ok(month), Ok(day)) = (
+                    year.parse::<i32>(),
+                    month.parse::<u32>(),
+                    day.parse::<u32>(),
+                ) {
+                    if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                        return (year, month, day);
+                    }
+                }
+            }
+        }
+    }
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| (duration.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    civil_from_days(days)
+}
+
+/// Current month grid for the local date.
+pub fn current_month_calendar() -> MonthCalendar {
+    let (year, month, day) = local_today();
+    build_month_calendar(year, month, Some(day)).unwrap_or_else(|| {
+        build_month_calendar(1970, 1, None).expect("January 1970 is always a valid month")
+    })
+}
+
+/// Today's UTC date without spawning any process (safe on the UI thread).
+pub fn utc_today() -> (i32, u32, u32) {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| (duration.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    civil_from_days(days)
+}
+
+/// Current month grid without shelling out: used while constructing shell state.
+pub fn current_month_calendar_utc() -> MonthCalendar {
+    let (year, month, day) = utc_today();
+    build_month_calendar(year, month, Some(day)).unwrap_or_else(|| {
+        build_month_calendar(1970, 1, None).expect("January 1970 is always a valid month")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust `/proc` telemetry parsers (Linux); readers return `None` elsewhere.
+// ---------------------------------------------------------------------------
+
+/// Parse `/proc/meminfo` into `(used_mib, total_mib, percent)`.
+///
+/// Uses `MemTotal` and `MemAvailable` (kB, rounded to MiB). A missing or zero
+/// `MemTotal` yields `(0, 0, 0)`; a missing `MemAvailable` counts as fully used
+/// because Linux always reports it.
+pub fn parse_proc_meminfo(raw: &str) -> (u64, u64, u8) {
+    let mut total_kib: Option<u64> = None;
+    let mut available_kib: Option<u64> = None;
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(kib) = value
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key.trim() {
+            "MemTotal" => total_kib = Some(kib),
+            "MemAvailable" => available_kib = Some(kib),
+            _ => {}
+        }
+    }
+    let Some(total_kib) = total_kib.filter(|total| *total > 0) else {
+        return (0, 0, 0);
+    };
+    let available_kib = available_kib.unwrap_or(0).min(total_kib);
+    let used_kib = total_kib - available_kib;
+    let to_mib = |kib: u64| (kib + 512) / 1024;
+    let percent = ((used_kib * 100 + total_kib / 2) / total_kib).min(100) as u8;
+    (to_mib(used_kib), to_mib(total_kib), percent)
+}
+
+/// Format the first `/proc/uptime` field as `3d 2h`, `2h 14m` or `5m`.
+pub fn parse_proc_uptime(raw: &str) -> String {
+    let seconds = raw
+        .split_whitespace()
+        .next()
+        .and_then(|token| token.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .unwrap_or(0.0);
+    let total = seconds as u64;
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3_600;
+    let minutes = (total % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Format the 1-minute `/proc/loadavg` field with two decimals (`"1.23"`).
+pub fn parse_proc_loadavg(raw: &str) -> String {
+    let load = raw
+        .split_whitespace()
+        .next()
+        .and_then(|token| token.parse::<f64>().ok())
+        .filter(|load| load.is_finite() && *load >= 0.0)
+        .unwrap_or(0.0);
+    format!("{load:.2}")
+}
+
+pub fn read_proc_meminfo() -> Option<(u64, u64, u8)> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .map(|raw| parse_proc_meminfo(&raw))
+}
+
+pub fn read_proc_uptime() -> Option<String> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .map(|raw| parse_proc_uptime(&raw))
+}
+
+pub fn read_proc_loadavg() -> Option<String> {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|raw| parse_proc_loadavg(&raw))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +576,215 @@ no:Plain Network:48:--
             path,
             screenshot_path(Path::new("/tmp/shots"), 1_700_000_001)
         );
+    }
+
+    #[test]
+    fn prefers_native_gpu_backlight_over_acpi_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let acpi = dir.path().join("acpi_video0");
+        let amd = dir.path().join("amdgpu_bl1");
+        std::fs::create_dir_all(&acpi).unwrap();
+        std::fs::create_dir_all(&amd).unwrap();
+        std::fs::write(acpi.join("brightness"), "10\n").unwrap();
+        std::fs::write(acpi.join("max_brightness"), "100\n").unwrap();
+        std::fs::write(amd.join("brightness"), "180\n").unwrap();
+        std::fs::write(amd.join("max_brightness"), "255\n").unwrap();
+
+        assert_eq!(read_backlight_from_dir(dir.path()), Some(71));
+    }
+
+    #[test]
+    fn civil_day_conversions_round_trip() {
+        for (year, month, day) in [
+            (1970, 1, 1),
+            (1969, 12, 31),
+            (1900, 3, 1),
+            (2000, 2, 29),
+            (2024, 12, 31),
+            (2026, 12, 7),
+            (2038, 1, 19),
+            (2100, 2, 28),
+        ] {
+            let days = days_from_civil(year, month, day);
+            assert_eq!(civil_from_days(days), (year, month, day));
+            if day < days_in_month(year, month) {
+                assert_eq!(civil_from_days(days + 1), (year, month, day + 1));
+            }
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(
+            days_from_civil(2024, 3, 1) - days_from_civil(2024, 2, 29),
+            1
+        );
+    }
+
+    #[test]
+    fn leap_years_and_month_lengths() {
+        assert!(is_leap_year(2024));
+        assert!(!is_leap_year(2023));
+        assert!(!is_leap_year(1900));
+        assert!(is_leap_year(2000));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2023, 2), 28);
+        assert_eq!(days_in_month(2026, 1), 31);
+        assert_eq!(days_in_month(2026, 4), 30);
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(days_in_month(2026, 0), 0);
+        assert_eq!(days_in_month(2026, 13), 0);
+    }
+
+    #[test]
+    fn february_calendars_include_the_leap_day() {
+        let leap = build_month_calendar(2024, 2, None).unwrap();
+        assert_eq!(leap.days_in_month, 29);
+        assert!(leap.cells.contains(&Some(29)));
+        assert_eq!(leap.month_name, "February");
+
+        let common = build_month_calendar(2023, 2, None).unwrap();
+        assert_eq!(common.days_in_month, 28);
+        assert!(common.cells.contains(&Some(28)));
+        assert!(!common.cells.contains(&Some(29)));
+    }
+
+    #[test]
+    fn calendar_weekday_alignment_is_sunday_first() {
+        // 2026-12-01 is a Tuesday: two blanks after Sunday and Monday.
+        let dec = build_month_calendar(2026, 12, Some(7)).unwrap();
+        assert_eq!(dec.leading_blanks, 2);
+        assert_eq!(dec.today, Some(7));
+        // 2026-01-01 is a Thursday.
+        assert_eq!(
+            build_month_calendar(2026, 1, None).unwrap().leading_blanks,
+            4
+        );
+        // 1970-01-01 was a Thursday.
+        assert_eq!(
+            build_month_calendar(1970, 1, None).unwrap().leading_blanks,
+            4
+        );
+        // 2024-02-01 was a Thursday.
+        assert_eq!(
+            build_month_calendar(2024, 2, None).unwrap().leading_blanks,
+            4
+        );
+    }
+
+    #[test]
+    fn calendar_cells_are_padded_to_whole_weeks() {
+        for (year, month) in [(2026, 1), (2026, 2), (2024, 2), (2026, 12), (1970, 1)] {
+            let cal = build_month_calendar(year, month, None).unwrap();
+            assert_eq!(cal.cells.len() % 7, 0, "{year}-{month}");
+            assert!(cal.cells.len() >= cal.leading_blanks + cal.days_in_month as usize);
+            assert!(cal.cells[..cal.leading_blanks].iter().all(Option::is_none));
+            assert_eq!(cal.cells[cal.leading_blanks], Some(1));
+            assert_eq!(
+                cal.cells[cal.leading_blanks + cal.days_in_month as usize - 1],
+                Some(cal.days_in_month)
+            );
+            assert_eq!(
+                cal.cells.iter().flatten().count(),
+                cal.days_in_month as usize
+            );
+        }
+    }
+
+    #[test]
+    fn january_and_december_boundaries_wrap_across_years() {
+        let jan = build_month_calendar(2026, 1, None).unwrap();
+        assert_eq!(jan.cells.iter().flatten().next(), Some(&1));
+        let dec = build_month_calendar(2026, 12, None).unwrap();
+        assert_eq!(dec.cells.iter().flatten().last(), Some(&31));
+        assert_eq!(
+            days_from_civil(2027, 1, 1) - days_from_civil(2026, 12, 31),
+            1
+        );
+        assert_eq!(
+            civil_from_days(days_from_civil(2026, 12, 31) + 1),
+            (2027, 1, 1)
+        );
+        assert_eq!(
+            civil_from_days(days_from_civil(2026, 1, 1) - 1),
+            (2025, 12, 31)
+        );
+    }
+
+    #[test]
+    fn invalid_months_and_today_outside_the_month_are_rejected() {
+        assert!(build_month_calendar(2026, 0, None).is_none());
+        assert!(build_month_calendar(2026, 13, None).is_none());
+        assert_eq!(month_name(0), None);
+        assert_eq!(month_name(13), None);
+        assert_eq!(month_name(12), Some("December"));
+        assert_eq!(
+            build_month_calendar(2026, 12, Some(32)).unwrap().today,
+            None
+        );
+        assert_eq!(build_month_calendar(2026, 12, Some(0)).unwrap().today, None);
+        assert_eq!(
+            build_month_calendar(2026, 12, Some(31)).unwrap().today,
+            Some(31)
+        );
+    }
+
+    #[test]
+    fn parses_proc_meminfo_into_used_total_and_percent() {
+        let raw = "\
+MemTotal:       16384000 kB
+MemFree:         1000000 kB
+MemAvailable:    8192000 kB
+Buffers:          100000 kB
+";
+        assert_eq!(parse_proc_meminfo(raw), (8000, 16000, 50));
+
+        // MiB values are rounded, not truncated.
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: 1000 kB\nMemAvailable: 488 kB\n"),
+            (1, 1, 51)
+        );
+        // MemAvailable larger than MemTotal is clamped: nothing used.
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: 2048 kB\nMemAvailable: 4096 kB\n"),
+            (0, 2, 0)
+        );
+    }
+
+    #[test]
+    fn malformed_or_zero_meminfo_degrades_to_zeroes() {
+        assert_eq!(parse_proc_meminfo(""), (0, 0, 0));
+        assert_eq!(parse_proc_meminfo("not proc meminfo at all"), (0, 0, 0));
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: abc kB\nMemAvailable: 12 kB"),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            parse_proc_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB"),
+            (0, 0, 0)
+        );
+        // Missing MemAvailable counts as fully used; missing MemTotal is unusable.
+        assert_eq!(parse_proc_meminfo("MemTotal: 2048 kB"), (2, 2, 100));
+        assert_eq!(parse_proc_meminfo("MemAvailable: 1024 kB"), (0, 0, 0));
+    }
+
+    #[test]
+    fn formats_proc_uptime_for_days_hours_and_minutes() {
+        assert_eq!(parse_proc_uptime("12345.67 23456.78\n"), "3h 25m");
+        assert_eq!(parse_proc_uptime("90000.00 1.00"), "1d 1h");
+        assert_eq!(parse_proc_uptime("300.5 100.0"), "5m");
+        assert_eq!(parse_proc_uptime("59.9 100.0"), "0m");
+        assert_eq!(parse_proc_uptime("0.0 0.0"), "0m");
+    }
+
+    #[test]
+    fn malformed_proc_uptime_and_loadavg_fall_back_to_zero() {
+        assert_eq!(parse_proc_uptime(""), "0m");
+        assert_eq!(parse_proc_uptime("garbage"), "0m");
+        assert_eq!(parse_proc_uptime("-5.0 1.0"), "0m");
+
+        assert_eq!(parse_proc_loadavg("1.23 0.98 0.75 2/345 12345\n"), "1.23");
+        assert_eq!(parse_proc_loadavg("0.5 0.2 0.1"), "0.50");
+        assert_eq!(parse_proc_loadavg(""), "0.00");
+        assert_eq!(parse_proc_loadavg("nonsense"), "0.00");
+        assert_eq!(parse_proc_loadavg("-1.0 0.2"), "0.00");
     }
 }

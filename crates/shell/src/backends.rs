@@ -1,0 +1,1023 @@
+//! Real Linux OS backends for every live overlay control in `hyprlume-shell`.
+//!
+//! Every function here shells out (`nmcli`, `bluetoothctl`, `wpctl`, `playerctl`,
+//! `powerprofilesctl`, `wl-paste`/`wl-copy`, `lsblk`/`udisksctl`) and must only be
+//! called from a background executor thread, never the GPUI UI thread.
+//!
+//! The pure parsers are kept separate from the subprocess runners so they can be
+//! unit-tested without any of the underlying tools installed.
+
+#![allow(dead_code)]
+
+use crate::overlays::{BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem};
+use hyprlume_services::audio::{parse_wpctl_volume, AudioDevice, MediaPlayer};
+use hyprlume_services::config::{Accent, Config};
+use serde::Deserialize;
+use std::{
+    io::{Read, Write},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// Fast queries (`wpctl`, `playerctl`, `lsblk`, clipboard) must never hang a worker.
+const QUICK_TIMEOUT: Duration = Duration::from_secs(3);
+/// `bluetoothctl show/devices/info` can be slow while BlueZ starts up.
+const BLUETOOTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connecting, mounting, and radio changes may wait on hardware or polkit.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounded clipboard history entry, in characters (never bytes: UTF-8 safe).
+const CLIPBOARD_LIMIT: usize = 4096;
+
+/// Powered state plus known Bluetooth devices from `bluetoothctl`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothSnapshot {
+    pub available: bool,
+    pub powered: bool,
+    pub devices: Vec<BluetoothDeviceItem>,
+}
+
+struct CommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl CommandOutput {
+    /// Best human-readable diagnostic: stderr first, then stdout.
+    fn diagnostic(&self) -> String {
+        let stderr = self.stderr.trim();
+        if !stderr.is_empty() {
+            return stderr.to_owned();
+        }
+        self.stdout.trim().to_owned()
+    }
+}
+
+fn spawn_command(
+    program: &str,
+    args: &[&str],
+    stdin_text: Option<&str>,
+    capture: bool,
+) -> Result<Child, String> {
+    let mut command = Command::new(program);
+    command.args(args).stdin(if stdin_text.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    if capture {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    } else {
+        // Long-lived forked helpers (wl-copy) must not keep our pipes open.
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    if let Some(text) = stdin_text {
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(text.as_bytes())
+                .map_err(|error| format!("{program}: {error}"))?;
+        }
+    }
+    Ok(child)
+}
+
+fn wait_with_timeout(
+    child: &mut Child,
+    program: &str,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{program} timed out"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    }
+}
+
+fn read_pipe(mut pipe: impl Read) -> String {
+    let mut buffer = Vec::new();
+    let _ = pipe.read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// Run a command, capturing stdout/stderr, with a hard timeout.
+fn run(
+    program: &str,
+    args: &[&str],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+) -> Result<CommandOutput, String> {
+    let mut child = spawn_command(program, args, stdin_text, true)?;
+    let status = wait_with_timeout(&mut child, program, timeout)?;
+    Ok(CommandOutput {
+        success: status.success(),
+        stdout: child.stdout.take().map(read_pipe).unwrap_or_default(),
+        stderr: child.stderr.take().map(read_pipe).unwrap_or_default(),
+    })
+}
+
+/// Run a command whose output is irrelevant, with a hard timeout.
+fn run_quiet(
+    program: &str,
+    args: &[&str],
+    stdin_text: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut child = spawn_command(program, args, stdin_text, false)?;
+    let status = wait_with_timeout(&mut child, program, timeout)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} exited with {status}"))
+    }
+}
+
+/// Treat a non-zero exit *or* a "Failed …" line on success as an error.
+///
+/// `bluetoothctl` notoriously exits 0 after printing
+/// `Failed to connect: org.bluez.Error.Failed`, so the exit status alone is
+/// not trustworthy.
+fn ensure_command(output: &CommandOutput, what: &str) -> Result<(), String> {
+    let text = output.diagnostic();
+    let reported_failure = text.to_ascii_lowercase().contains("failed");
+    if output.success && !reported_failure {
+        return Ok(());
+    }
+    Err(if text.is_empty() {
+        format!("{what} failed")
+    } else {
+        text
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bluetooth
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BluetoothInfo {
+    connected: bool,
+    name: Option<String>,
+    icon: Option<String>,
+    battery: Option<u8>,
+}
+
+/// Parse `Powered: yes|no` from `bluetoothctl show`.
+fn parse_bluetooth_show(stdout: &str) -> Option<bool> {
+    stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("Powered:")?.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// Parse `Device XX:XX:… Name` lines, de-duplicated by address.
+fn parse_bluetooth_devices(stdout: &str) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("Device ")?;
+            let (address, name) = rest.split_once(' ').unwrap_or((rest, ""));
+            let address = address.trim();
+            if address.is_empty() || !seen.insert(address.to_ascii_uppercase()) {
+                return None;
+            }
+            Some((address.to_owned(), name.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// Parse `Battery Percentage: 0x56 (86)` (prefers the decimal value) or `0x56`.
+fn parse_battery_percentage(raw: &str) -> Option<u8> {
+    let raw = raw.trim();
+    if let Some(open) = raw.find('(') {
+        if let Some(decimal) = raw[open + 1..].split(')').next() {
+            if let Ok(value) = decimal.trim().parse::<u8>() {
+                return Some(value);
+            }
+        }
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return u8::from_str_radix(hex.trim(), 16).ok();
+    }
+    raw.parse::<u8>().ok()
+}
+
+/// Parse `bluetoothctl info <mac>` into connection, name, icon and battery.
+fn parse_bluetooth_info(stdout: &str) -> BluetoothInfo {
+    let mut info = BluetoothInfo::default();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Connected:") {
+            info.connected = value.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(value) = line.strip_prefix("Name:") {
+            let value = value.trim();
+            if !value.is_empty() {
+                info.name = Some(value.to_owned());
+            }
+        } else if let Some(value) = line.strip_prefix("Icon:") {
+            let value = value.trim();
+            if !value.is_empty() {
+                info.icon = Some(value.to_owned());
+            }
+        } else if let Some(value) = line.strip_prefix("Battery Percentage:") {
+            info.battery = parse_battery_percentage(value);
+        }
+    }
+    info
+}
+
+/// Map a BlueZ icon name to the friendly device kind shown in Connections.
+fn bluetooth_kind(icon: &str) -> &'static str {
+    match icon.trim() {
+        "audio-headphones" => "Audio",
+        "input-keyboard" => "Keyboard",
+        "input-mouse" => "Pointer",
+        "phone" => "Phone",
+        "computer" => "Computer",
+        _ => "Other",
+    }
+}
+
+pub fn read_bluetooth() -> BluetoothSnapshot {
+    let Ok(show) = run("bluetoothctl", &["show"], None, BLUETOOTH_TIMEOUT) else {
+        return BluetoothSnapshot::default();
+    };
+    if !show.success {
+        return BluetoothSnapshot::default();
+    }
+    let powered = parse_bluetooth_show(&show.stdout).unwrap_or(false);
+    let mut devices = Vec::new();
+    if let Ok(list) = run("bluetoothctl", &["devices"], None, BLUETOOTH_TIMEOUT) {
+        if list.success {
+            for (address, listed_name) in parse_bluetooth_devices(&list.stdout) {
+                let info = run("bluetoothctl", &["info", &address], None, BLUETOOTH_TIMEOUT)
+                    .ok()
+                    .filter(|output| output.success)
+                    .map(|output| parse_bluetooth_info(&output.stdout))
+                    .unwrap_or_default();
+                devices.push(BluetoothDeviceItem {
+                    address,
+                    name: info.name.unwrap_or(listed_name),
+                    kind: bluetooth_kind(info.icon.as_deref().unwrap_or("")).to_owned(),
+                    connected: info.connected,
+                    battery: info.battery,
+                });
+            }
+        }
+    }
+    BluetoothSnapshot {
+        available: true,
+        powered,
+        devices,
+    }
+}
+
+pub fn set_bluetooth_power(on: bool) -> Result<(), String> {
+    let output = run(
+        "bluetoothctl",
+        &["power", if on { "on" } else { "off" }],
+        None,
+        BLUETOOTH_TIMEOUT,
+    )?;
+    ensure_command(&output, "bluetoothctl power")
+}
+
+pub fn set_bluetooth_device(address: &str, connect: bool) -> Result<(), String> {
+    let output = run(
+        "bluetoothctl",
+        &[if connect { "connect" } else { "disconnect" }, address],
+        None,
+        ACTION_TIMEOUT,
+    )?;
+    ensure_command(&output, "bluetoothctl")
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi (NetworkManager)
+// ---------------------------------------------------------------------------
+
+pub fn set_wifi_radio(on: bool) -> Result<(), String> {
+    let output = run(
+        "nmcli",
+        &["radio", "wifi", if on { "on" } else { "off" }],
+        None,
+        QUICK_TIMEOUT,
+    )?;
+    ensure_command(&output, "nmcli radio wifi")
+}
+
+pub fn connect_wifi(ssid: &str) -> Result<(), String> {
+    let output = run(
+        "nmcli",
+        &["device", "wifi", "connect", ssid],
+        None,
+        ACTION_TIMEOUT,
+    )?;
+    if output.success {
+        return Ok(());
+    }
+    let text = output.diagnostic();
+    let lower = text.to_ascii_lowercase();
+    let needs_password = lower.contains("secrets were required")
+        || lower.contains("password")
+        || lower.contains("802-11-wireless-security")
+        || lower.contains("psk");
+    Err(if needs_password {
+        format!("Wi-Fi password required for {ssid}: {text}")
+    } else if text.is_empty() {
+        format!("Could not connect to {ssid}")
+    } else {
+        format!("Could not connect to {ssid}: {text}")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PipeWire / WirePlumber
+// ---------------------------------------------------------------------------
+
+/// Remove the `│ ├─ └─` tree glyphs and indentation from a `wpctl status` line.
+fn strip_tree(line: &str) -> &str {
+    line.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '│' | '├'
+                    | '└'
+                    | '─'
+                    | '┬'
+                    | '┴'
+                    | '┼'
+                    | '╰'
+                    | '╭'
+                    | '╮'
+                    | '╯'
+                    | '┌'
+                    | '┐'
+            )
+    })
+}
+
+/// Parse one sink line such as `*   48. Built-in Audio Analog Stereo  [vol: 0.40]`.
+fn parse_wpctl_sink_line(line: &str) -> Option<AudioDevice> {
+    let line = line.trim_start();
+    let is_default = line.starts_with('*');
+    let line = line.trim_start_matches('*').trim_start();
+    let (id, rest) = line.split_once('.')?;
+    let id: u32 = id.trim().parse().ok()?;
+    let rest = rest.trim();
+    let (name, volume) = match rest.rfind("[vol:") {
+        Some(index) => {
+            let volume = rest[index + 5..]
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.trim_end_matches(']').parse::<f32>().ok());
+            (rest[..index].trim(), volume)
+        }
+        None => (rest, None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some(AudioDevice {
+        id,
+        name: name.to_owned(),
+        is_default,
+        volume: volume.unwrap_or(0.0),
+        muted: false,
+    })
+}
+
+/// Parse the `Audio → Sinks:` section of `wpctl status`; sources are never included.
+fn parse_wpctl_sinks(stdout: &str) -> Vec<AudioDevice> {
+    let mut in_sinks = false;
+    let mut sinks = Vec::new();
+    for line in stdout.lines() {
+        let rest = strip_tree(line).trim_end();
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.ends_with(':') {
+            in_sinks = rest.eq_ignore_ascii_case("Sinks:");
+            continue;
+        }
+        if !in_sinks {
+            continue;
+        }
+        if let Some(sink) = parse_wpctl_sink_line(rest) {
+            sinks.push(sink);
+        }
+    }
+    sinks
+}
+
+pub fn read_wpctl_sinks() -> Vec<AudioDevice> {
+    let Ok(status) = run("wpctl", &["status"], None, QUICK_TIMEOUT) else {
+        return Vec::new();
+    };
+    if !status.success {
+        return Vec::new();
+    }
+    let mut sinks = parse_wpctl_sinks(&status.stdout);
+    if sinks.is_empty() {
+        return sinks;
+    }
+    // `wpctl status` only shows per-node volume; overlay the live default
+    // volume/mute so the master slider is truthful.
+    if let Ok(volume) = run(
+        "wpctl",
+        &["get-volume", "@DEFAULT_AUDIO_SINK@"],
+        None,
+        QUICK_TIMEOUT,
+    ) {
+        if volume.success {
+            if let Some((value, muted)) = parse_wpctl_volume(&volume.stdout) {
+                if let Some(default) = sinks.iter_mut().find(|sink| sink.is_default) {
+                    default.volume = value;
+                    default.muted = muted;
+                }
+            }
+        }
+    }
+    sinks
+}
+
+pub fn set_default_sink(id: u32) -> Result<(), String> {
+    let id = id.to_string();
+    let output = run("wpctl", &["set-default", &id], None, QUICK_TIMEOUT)?;
+    ensure_command(&output, "wpctl set-default")
+}
+
+/// Parse `playerctl metadata --format '{{playerName}}\t{{status}}\t{{title}}\t{{artist}}\t{{position}}\t{{mpris:length}}'`.
+fn parse_player_metadata(stdout: &str) -> Option<MediaPlayer> {
+    let line = stdout.lines().find(|line| !line.trim().is_empty())?;
+    let mut fields = line.splitn(6, '\t');
+    let player = fields.next()?.trim();
+    let status = fields.next()?.trim();
+    let title = fields.next().unwrap_or("").trim();
+    let artist = fields.next().unwrap_or("").trim();
+    let position_us = fields
+        .next()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let duration_us = fields
+        .next()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if player.is_empty() {
+        return None;
+    }
+    Some(MediaPlayer {
+        bus_name: format!("org.mpris.MediaPlayer2.{player}"),
+        identity: player.to_owned(),
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        playing: status.eq_ignore_ascii_case("playing"),
+        position_us,
+        duration_us,
+    })
+}
+
+pub fn read_player() -> Option<MediaPlayer> {
+    let output = run(
+        "playerctl",
+        &[
+            "metadata",
+            "--format",
+            "{{playerName}}\t{{status}}\t{{title}}\t{{artist}}\t{{position}}\t{{mpris:length}}",
+        ],
+        None,
+        QUICK_TIMEOUT,
+    )
+    .ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_player_metadata(&output.stdout)
+}
+
+// ---------------------------------------------------------------------------
+// Power profiles
+// ---------------------------------------------------------------------------
+
+fn parse_power_profile(raw: &str) -> Option<PowerProfileKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "power-saver" | "power_saver" | "power saver" => Some(PowerProfileKind::PowerSaver),
+        "balanced" => Some(PowerProfileKind::Balanced),
+        "performance" => Some(PowerProfileKind::Performance),
+        _ => None,
+    }
+}
+
+pub fn read_power_profile() -> Option<PowerProfileKind> {
+    let output = run("powerprofilesctl", &["get"], None, QUICK_TIMEOUT).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_power_profile(&output.stdout)
+}
+
+pub fn set_power_profile(profile: PowerProfileKind) -> Result<(), String> {
+    let value = match profile {
+        PowerProfileKind::PowerSaver => "power-saver",
+        PowerProfileKind::Balanced => "balanced",
+        PowerProfileKind::Performance => "performance",
+    };
+    let output = run("powerprofilesctl", &["set", value], None, QUICK_TIMEOUT)?;
+    ensure_command(&output, "powerprofilesctl set")
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard
+// ---------------------------------------------------------------------------
+
+/// Keep a non-blank selection, capped in characters so UTF-8 stays valid.
+fn clipboard_entry(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text.chars().take(CLIPBOARD_LIMIT).collect())
+}
+
+pub fn read_clipboard() -> Option<String> {
+    let output = run("wl-paste", &["--no-newline"], None, QUICK_TIMEOUT).ok()?;
+    if !output.success {
+        return None;
+    }
+    clipboard_entry(&output.stdout)
+}
+
+pub fn write_clipboard(text: &str) -> Result<(), String> {
+    // wl-copy forks a daemon that owns the selection: never capture its pipes.
+    run_quiet("wl-copy", &[], Some(text), QUICK_TIMEOUT)
+}
+
+// ---------------------------------------------------------------------------
+// Removable drives (lsblk + UDisks2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct LsblkOutput {
+    #[serde(default)]
+    blockdevices: Vec<LsblkNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LsblkNode {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    size: Option<serde_json::Value>,
+    #[serde(default)]
+    mountpoint: Option<String>,
+    #[serde(default)]
+    rm: Option<serde_json::Value>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    children: Vec<LsblkNode>,
+}
+
+fn json_u64(value: &Option<serde_json::Value>) -> Option<u64> {
+    match value.as_ref()? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_flag(value: &Option<serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::Number(number)) => number.as_u64().is_some_and(|n| n != 0),
+        Some(serde_json::Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        ),
+        _ => false,
+    }
+}
+
+/// Decimal (SI) size label matching how drive vendors print capacity.
+fn humanize_size(bytes: u64) -> String {
+    const UNIT: f64 = 1000.0;
+    let value = bytes as f64;
+    if value >= UNIT * UNIT * UNIT * UNIT {
+        format!("{:.1} TB", value / (UNIT * UNIT * UNIT * UNIT))
+    } else if value >= UNIT * UNIT * UNIT {
+        format!("{:.1} GB", value / (UNIT * UNIT * UNIT))
+    } else if value >= UNIT * UNIT {
+        format!("{:.0} MB", value / (UNIT * UNIT))
+    } else if value >= UNIT {
+        format!("{:.0} KB", value / UNIT)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn collect_drives(node: &LsblkNode, drives: &mut Vec<RemovableDriveItem>) {
+    let kind = node.kind.as_deref().unwrap_or("");
+    let mounted = node
+        .mountpoint
+        .as_deref()
+        .is_some_and(|mountpoint| !mountpoint.trim().is_empty());
+    // A removable disk with partitions is represented by its partitions: the
+    // whole-disk row would duplicate the same volume and cannot be mounted.
+    let is_mountable = match kind {
+        "part" => true,
+        "disk" => node.children.is_empty(),
+        _ => false,
+    };
+    if json_flag(&node.rm) && is_mountable && !node.name.is_empty() {
+        let label = node
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or(&node.name)
+            .to_owned();
+        let capacity = json_u64(&node.size);
+        let size_label = match capacity {
+            Some(size) => format!(
+                "{} · {}",
+                humanize_size(size),
+                if mounted { "Mounted" } else { "Ready" }
+            ),
+            None => {
+                if mounted {
+                    "Mounted".to_owned()
+                } else {
+                    "Ready".to_owned()
+                }
+            }
+        };
+        drives.push(RemovableDriveItem {
+            id: node.name.clone(),
+            label,
+            size_label,
+            mounted,
+        });
+    }
+    for child in &node.children {
+        collect_drives(child, drives);
+    }
+}
+
+fn parse_lsblk_drives(json: &str) -> Vec<RemovableDriveItem> {
+    let Ok(parsed) = serde_json::from_str::<LsblkOutput>(json) else {
+        return Vec::new();
+    };
+    let mut drives = Vec::new();
+    for node in &parsed.blockdevices {
+        collect_drives(node, &mut drives);
+    }
+    drives
+}
+
+pub fn read_removable_drives() -> Vec<RemovableDriveItem> {
+    let Ok(output) = run(
+        "lsblk",
+        &["-J", "-b", "-o", "NAME,LABEL,SIZE,MOUNTPOINT,RM,TYPE"],
+        None,
+        QUICK_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    parse_lsblk_drives(&output.stdout)
+}
+
+fn device_path(device: &str) -> String {
+    if device.starts_with("/dev/") {
+        device.to_owned()
+    } else {
+        format!("/dev/{device}")
+    }
+}
+
+pub fn mount_drive(device: &str) -> Result<(), String> {
+    let path = device_path(device);
+    let output = run("udisksctl", &["mount", "-b", &path], None, ACTION_TIMEOUT)?;
+    ensure_command(&output, "udisksctl mount")
+}
+
+pub fn unmount_drive(device: &str) -> Result<(), String> {
+    let path = device_path(device);
+    let output = run("udisksctl", &["unmount", "-b", &path], None, ACTION_TIMEOUT)?;
+    ensure_command(&output, "udisksctl unmount")
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence
+// ---------------------------------------------------------------------------
+
+/// Persist one appearance change to `~/.config/hyprlume/config.toml`.
+pub fn persist_appearance(
+    accent: Accent,
+    reduced_effects: bool,
+    high_contrast: bool,
+    scale: f32,
+) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    let appearance = &mut config.preferences.appearance;
+    appearance.accent = accent;
+    appearance.reduced_effects = reduced_effects;
+    appearance.high_contrast = high_contrast;
+    appearance.scale = scale;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid appearance: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bluetooth_show_powered_state() {
+        let show = "\
+Controller 00:1A:7D:DA:71:13 (public)
+\tManufacturer: 0x000d
+\tPowered: yes
+\tDiscoverable: no
+";
+        assert_eq!(parse_bluetooth_show(show), Some(true));
+        assert_eq!(parse_bluetooth_show("\tPowered: no\n"), Some(false));
+        assert_eq!(parse_bluetooth_show("Controller only"), None);
+    }
+
+    #[test]
+    fn parses_and_deduplicates_bluetooth_devices() {
+        let devices = parse_bluetooth_devices(
+            "\
+Device A4:83:E7:20:11:09 AirPods Pro
+Device D8:3A:DD:91:44:12 Keychron Q1 Pro
+Device a4:83:e7:20:11:09 AirPods Pro (duplicate)
+Device F0:99:19:02:88:3A
+",
+        );
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].0, "A4:83:E7:20:11:09");
+        assert_eq!(devices[0].1, "AirPods Pro");
+        assert_eq!(devices[1].1, "Keychron Q1 Pro");
+        assert_eq!(devices[2].1, "");
+    }
+
+    #[test]
+    fn parses_bluetooth_info_battery_icon_and_connection() {
+        let info = parse_bluetooth_info(
+            "\
+Device A4:83:E7:20:11:09 (public)
+\tName: AirPods Pro
+\tIcon: audio-headphones
+\tConnected: yes
+\tBattery Percentage: 0x56 (86)
+",
+        );
+        assert!(info.connected);
+        assert_eq!(info.name.as_deref(), Some("AirPods Pro"));
+        assert_eq!(info.icon.as_deref(), Some("audio-headphones"));
+        assert_eq!(info.battery, Some(86));
+
+        // Older BlueZ prints only the hex value; missing fields stay default.
+        let hex_only = parse_bluetooth_info("\tBattery Percentage: 0x4a\n");
+        assert_eq!(hex_only.battery, Some(74));
+        assert!(!hex_only.connected);
+        assert_eq!(hex_only.name, None);
+        assert_eq!(parse_battery_percentage("not a number"), None);
+    }
+
+    #[test]
+    fn maps_bluetooth_icons_to_friendly_kinds() {
+        assert_eq!(bluetooth_kind("audio-headphones"), "Audio");
+        assert_eq!(bluetooth_kind("input-keyboard"), "Keyboard");
+        assert_eq!(bluetooth_kind("input-mouse"), "Pointer");
+        assert_eq!(bluetooth_kind("phone"), "Phone");
+        assert_eq!(bluetooth_kind("computer"), "Computer");
+        assert_eq!(bluetooth_kind("printer"), "Other");
+        assert_eq!(bluetooth_kind(""), "Other");
+    }
+
+    #[test]
+    fn parses_wpctl_status_sinks_only() {
+        let status = "\
+Audio
+ ├─ Devices:
+ │      46. Built-in Audio Analog Stereo      [vol: 0.40]
+ │      47. USB Audio
+ ├─ Sinks:
+ │  *   48. Built-in Audio Analog Stereo      [vol: 0.40]
+ │      52. HDMI Audio                       [vol: 0.90]
+ ├─ Sources:
+ │  *   49. Built-in Audio Analog Stereo      [vol: 0.80]
+ ├─ Sink Inputs:
+ │      60. Firefox
+";
+        let sinks = parse_wpctl_sinks(status);
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].id, 48);
+        assert_eq!(sinks[0].name, "Built-in Audio Analog Stereo");
+        assert!(sinks[0].is_default);
+        assert!((sinks[0].volume - 0.40).abs() < f32::EPSILON);
+        assert!(!sinks[0].muted);
+        assert_eq!(sinks[1].id, 52);
+        assert_eq!(sinks[1].name, "HDMI Audio");
+        assert!(!sinks[1].is_default);
+        assert!((sinks[1].volume - 0.90).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn wpctl_parser_tolerates_missing_volume_and_junk_lines() {
+        let status = "\
+ ├─ Sinks:
+ │      7. Speaker without volume
+ │  *   8. Headset                      [vol: 0.25 MUTED]
+ │      not a sink line
+ ├─ Sources:
+ │      9. Microphone                   [vol: 0.50]
+";
+        let sinks = parse_wpctl_sinks(status);
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].volume, 0.0);
+        assert!(!sinks[0].is_default);
+        assert_eq!(sinks[1].id, 8);
+        assert!(sinks[1].is_default);
+        assert!((sinks[1].volume - 0.25).abs() < f32::EPSILON);
+        // Sources are never merged into outputs.
+        assert!(sinks.iter().all(|sink| sink.id != 9));
+    }
+
+    #[test]
+    fn parses_playerctl_metadata() {
+        let player = parse_player_metadata(
+            "spotify\tPlaying\tObsidian Drift\tCaldera Sessions\t96000000\t240000000\n",
+        )
+        .unwrap();
+        assert_eq!(player.identity, "spotify");
+        assert_eq!(player.bus_name, "org.mpris.MediaPlayer2.spotify");
+        assert_eq!(player.title, "Obsidian Drift");
+        assert_eq!(player.artist, "Caldera Sessions");
+        assert!(player.playing);
+        assert_eq!(player.position_us, Some(96_000_000));
+        assert_eq!(player.duration_us, Some(240_000_000));
+        assert_eq!(player.progress_fraction(), Some(0.4));
+
+        // artist may be empty and paused is not playing
+        let paused = parse_player_metadata("mpv\tPaused\tNo Title\t").unwrap();
+        assert!(!paused.playing);
+        assert_eq!(paused.artist, "");
+        assert_eq!(paused.position_us, None);
+        assert_eq!(paused.progress_fraction(), None);
+
+        // A zero-length stream never divides by zero.
+        let stream = parse_player_metadata("mpv\tPlaying\tRadio\tDJ\t10\t0").unwrap();
+        assert_eq!(stream.progress_fraction(), None);
+
+        assert_eq!(parse_player_metadata(""), None);
+        assert_eq!(parse_player_metadata("only-one-field"), None);
+        assert_eq!(parse_player_metadata("\tPlaying\ttitle\tartist"), None);
+    }
+
+    #[test]
+    fn parses_lsblk_json_removable_drives_with_mounts() {
+        let json = r#"{
+            "blockdevices": [
+                {"name":"nvme0n1","label":null,"size":512110190592,"mountpoint":null,"rm":false,"type":"disk",
+                 "children":[
+                    {"name":"nvme0n1p2","label":"Root","size":500107862016,"mountpoint":"/","rm":false,"type":"part"}
+                 ]},
+                {"name":"sdb","label":"CALDERA_SSD","size":64000000000,"mountpoint":"/run/media/me/CALDERA_SSD","rm":true,"type":"disk",
+                 "children":[
+                    {"name":"sdb1","label":"CALDERA_SSD","size":64000000000,"mountpoint":"/run/media/me/CALDERA_SSD","rm":true,"type":"part"}
+                 ]},
+                {"name":"sdc","label":null,"size":32000000000,"mountpoint":null,"rm":true,"type":"disk","children":[]},
+                {"name":"sr0","label":null,"size":1073741312,"mountpoint":null,"rm":true,"type":"rom","children":[]}
+            ]
+        }"#;
+        let drives = parse_lsblk_drives(json);
+        // The non-removable disk, its partition, and the ROM are excluded; the
+        // partitioned removable disk is represented by its mountable partition.
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0].id, "sdb1");
+        assert_eq!(drives[0].label, "CALDERA_SSD");
+        assert_eq!(drives[0].size_label, "64.0 GB · Mounted");
+        assert!(drives[0].mounted);
+        assert_eq!(drives[1].id, "sdc");
+        assert_eq!(drives[1].label, "sdc");
+        assert_eq!(drives[1].size_label, "32.0 GB · Ready");
+        assert!(!drives[1].mounted);
+    }
+
+    #[test]
+    fn lsblk_parser_accepts_string_flags_and_survives_bad_json() {
+        let json = r#"{"blockdevices":[
+            {"name":"sdd","size":"16000000000","mountpoint":"/media/usb","rm":"1","type":"part"}
+        ]}"#;
+        let drives = parse_lsblk_drives(json);
+        assert_eq!(drives.len(), 1);
+        assert_eq!(drives[0].size_label, "16.0 GB · Mounted");
+        assert!(parse_lsblk_drives("not json").is_empty());
+        assert!(parse_lsblk_drives("{}").is_empty());
+    }
+
+    #[test]
+    fn humanizes_drive_capacity() {
+        assert_eq!(humanize_size(64_000_000_000), "64.0 GB");
+        assert_eq!(humanize_size(1_000_204_886_016), "1.0 TB");
+        assert_eq!(humanize_size(512_110_190_592), "512.1 GB");
+        assert_eq!(humanize_size(32_000_000), "32 MB");
+        assert_eq!(humanize_size(1_500), "2 KB");
+        assert_eq!(humanize_size(0), "0 B");
+    }
+
+    #[test]
+    fn maps_power_profiles() {
+        assert_eq!(
+            parse_power_profile("power-saver\n"),
+            Some(PowerProfileKind::PowerSaver)
+        );
+        assert_eq!(
+            parse_power_profile(" balanced "),
+            Some(PowerProfileKind::Balanced)
+        );
+        assert_eq!(
+            parse_power_profile("performance\n"),
+            Some(PowerProfileKind::Performance)
+        );
+        assert_eq!(parse_power_profile("turbo"), None);
+        assert_eq!(parse_power_profile(""), None);
+    }
+
+    #[test]
+    fn clipboard_entries_skip_blank_text_and_cap_characters() {
+        assert_eq!(clipboard_entry("   \n\t"), None);
+        assert_eq!(clipboard_entry("hello"), Some("hello".to_owned()));
+        let long = "é".repeat(CLIPBOARD_LIMIT + 500);
+        let capped = clipboard_entry(&long).unwrap();
+        assert_eq!(capped.chars().count(), CLIPBOARD_LIMIT);
+        // Byte length is larger than the character cap: the slice stayed on a
+        // UTF-8 boundary instead of panicking or truncating mid-character.
+        assert_eq!(capped.len(), CLIPBOARD_LIMIT * 'é'.len_utf8());
+    }
+
+    #[test]
+    fn command_failures_surface_the_process_diagnostic() {
+        let ok = CommandOutput {
+            success: true,
+            stdout: "Connection successful".into(),
+            stderr: String::new(),
+        };
+        assert_eq!(ensure_command(&ok, "bluetoothctl"), Ok(()));
+
+        let reported = CommandOutput {
+            success: true,
+            stdout: "Failed to connect: org.bluez.Error.Failed".into(),
+            stderr: String::new(),
+        };
+        assert!(ensure_command(&reported, "bluetoothctl")
+            .unwrap_err()
+            .contains("Failed to connect"));
+
+        let failed = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "Error: No Wi-Fi device found.\n".into(),
+        };
+        assert_eq!(
+            ensure_command(&failed, "nmcli"),
+            Err("Error: No Wi-Fi device found.".into())
+        );
+        let empty = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert_eq!(ensure_command(&empty, "wpctl"), Err("wpctl failed".into()));
+    }
+
+    #[test]
+    fn device_paths_are_absolute() {
+        assert_eq!(device_path("sdb1"), "/dev/sdb1");
+        assert_eq!(device_path("/dev/sdb1"), "/dev/sdb1");
+    }
+}

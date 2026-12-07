@@ -14,12 +14,61 @@
 use crate::state::LauncherMode;
 use hyprlume_services::tray::TrayState;
 
+/// Segment selected inside the Top-Center Morphing Dashboard Drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardTab {
+    #[default]
+    Dashboard,
+    Media,
+    Performance,
+    System,
+}
+
+impl DashboardTab {
+    /// Every segment, in the order the segmented glass tab bar renders them.
+    pub const ALL: [Self; 4] = [
+        Self::Dashboard,
+        Self::Media,
+        Self::Performance,
+        Self::System,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Media => "Media",
+            Self::Performance => "Performance",
+            Self::System => "System",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Dashboard => 0,
+            Self::Media => 1,
+            Self::Performance => 2,
+            Self::System => 3,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Media,
+            2 => Self::Performance,
+            3 => Self::System,
+            _ => Self::Dashboard,
+        }
+    }
+}
+
 /// Mutually-exclusive overlay sheet currently open in `hyprlume-sheet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSheet {
     Atlas,
     Launcher(LauncherMode),
     QuickSettings,
+    /// Top-Center Morphing Liquid Glass Dashboard Drawer on one segment.
+    Dashboard(DashboardTab),
     Sound,
     Connections,
     Notifications,
@@ -526,5 +575,23 @@ mod tests {
         assert!(!connections.wifi_enabled);
         assert_eq!(connections.networks.len(), 1);
         assert_eq!(connections.active_ssid(), None);
+    }
+
+    #[test]
+    fn dashboard_tabs_roundtrip_and_route_like_sheets() {
+        for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
+            assert_eq!(tab.index(), index);
+            assert_eq!(DashboardTab::from_index(index), tab);
+            assert_eq!(DashboardTab::from_index(tab.index()), tab);
+            assert!(!tab.label().is_empty());
+        }
+        // Out-of-range indices clamp to the hero tab instead of panicking.
+        assert_eq!(DashboardTab::from_index(99), DashboardTab::Dashboard);
+        assert_eq!(DashboardTab::default(), DashboardTab::Dashboard);
+        // Each tab is a distinct sheet variant, so a tab switch resizes/morphs.
+        assert_ne!(
+            ActiveSheet::Dashboard(DashboardTab::Media),
+            ActiveSheet::Dashboard(DashboardTab::System)
+        );
     }
 }

@@ -1,11 +1,14 @@
 //! `hyprlume-shell` — Pure-Rust GPUI desktop shell for `hyprlume-comp`.
 
 mod atlas;
+mod backends;
+mod ipc;
 mod live;
 mod overlays;
 mod quick_settings;
 mod regressions;
 mod state;
+mod telemetry;
 
 #[cfg(feature = "gpui-backend")]
 mod gpui_app;
@@ -52,6 +55,47 @@ struct Cli {
     /// Immediately open a sheet on startup (`atlas`, `quick-settings`, or `launcher`).
     #[arg(long)]
     open: Option<String>,
+
+    /// Toggle a sheet in the running shell (`launcher`, `atlas`, `quick-settings`, ...).
+    #[arg(long, value_name = "SHEET")]
+    toggle: Option<String>,
+
+    /// Open a sheet in the running shell (`launcher`, `atlas`, `quick-settings`, ...).
+    #[arg(long, value_name = "SHEET")]
+    show: Option<String>,
+
+    /// Close every sheet in the running shell.
+    #[arg(long)]
+    close: bool,
+}
+
+/// Map a control-socket target onto the in-process sheet router.
+pub(crate) fn active_sheet_for(target: ipc::SheetTarget) -> overlays::ActiveSheet {
+    use ipc::SheetTarget;
+    use overlays::ActiveSheet;
+    match target {
+        SheetTarget::Atlas => ActiveSheet::Atlas,
+        SheetTarget::Launcher => ActiveSheet::Launcher(state::LauncherMode::Apps),
+        SheetTarget::Windows => ActiveSheet::Launcher(state::LauncherMode::Windows),
+        SheetTarget::QuickSettings => ActiveSheet::QuickSettings,
+        SheetTarget::Dashboard => ActiveSheet::Dashboard(overlays::DashboardTab::Dashboard),
+        SheetTarget::Notifications => ActiveSheet::Notifications,
+        SheetTarget::Sound => ActiveSheet::Sound,
+        SheetTarget::Connections => ActiveSheet::Connections,
+        SheetTarget::Power => ActiveSheet::Power,
+        SheetTarget::Tools => ActiveSheet::Tools,
+        SheetTarget::Tray => ActiveSheet::Tray,
+        SheetTarget::Settings => ActiveSheet::Settings,
+    }
+}
+
+fn parse_sheet_arg(flag: &str, value: &str) -> anyhow::Result<ipc::SheetTarget> {
+    ipc::SheetTarget::parse(value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown sheet `{value}` for --{flag} (try launcher, atlas, dashboard, quick-settings, \
+             notifications, sound, connections, power, tools, tray, settings or windows)"
+        )
+    })
 }
 
 #[tokio::main]
@@ -64,6 +108,53 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    // Resolve the control-socket request before any expensive startup work so
+    // `hyprlume-shell --toggle ...` returns in well under 10 ms.
+    let requested = if let Some(sheet) = cli.toggle.as_deref() {
+        Some(ipc::IpcCommand::Toggle(parse_sheet_arg("toggle", sheet)?))
+    } else if let Some(sheet) = cli.show.as_deref() {
+        Some(ipc::IpcCommand::Open(parse_sheet_arg("show", sheet)?))
+    } else if cli.close {
+        Some(ipc::IpcCommand::Close)
+    } else {
+        None
+    };
+
+    let live_mode = !cli.demo && !cli.preview && !cli.check;
+    let mut startup_command = requested;
+    let mut ipc_listener = None;
+    if live_mode {
+        if let Some(path) = ipc::socket_path() {
+            if let Some(command) = requested {
+                match ipc::send(&path, command) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        tracing::debug!(%error, "no running hyprlume-shell; starting one");
+                        // `--close` has nothing to act on and must not spawn a bar.
+                        if command == ipc::IpcCommand::Close {
+                            return Ok(());
+                        }
+                        startup_command = Some(command);
+                    }
+                }
+            } else if ipc::probe(&path) {
+                tracing::info!(socket = %path.display(), "hyprlume-shell is already running; exiting");
+                return Ok(());
+            }
+            match ipc::bind(&path) {
+                Ok(listener) => ipc_listener = Some(listener),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tracing::info!("hyprlume-shell is already running; exiting");
+                    return Ok(());
+                }
+                Err(error) => tracing::warn!(%error, "could not bind control socket"),
+            }
+        } else {
+            tracing::warn!("XDG_RUNTIME_DIR is unset; single-instance control socket disabled");
+        }
+    }
+
     let config = match Config::load(None) {
         Ok(config) => config,
         Err(error) => {
@@ -96,11 +187,22 @@ async fn main() -> Result<()> {
     };
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
+    if let Some(command) = startup_command {
+        match command {
+            ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {
+                shell_state.open_sheet(active_sheet_for(target))
+            }
+            ipc::IpcCommand::Close => shell_state.close_all_sheets(),
+        }
+    }
     if let Some(sheet) = cli.open.as_deref() {
         use overlays::ActiveSheet;
         match sheet {
             "atlas" => shell_state.open_sheet(ActiveSheet::Atlas),
             "quick-settings" | "qs" => shell_state.open_sheet(ActiveSheet::QuickSettings),
+            "dashboard" | "dash" => {
+                shell_state.open_sheet(ActiveSheet::Dashboard(overlays::DashboardTab::Dashboard))
+            }
             "launcher" | "apps" => {
                 shell_state.open_sheet(ActiveSheet::Launcher(state::LauncherMode::Apps))
             }
@@ -134,17 +236,82 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "gpui-backend")]
     {
-        return gpui_app::run(shell_state, cli.preview);
+        return gpui_app::run(shell_state, cli.preview, ipc_listener);
     }
 
     #[cfg(not(feature = "gpui-backend"))]
     {
-        let _ = cli.preview;
+        let _ = (cli.preview, ipc_listener);
         tracing::info!(
             "hyprlume-shell built without `gpui-backend` (workspace={}, apps={}). Rebuild with `--features gpui-backend` on Linux/Wayland or macOS with Xcode Metal.",
             shell_state.active_workspace_label(),
             shell_state.launcher.apps.len()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_flags_parse_and_reject_unknown_sheets() {
+        let cli = Cli::try_parse_from(["hyprlume-shell", "--toggle", "launcher"]).unwrap();
+        assert_eq!(cli.toggle.as_deref(), Some("launcher"));
+        assert!(cli.show.is_none());
+        assert!(!cli.close);
+
+        let cli = Cli::try_parse_from(["hyprlume-shell", "--show", "atlas"]).unwrap();
+        assert_eq!(cli.show.as_deref(), Some("atlas"));
+
+        let cli = Cli::try_parse_from(["hyprlume-shell", "--close"]).unwrap();
+        assert!(cli.close);
+
+        assert_eq!(
+            parse_sheet_arg("toggle", "qs").unwrap(),
+            ipc::SheetTarget::QuickSettings
+        );
+        assert_eq!(
+            parse_sheet_arg("toggle", "dashboard").unwrap(),
+            ipc::SheetTarget::Dashboard
+        );
+        assert!(parse_sheet_arg("toggle", "not-a-sheet").is_err());
+    }
+
+    #[test]
+    fn every_sheet_target_maps_onto_the_in_process_router() {
+        for name in [
+            "quick-settings",
+            "dashboard",
+            "atlas",
+            "launcher",
+            "windows",
+            "notifications",
+            "sound",
+            "connections",
+            "power",
+            "tools",
+            "tray",
+            "settings",
+        ] {
+            let target = ipc::SheetTarget::parse(name).unwrap();
+            let sheet = active_sheet_for(target);
+            let roundtrip = match sheet {
+                overlays::ActiveSheet::Launcher(_) => "launcher",
+                overlays::ActiveSheet::Atlas => "atlas",
+                overlays::ActiveSheet::QuickSettings => "quick-settings",
+                overlays::ActiveSheet::Dashboard(_) => "dashboard",
+                overlays::ActiveSheet::Notifications => "notifications",
+                overlays::ActiveSheet::Sound => "sound",
+                overlays::ActiveSheet::Connections => "connections",
+                overlays::ActiveSheet::Power => "power",
+                overlays::ActiveSheet::Tools => "tools",
+                overlays::ActiveSheet::Tray => "tray",
+                overlays::ActiveSheet::Settings => "settings",
+            };
+            let expected = if name == "windows" { "launcher" } else { name };
+            assert_eq!(roundtrip, expected, "sheet {name}");
+        }
     }
 }

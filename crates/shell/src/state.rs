@@ -189,6 +189,41 @@ impl OsdFeedback {
     }
 }
 
+/// Live system metrics for the Performance tab and rail status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemMetrics {
+    pub memory_used_mib: u64,
+    pub memory_total_mib: u64,
+    pub memory_percent: u8,
+    pub uptime_label: String,
+    pub load_1m: String,
+}
+
+impl Default for SystemMetrics {
+    fn default() -> Self {
+        Self {
+            memory_used_mib: 0,
+            memory_total_mib: 0,
+            memory_percent: 0,
+            uptime_label: "0m".into(),
+            load_1m: "0.00".into(),
+        }
+    }
+}
+
+impl SystemMetrics {
+    /// Demo values so `--demo` renders a populated Performance tab.
+    pub fn sample() -> Self {
+        Self {
+            memory_used_mib: 6_144,
+            memory_total_mib: 16_384,
+            memory_percent: 38,
+            uptime_label: "2h 14m".into(),
+            load_1m: "0.42".into(),
+        }
+    }
+}
+
 /// Top-level reactive state owned by `hyprlume-shell`.
 #[derive(Debug, Clone)]
 pub struct ShellState {
@@ -206,6 +241,8 @@ pub struct ShellState {
     pub dnd: bool,
     pub recording: bool,
     pub clock_label: String,
+    pub system: SystemMetrics,
+    pub calendar: Option<crate::live::MonthCalendar>,
 }
 
 impl ShellState {
@@ -226,7 +263,21 @@ impl ShellState {
             crate::overlays::OverlayStates::default()
         };
         let unread_notifications = overlays.notifications.items.len();
-        let mut state = Self {
+        // Demo seeds a fixed December 2026 grid; live computes the current
+        // month from the system clock without shelling out (the telemetry
+        // worker refreshes it with the local date on its first snapshot).
+        let (system, calendar) = if demo {
+            (
+                SystemMetrics::sample(),
+                crate::live::build_month_calendar(2026, 12, Some(7)),
+            )
+        } else {
+            (
+                SystemMetrics::default(),
+                Some(crate::live::current_month_calendar_utc()),
+            )
+        };
+        Self {
             demo,
             theme,
             comp,
@@ -240,36 +291,12 @@ impl ShellState {
             unread_notifications,
             dnd: false,
             recording: false,
-            clock_label: crate::live::current_clock_label(),
-        };
-        if !demo {
-            state.refresh_live_telemetry();
-        }
-        state
-    }
-
-    /// Refresh wall-clock time and (in live sessions) PipeWire, sysfs battery/backlight, and Wi-Fi.
-    pub fn refresh_live_telemetry(&mut self) {
-        self.clock_label = crate::live::current_clock_label();
-        if self.demo {
-            return;
-        }
-        let _ = self.audio.refresh_from_pipewire();
-        if let Some((pct, charging)) = crate::live::read_battery_sysfs() {
-            self.overlays.power.battery_percent = pct;
-            self.overlays.power.charging = charging;
-        }
-        if let Some(bright) = crate::live::read_backlight_sysfs() {
-            self.quick_settings.set_brightness(bright);
-        }
-        let nets = crate::live::read_nmcli_wifi();
-        let radio = crate::live::read_nmcli_radio_wifi();
-        if let Some(ssid) = self.overlays.connections.apply_scan(nets, radio) {
-            self.quick_settings.wifi_label = ssid;
-            self.quick_settings.wifi_connected = true;
-        } else {
-            self.quick_settings.wifi_label = "Disconnected".into();
-            self.quick_settings.wifi_connected = false;
+            // Placeholder only: constructing shell state must never shell out.
+            // The background telemetry worker (`crate::telemetry`) replaces
+            // this with real wall-clock text on its first snapshot.
+            clock_label: "12:00".into(),
+            system,
+            calendar,
         }
     }
 
@@ -425,5 +452,97 @@ mod tests {
         assert_eq!(osd.percent, Some(100));
         assert!(osd.is_visible(Instant::now()));
         assert!(!osd.is_visible(Instant::now() + Duration::from_secs(3)));
+    }
+
+    /// Regression: `ShellState::new` used to poll `wpctl`/`nmcli`/`date` on the
+    /// UI thread. With an empty `PATH` no subprocess can be found, so
+    /// construction must still succeed with pure in-memory defaults.
+    #[cfg(unix)]
+    #[test]
+    fn live_state_construction_never_shells_out() {
+        use std::ffi::OsString;
+        use std::sync::Mutex;
+
+        static PATH_LOCK: Mutex<()> = Mutex::new(());
+
+        struct PathGuard(Option<OsString>);
+
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        let _lock = PATH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let empty_path =
+            std::env::temp_dir().join(format!("hyprlume-empty-path-{}", std::process::id()));
+        std::fs::create_dir_all(&empty_path).unwrap();
+
+        // Drops (restores PATH) before the mutex guard at the end of the test.
+        let _restore = PathGuard(std::env::var_os("PATH"));
+        std::env::set_var("PATH", &empty_path);
+
+        let state = ShellState::new(
+            false,
+            CalderaTheme::default(),
+            CompState::default(),
+            Vec::new(),
+        );
+
+        assert!(state.audio.outputs.is_empty());
+        assert!(state.audio.active_player.is_none());
+        assert_eq!(state.quick_settings.wifi_label, "Disconnected");
+        assert!(!state.quick_settings.wifi_connected);
+        assert_eq!(state.clock_label, "12:00");
+        assert_eq!(state.overlays.power.battery_percent, 100);
+        assert!(state.overlays.tools.clipboard_history.is_empty());
+        assert_eq!(state.system, SystemMetrics::default());
+        assert!(state.calendar.is_some());
+    }
+
+    #[test]
+    fn system_metrics_default_and_sample_are_sane() {
+        let default = SystemMetrics::default();
+        assert_eq!(default.memory_used_mib, 0);
+        assert_eq!(default.memory_percent, 0);
+        assert_eq!(default.uptime_label, "0m");
+        assert_eq!(default.load_1m, "0.00");
+
+        let sample = SystemMetrics::sample();
+        assert!(sample.memory_total_mib >= sample.memory_used_mib);
+        assert!(sample.memory_percent <= 100);
+        assert!(!sample.uptime_label.is_empty());
+        assert!(!sample.load_1m.is_empty());
+    }
+
+    #[test]
+    fn demo_seeds_the_sample_calendar_and_live_builds_a_month_grid() {
+        let demo = ShellState::new(
+            true,
+            CalderaTheme::default(),
+            CompState::sample(),
+            sample_apps(),
+        );
+        assert_eq!(demo.system, SystemMetrics::sample());
+        let calendar = demo.calendar.as_ref().unwrap();
+        assert_eq!((calendar.year, calendar.month), (2026, 12));
+        assert_eq!(calendar.today, Some(7));
+        assert_eq!(calendar.cells.len() % 7, 0);
+
+        let live = ShellState::new(
+            false,
+            CalderaTheme::default(),
+            CompState::default(),
+            Vec::new(),
+        );
+        assert_eq!(live.system, SystemMetrics::default());
+        let calendar = live.calendar.as_ref().unwrap();
+        assert!((1..=12).contains(&calendar.month));
+        assert_eq!(calendar.cells.len() % 7, 0);
     }
 }

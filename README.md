@@ -27,7 +27,7 @@ paper ink (`#f5edda`), copper focus highlights (`#f3a56e`), sea-teal accents
 (`#82dcd8`), and `Instrument Serif` + `Inter` + `JetBrains Mono` typography.
 High-contrast and reduced-effects modes are first-class across every surface.
 
-## Workspace layout (1.1.1)
+## Workspace layout (2.0.0)
 
 Hyprlume is organized as a 4-crate Cargo workspace paired with `hyprlume-comp`:
 
