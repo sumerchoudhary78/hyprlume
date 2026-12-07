@@ -27,6 +27,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum SheetTarget {
     QuickSettings,
     Dashboard,
+    /// The dashboard's Media tab (now playing, output and spectrum).
+    Media,
     Atlas,
     Launcher,
     Windows,
@@ -46,6 +48,7 @@ impl SheetTarget {
         match name.as_str() {
             "quick-settings" | "qs" => Some(Self::QuickSettings),
             "dashboard" | "dash" => Some(Self::Dashboard),
+            "media" | "music" => Some(Self::Media),
             "atlas" => Some(Self::Atlas),
             "launcher" | "apps" => Some(Self::Launcher),
             "windows" => Some(Self::Windows),
@@ -65,6 +68,7 @@ impl SheetTarget {
         match self {
             Self::QuickSettings => "quick-settings",
             Self::Dashboard => "dashboard",
+            Self::Media => "media",
             Self::Atlas => "atlas",
             Self::Launcher => "launcher",
             Self::Windows => "windows",
@@ -239,6 +243,7 @@ mod tests {
     const ALL_TARGETS: &[SheetTarget] = &[
         SheetTarget::QuickSettings,
         SheetTarget::Dashboard,
+        SheetTarget::Media,
         SheetTarget::Atlas,
         SheetTarget::Launcher,
         SheetTarget::Windows,

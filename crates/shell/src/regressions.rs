@@ -32,7 +32,6 @@ mod tests {
         s.open_sheet(ActiveSheet::Settings);
         assert_eq!(s.active_sheet, Some(ActiveSheet::Settings));
         assert_eq!(s.overlays.power.pending_confirm, None);
-        assert!(!s.atlas.open);
         assert!(!s.launcher.open);
         assert!(!s.quick_settings.open);
 
@@ -42,7 +41,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_and_atlas_keyboard_navigation_clamps_on_bounds() {
+    fn launcher_keyboard_navigation_clamps_on_bounds() {
         let mut s = demo_shell();
         s.open_sheet(ActiveSheet::Launcher(LauncherMode::Apps));
         let total = s.launcher.results(&s.comp).len();
@@ -59,17 +58,6 @@ mod tests {
         assert!(s.launcher.results(&s.comp).is_empty());
         s.launcher.move_selection(1, 0);
         assert_eq!(s.launcher.selected, 0);
-
-        // Atlas keyboard nav clamps cleanly.
-        s.open_sheet(ActiveSheet::Atlas);
-        let ws_count = s.comp.workspaces.len();
-        s.atlas.select_last(ws_count);
-        assert_eq!(s.atlas.selected_index, ws_count - 1);
-        s.atlas.move_selection(5, ws_count);
-        assert_eq!(s.atlas.selected_index, ws_count - 1);
-        s.atlas.select_first();
-        assert_eq!(s.atlas.selected_index, 0);
-        assert!(s.atlas.selected_workspace(&s.comp).is_some());
     }
 
     #[test]
@@ -102,9 +90,15 @@ mod tests {
 
         // Extreme scale values must clamp cleanly inside Metrics.
         s.set_scale(3.5);
-        assert!(s.theme.metrics.bar_height <= 64.0);
+        assert_eq!(
+            s.theme.metrics.bar_height,
+            hyprlume_ui::Metrics::scaled(1.2).bar_height
+        );
         s.set_scale(0.1);
-        assert!(s.theme.metrics.bar_height >= 40.0);
+        assert_eq!(
+            s.theme.metrics.bar_height,
+            hyprlume_ui::Metrics::scaled(0.85).bar_height
+        );
     }
 
     #[test]

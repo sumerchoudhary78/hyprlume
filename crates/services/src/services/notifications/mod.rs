@@ -41,7 +41,7 @@ impl Controller {
     pub fn state(&self) -> State {
         self.state.borrow().clone()
     }
-    pub(crate) fn subscribe(&self) -> watch::Receiver<State> {
+    pub fn subscribe(&self) -> watch::Receiver<State> {
         self.state.subscribe()
     }
 
@@ -57,7 +57,7 @@ impl Controller {
         let _ = self.change(|store| store.request(Request::Close));
     }
 
-    pub(crate) async fn handle(&self, request: Request) -> Result<Value> {
+    pub async fn handle(&self, request: Request) -> Result<Value> {
         if matches!(request, Request::Invoke { .. }) {
             anyhow::ensure!(
                 self.state().available,
@@ -93,7 +93,7 @@ impl Controller {
         });
     }
 
-    pub(crate) async fn run(self: Arc<Self>) {
+    pub async fn run(self: Arc<Self>) {
         if self.demo {
             self.unavailable("Notification delivery is disabled in demo mode");
             return;

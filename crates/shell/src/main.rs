@@ -1,7 +1,9 @@
 //! `hyprlume-shell` — Pure-Rust GPUI desktop shell for `hyprlume-comp`.
 
-mod atlas;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod app_icons;
 mod backends;
+mod calc;
 mod ipc;
 mod live;
 mod overlays;
@@ -9,7 +11,11 @@ mod quick_settings;
 mod regressions;
 mod state;
 mod telemetry;
+#[cfg(feature = "gpui-backend")]
+mod visualizer;
 
+#[cfg(feature = "gpui-backend")]
+mod frame_bench;
 #[cfg(feature = "gpui-backend")]
 mod gpui_app;
 #[cfg(feature = "gpui-backend")]
@@ -67,6 +73,10 @@ struct Cli {
     /// Close every sheet in the running shell.
     #[arg(long)]
     close: bool,
+
+    /// Animate a blurred drawer-sized surface for N seconds and print frame pacing.
+    #[arg(long, value_name = "SECS")]
+    frame_bench: Option<f32>,
 }
 
 /// Map a control-socket target onto the in-process sheet router.
@@ -79,6 +89,7 @@ pub(crate) fn active_sheet_for(target: ipc::SheetTarget) -> overlays::ActiveShee
         SheetTarget::Windows => ActiveSheet::Launcher(state::LauncherMode::Windows),
         SheetTarget::QuickSettings => ActiveSheet::QuickSettings,
         SheetTarget::Dashboard => ActiveSheet::Dashboard(overlays::DashboardTab::Dashboard),
+        SheetTarget::Media => ActiveSheet::Dashboard(overlays::DashboardTab::Media),
         SheetTarget::Notifications => ActiveSheet::Notifications,
         SheetTarget::Sound => ActiveSheet::Sound,
         SheetTarget::Connections => ActiveSheet::Connections,
@@ -120,6 +131,16 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    #[cfg(feature = "gpui-backend")]
+    if let Some(seconds) = cli.frame_bench {
+        let appearance = Config::load(None)
+            .unwrap_or_default()
+            .preferences
+            .appearance;
+        let theme = CalderaTheme::new(appearance.accent, appearance.scale, false, false);
+        return frame_bench::run(theme, seconds);
+    }
 
     let live_mode = !cli.demo && !cli.preview && !cli.check;
     let mut startup_command = requested;
@@ -163,6 +184,26 @@ async fn main() -> Result<()> {
         }
     };
     let appearance = &config.preferences.appearance;
+    // Tonal scheme seed: the configured wallpaper, else the session default.
+    let wallpaper = Some(config.preferences.desktop.wallpaper.clone())
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| backends::DEFAULT_WALLPAPER.to_owned());
+    // The shell owns the wallpaper process, so the configured image and the
+    // color scheme seeded from it always agree.
+    if live_mode && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Err(error) = backends::apply_wallpaper(&wallpaper) {
+            tracing::warn!("{error}");
+        }
+    }
+    if let Some(seed) = hyprlume_ui::palette::seed_from_image(std::path::Path::new(&wallpaper)) {
+        tracing::info!(
+            hue = seed.hue,
+            chroma = seed.chroma,
+            wallpaper = %wallpaper,
+            "wallpaper seed"
+        );
+        hyprlume_ui::palette::set_wallpaper_seed(seed);
+    }
     let theme = CalderaTheme::new(
         appearance.accent,
         appearance.scale,
@@ -236,7 +277,7 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "gpui-backend")]
     {
-        return gpui_app::run(shell_state, cli.preview, ipc_listener);
+        return gpui_app::run(shell_state, cli.preview, ipc_listener, wallpaper);
     }
 
     #[cfg(not(feature = "gpui-backend"))]

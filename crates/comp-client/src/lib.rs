@@ -387,12 +387,20 @@ pub enum CompRequest {
 /// Compositor actions dispatched by `hyprlume-shell`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompAction {
-    FocusWorkspace { reference: WorkspaceReference },
-    FocusWindow { id: u64 },
-    CloseWindow { id: Option<u64> },
-    ToggleOverview,
-    SwitchLayout { layout: LayoutSwitchTarget },
-    SetGlassEffects { reduced: bool },
+    FocusWorkspace {
+        reference: WorkspaceReference,
+    },
+    FocusWindow {
+        id: u64,
+    },
+    CloseWindow {
+        id: Option<u64>,
+    },
+    /// Struct variant: niri's IPC expects `{"ToggleOverview":{}}`, not a bare string.
+    ToggleOverview {},
+    SwitchLayout {
+        layout: LayoutSwitchTarget,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -716,5 +724,12 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("oversized"), "{error}");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn toggle_overview_serializes_like_niri_ipc() {
+        let json = serde_json::to_string(&CompRequest::Action(CompAction::ToggleOverview {}))
+            .expect("serialize");
+        assert_eq!(json, r#"{"Action":{"ToggleOverview":{}}}"#);
     }
 }

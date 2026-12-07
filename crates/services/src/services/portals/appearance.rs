@@ -78,11 +78,13 @@ fn value(palette: Palette, key: &str) -> Option<OwnedValue> {
         "contrast" => Some(OwnedValue::from(u32::from(palette.high_contrast))),
         "reduced-motion" => Some(OwnedValue::from(u32::from(palette.reduced_effects))),
         "accent-color" => {
-            // sRGB values from the shell's accent tokens in Theme.qml.
+            // sRGB values from the shell's accent tokens (`hyprlume_ui::theme`).
             let [r, g, b] = match palette.accent {
-                Accent::Cyan => [92, 225, 255],
-                Accent::Violet => [180, 151, 255],
-                Accent::Mint => [104, 240, 177],
+                // The wallpaper seed lives in the shell; portal clients get a neutral blue.
+                Accent::Dynamic | Accent::Blue => [10, 132, 255],
+                Accent::Cyan => [64, 200, 224],
+                Accent::Violet => [191, 90, 242],
+                Accent::Mint => [48, 209, 88],
             }
             .map(|channel| f64::from(channel) / 255.0);
             OwnedValue::try_from(Value::new((r, g, b))).ok()

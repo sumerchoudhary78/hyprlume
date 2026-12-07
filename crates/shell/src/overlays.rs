@@ -215,6 +215,8 @@ impl ConnectionsOverlayState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationItem {
     pub id: u32,
+    /// Daemon revision, required to dismiss the exact notice shown.
+    pub revision: u64,
     pub app: String,
     pub title: String,
     pub body: String,
@@ -232,6 +234,7 @@ impl NotificationsOverlayState {
             items: vec![
                 NotificationItem {
                     id: 1,
+                    revision: 0,
                     app: "Cargo".into(),
                     title: "Release build finished".into(),
                     body: "hyprlume-shell 1.0.0 compiled in 3.9s with zero errors.".into(),
@@ -239,9 +242,10 @@ impl NotificationsOverlayState {
                 },
                 NotificationItem {
                     id: 2,
+                    revision: 0,
                     app: "System".into(),
-                    title: "Liquid Glass active".into(),
-                    body: "hyprlume-comp dual-Kawase refraction running at 120 Hz.".into(),
+                    title: "Wallpaper colors applied".into(),
+                    body: "The shell recolored itself to match your wallpaper.".into(),
                     time_label: "9m ago".into(),
                 },
             ],

@@ -1,5 +1,6 @@
-//! Caldera Prism × Liquid Glass design tokens, typography, metrics, and layer-shell namespaces.
+//! Frame design tokens (wallpaper-tonal), typography, metrics, and layer-shell namespaces.
 
+use crate::palette::{wallpaper_seed, Scheme, Seed};
 use hyprlume_services::config::Accent;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,8 @@ impl LayerNamespaces {
     pub const RAIL: &'static str = "hyprlume-rail";
     pub const DRAWER_TOP: &'static str = "hyprlume-drawer-top";
     pub const DRAWER_BOTTOM: &'static str = "hyprlume-drawer-bottom";
+    /// Screen-frame edges and corner fillets.
+    pub const FRAME: &'static str = "hyprlume-frame";
 }
 
 /// sRGB + alpha color stored as `0xRRGGBBAA` for zero-cost conversion into GPUI `Rgba`.
@@ -56,7 +59,10 @@ impl RgbaHex {
 pub struct Typography {
     pub sans: &'static str,
     pub mono: &'static str,
+    /// Display face for sheet titles. Graphite uses the UI sans at a heavier weight.
     pub editorial: &'static str,
+    /// Lucide line-icon font, bundled with the shell.
+    pub icons: &'static str,
     pub micro: f32,
     pub caption: f32,
     pub body: f32,
@@ -71,35 +77,38 @@ impl Typography {
         let s = scale.clamp(0.85, 1.20);
         Self {
             sans: "Inter",
-            mono: "JetBrains Mono",
-            editorial: "Instrument Serif",
+            // Labels and numerals use the UI face too; a second family read as noise.
+            mono: "Inter",
+            editorial: "Inter",
+            icons: "lucide",
             micro: (11.0 * s).round(),
-            caption: (12.5 * s).round(),
-            body: (14.0 * s).round(),
-            label: (16.0 * s).round(),
-            title: (19.0 * s).round(),
-            headline: (23.0 * s).round(),
-            editorial_sheet: (32.0 * s).round(),
+            caption: (12.0 * s).round(),
+            body: (13.0 * s).round(),
+            label: (15.0 * s).round(),
+            title: (17.0 * s).round(),
+            headline: (22.0 * s).round(),
+            editorial_sheet: (20.0 * s).round(),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
-    /// Total reserved height for the floating 3-island top bar (`10px` top gap + `38px` capsules + `4px` bottom breathing room).
+    /// Total height reserved by the floating top bar: `bar_gap` + `island_height`.
     pub bar_height: f32,
-    /// Height of each floating glass island capsule in the top bar.
+    /// Height of the floating glass top bar itself.
     pub island_height: f32,
-    /// Outer Liquid Glass sheet radius (concentric with `radius_card` + `padding`).
+    /// Gap between the screen edge and the floating bar (and bar -> sheets).
+    pub bar_gap: f32,
+    /// Sheet radius. Must match `geometry-corner-radius` of the compositor
+    /// layer-rule, or the blur shows past the rounded glass at the corners.
     pub radius_panel: f32,
-    /// Recessed inner card radius (`radius_panel - 12px`).
+    /// Inner card radius (`radius_panel - padding` for concentric corners).
     pub radius_card: f32,
-    /// Bento tile / row radius.
     pub radius_tile: f32,
     pub radius_pill: f32,
-    /// Width of the left vertical Liquid Glass navigation rail.
+    /// Legacy vertical rail width, kept for config compatibility.
     pub rail_width: f32,
-    /// Bottom radius of the morphing dashboard drawer.
     pub radius_drawer: f32,
     pub gap: f32,
     pub gap_small: f32,
@@ -111,23 +120,29 @@ impl Metrics {
     pub fn scaled(scale: f32) -> Self {
         let s = scale.clamp(0.85, 1.20);
         Self {
-            bar_height: (52.0 * s).round(),
-            island_height: (38.0 * s).round(),
-            radius_panel: (26.0 * s).round(),
-            radius_card: (16.0 * s).round(),
-            radius_tile: (14.0 * s).round(),
+            bar_height: (36.0 * s).round(),
+            island_height: (36.0 * s).round(),
+            bar_gap: 0.0,
+            radius_panel: 22.0,
+            radius_card: 14.0,
+            radius_tile: 12.0,
             radius_pill: 999.0,
             rail_width: (56.0 * s).round(),
-            radius_drawer: (24.0 * s).round(),
-            gap: (16.0 * s).round(),
+            radius_drawer: 22.0,
+            gap: (14.0 * s).round(),
             gap_small: (10.0 * s).round(),
             gap_tight: (6.0 * s).round(),
-            margin: (18.0 * s).round(),
+            margin: (16.0 * s).round(),
         }
     }
 }
 
-/// Complete Caldera Prism × Liquid Glass token set.
+/// Complete token set for the frame design.
+///
+/// Every color is generated from one seed (the wallpaper's dominant color, or
+/// a fixed accent) by `palette::Scheme`. Surfaces are opaque: drawers morph
+/// out of the screen frame, and translucency would show their final rectangle
+/// through the compositor blur before the shape has grown into it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalderaTheme {
     pub high_contrast: bool,
@@ -141,16 +156,14 @@ pub struct CalderaTheme {
     pub ink_faint: RgbaHex,
     pub on_accent: RgbaHex,
 
-    // Accents & semantics
-    pub copper: RgbaHex,
-    pub copper_tint: RgbaHex,
+    // The single accent and semantic colors
     pub accent: RgbaHex,
     pub accent_tint: RgbaHex,
     pub mint: RgbaHex,
     pub amber: RgbaHex,
     pub rose: RgbaHex,
 
-    // Translucent Liquid Glass & recessed smoked-obsidian surfaces
+    // Glass surfaces
     pub bar: RgbaHex,
     pub island: RgbaHex,
     pub island_hover: RgbaHex,
@@ -164,15 +177,32 @@ pub struct CalderaTheme {
     pub control_hover: RgbaHex,
     pub scrim: RgbaHex,
 
-    // Optical specular rims & dividers
+    // Edges
     pub rim: RgbaHex,
     pub rim_specular: RgbaHex,
     pub rim_highlight: RgbaHex,
     pub rim_strong: RgbaHex,
     pub divider: RgbaHex,
 
+    /// Text on `accent_tint` (primary container).
+    pub on_accent_container: RgbaHex,
+    /// Secondary accent hue, for variety in charts and media.
+    pub tertiary: RgbaHex,
+
     pub typography: Typography,
     pub metrics: Metrics,
+}
+
+/// Seed for a fixed (non-wallpaper) accent choice.
+fn fixed_seed(accent: Accent) -> Seed {
+    let hue = match accent {
+        Accent::Dynamic => return wallpaper_seed(),
+        Accent::Blue => 255.0,
+        Accent::Cyan => 215.0,
+        Accent::Violet => 300.0,
+        Accent::Mint => 160.0,
+    };
+    Seed { hue, chroma: 0.12 }
 }
 
 impl CalderaTheme {
@@ -182,132 +212,44 @@ impl CalderaTheme {
         high_contrast: bool,
         reduced_effects: bool,
     ) -> Self {
-        let accent = match accent_kind {
-            Accent::Cyan => RgbaHex::rgb(0x82dcd8),
-            Accent::Violet => RgbaHex::rgb(0xc0abff),
-            Accent::Mint => RgbaHex::rgb(0x72e5b2),
-        };
-        let copper = if high_contrast {
-            RgbaHex::rgb(0xffd4a3)
-        } else {
-            RgbaHex::rgb(0xf3a56e)
-        };
-
-        // Pure optical Liquid Glass: one crystal-clear fill (`rgba(14, 24, 30, 0.42)`)
-        // floating over the live refracted backdrop. High contrast and reduced effects
-        // intentionally fall back to opaque, legible surfaces.
-        let glass = if high_contrast {
-            RgbaHex::rgb(0x070d0f)
-        } else if reduced_effects {
-            RgbaHex::rgb(0x0e1a1c)
-        } else {
-            RgbaHex::rgb(0x0e181e).with_alpha(0x6b)
-        };
-        let glass_top = if high_contrast {
-            RgbaHex::rgb(0x0c1417)
-        } else if reduced_effects {
-            RgbaHex::rgb(0x132225)
-        } else {
-            RgbaHex::rgb(0x1a2b31).with_alpha(0x5a)
-        };
-        // Recessed inner wells: `rgba(8, 16, 20, 0.34)`.
-        let glass_deep = if high_contrast {
-            RgbaHex::rgb(0x050a0c)
-        } else if reduced_effects {
-            RgbaHex::rgb(0x081014).with_alpha(0xf2)
-        } else {
-            RgbaHex::rgb(0x081014).with_alpha(0x57)
-        };
-        let island = if high_contrast {
-            RgbaHex::rgb(0x070e10)
-        } else if reduced_effects {
-            RgbaHex::rgb(0x101c22).with_alpha(0xf4)
-        } else {
-            RgbaHex::rgb(0x101c22).with_alpha(0x8c)
-        };
-
+        let s = Scheme::dark(fixed_seed(accent_kind), high_contrast);
+        let c = RgbaHex::rgb;
+        let none = RgbaHex::new(0);
         Self {
             high_contrast,
             reduced_effects,
             accent_kind,
             scale,
-            ink: if high_contrast {
-                RgbaHex::rgb(0xffffff)
-            } else {
-                RgbaHex::rgb(0xf7f1e3)
-            },
-            ink_dim: if high_contrast {
-                RgbaHex::rgb(0xedf6f5)
-            } else {
-                RgbaHex::rgb(0xb4c7c3)
-            },
-            ink_faint: if high_contrast {
-                RgbaHex::rgb(0xd8eae7)
-            } else {
-                RgbaHex::rgb(0x7e9490)
-            },
-            on_accent: RgbaHex::rgb(0x091315),
-            copper,
-            copper_tint: copper.with_alpha(if high_contrast { 0x52 } else { 0x2e }),
-            accent,
-            accent_tint: accent.with_alpha(if high_contrast { 0x48 } else { 0x26 }),
-            mint: RgbaHex::rgb(0x72e5b2),
-            amber: RgbaHex::rgb(0xf5c378),
-            rose: RgbaHex::rgb(0xf48b99),
-            // Transparent bar canvas so floating glass islands breathe over wallpaper/windows
-            bar: RgbaHex::new(0x0000_0000),
-            island,
-            island_hover: if high_contrast {
-                RgbaHex::rgb(0x111f23)
-            } else {
-                RgbaHex::rgb(0x1a2c33).with_alpha(if reduced_effects { 0xfa } else { 0xb8 })
-            },
-            glass_top,
-            glass,
-            glass_deep,
-            card: if high_contrast {
-                RgbaHex::rgb(0x101d20)
-            } else {
-                RgbaHex::rgb(0x101c22).with_alpha(if reduced_effects { 0xec } else { 0x66 })
-            },
-            card_hover: if high_contrast {
-                RgbaHex::rgb(0x192c30)
-            } else {
-                RgbaHex::rgb(0x1a2c33).with_alpha(if reduced_effects { 0xf5 } else { 0x8e })
-            },
-            field: if high_contrast {
-                RgbaHex::rgb(0x060c0e)
-            } else if reduced_effects {
-                RgbaHex::rgb(0x081014).with_alpha(0xf2)
-            } else {
-                RgbaHex::rgb(0x081014).with_alpha(0x57)
-            },
-            control: if high_contrast {
-                RgbaHex::rgb(0x152528)
-            } else {
-                RgbaHex::rgb(0x16262c).with_alpha(if reduced_effects { 0xef } else { 0x80 })
-            },
-            control_hover: if high_contrast {
-                RgbaHex::rgb(0x20363b)
-            } else {
-                RgbaHex::rgb(0x20363d).with_alpha(if reduced_effects { 0xf8 } else { 0xa8 })
-            },
-            scrim: RgbaHex::rgb(0x060e10).with_alpha(if high_contrast { 0xd0 } else { 0x6e }),
-            // Hairline luminous specular rim: 1px white at 28%, 48% where light catches.
-            rim: RgbaHex::rgb(0xffffff).with_alpha(if high_contrast { 0xdc } else { 0x47 }),
-            rim_specular: RgbaHex::rgb(0xffffff).with_alpha(if high_contrast {
-                0xf5
-            } else {
-                0x7a
-            }),
-            rim_highlight: RgbaHex::rgb(0xf7f1e3).with_alpha(if high_contrast {
-                0xf5
-            } else {
-                0x3c
-            }),
-            rim_strong: copper.with_alpha(if high_contrast { 0xf5 } else { 0xb4 }),
-            // Subtle 14% white hairline used around recessed glass wells.
-            divider: RgbaHex::rgb(0xffffff).with_alpha(if high_contrast { 0x8e } else { 0x24 }),
+            ink: c(s.on_surface),
+            ink_dim: c(s.on_surface_variant),
+            ink_faint: c(s.outline),
+            on_accent: c(s.on_primary),
+            accent: c(s.primary),
+            accent_tint: c(s.primary_container),
+            mint: c(0x7fd8a0),
+            amber: c(0xf0c060),
+            rose: c(0xffb4ab),
+            // The frame and everything attached to it share one opaque surface,
+            // so drawers read as part of the frame rather than floating cards.
+            bar: c(s.surface),
+            island: c(s.surface),
+            island_hover: c(s.container_high),
+            glass_top: c(s.surface),
+            glass: c(s.surface),
+            glass_deep: none,
+            card: c(s.container),
+            card_hover: c(s.container_high),
+            field: c(s.surface_lowest),
+            control: c(s.container_high),
+            control_hover: c(s.container_highest),
+            scrim: RgbaHex::rgb(0x000000).with_alpha(0x66),
+            rim: none,
+            rim_specular: none,
+            rim_highlight: none,
+            rim_strong: c(s.primary),
+            divider: c(s.outline_variant),
+            on_accent_container: c(s.on_primary_container),
+            tertiary: c(s.tertiary),
             typography: Typography::scaled(scale),
             metrics: Metrics::scaled(scale),
         }
@@ -316,7 +258,7 @@ impl CalderaTheme {
 
 impl Default for CalderaTheme {
     fn default() -> Self {
-        Self::new(Accent::Cyan, 1.0, false, false)
+        Self::new(Accent::Dynamic, 1.0, false, false)
     }
 }
 
@@ -325,49 +267,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn caldera_theme_respects_contrast_and_reduced_effects() {
-        let normal = CalderaTheme::default();
-        assert_eq!(normal.ink, RgbaHex::rgb(0xf7f1e3));
-        assert_eq!(normal.copper, RgbaHex::rgb(0xf3a56e));
-        assert!(normal.glass.a() < 0xb0);
-
-        let reduced = CalderaTheme::new(Accent::Cyan, 1.0, false, true);
-        assert!(reduced.glass.a() > normal.glass.a());
-
-        let hc = CalderaTheme::new(Accent::Mint, 1.1, true, false);
-        assert_eq!(hc.ink, RgbaHex::rgb(0xffffff));
-        assert_eq!(hc.glass.a(), 0xff);
-        assert_eq!(hc.accent, RgbaHex::rgb(0x72e5b2));
+    fn surfaces_are_opaque_and_accents_follow_the_seed() {
+        let blue = CalderaTheme::new(Accent::Blue, 1.0, false, false);
+        let violet = CalderaTheme::new(Accent::Violet, 1.0, false, false);
+        assert_eq!(blue.glass.a(), 0xff);
+        assert_eq!(blue.card.a(), 0xff);
+        assert_ne!(blue.accent, violet.accent);
+        // Frame and drawers share one surface color.
+        assert_eq!(blue.bar, blue.glass);
     }
 
     #[test]
-    fn liquid_glass_tokens_match_optical_spec() {
-        let normal = CalderaTheme::default();
-        // Primary optical glass: rgba(14, 24, 30, 0.42) -> alpha 107.
-        assert_eq!(normal.glass, RgbaHex::rgb(0x0e181e).with_alpha(107));
-        assert_eq!(normal.glass.a(), (0.42_f32 * 255.0).round() as u8);
-        // Hairline specular rim 28%, active catch 48%.
-        assert_eq!(normal.rim, RgbaHex::rgb(0xffffff).with_alpha(71));
-        assert_eq!(normal.rim_specular, RgbaHex::rgb(0xffffff).with_alpha(122));
-        // Recessed wells rgba(8, 16, 20, 0.34) with a 14% white hairline.
-        assert_eq!(normal.glass_deep, RgbaHex::rgb(0x081014).with_alpha(87));
-        assert_eq!(normal.field, RgbaHex::rgb(0x081014).with_alpha(87));
-        assert_eq!(normal.divider, RgbaHex::rgb(0xffffff).with_alpha(36));
-        // Signature accents.
-        assert_eq!(normal.copper, RgbaHex::rgb(0xf3a56e));
-        assert_eq!(normal.mint, RgbaHex::rgb(0x72e5b2));
-        assert_eq!(normal.accent, RgbaHex::rgb(0x82dcd8));
-
-        let hc = CalderaTheme::new(Accent::Cyan, 1.0, true, false);
-        assert_eq!(hc.glass, RgbaHex::rgb(0x070d0f));
-        assert_eq!(hc.glass.a(), 0xff, "high contrast glass must be opaque");
-
-        let reduced = CalderaTheme::new(Accent::Cyan, 1.0, false, true);
-        assert_eq!(reduced.glass, RgbaHex::rgb(0x0e1a1c));
-        assert!(
-            reduced.glass.a() > normal.glass.a(),
-            "reduced effects glass must be more opaque than normal glass"
-        );
+    fn high_contrast_brightens_text() {
+        let normal = CalderaTheme::new(Accent::Mint, 1.0, false, false);
+        let hc = CalderaTheme::new(Accent::Mint, 1.0, true, false);
+        let sum = |c: RgbaHex| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        assert!(sum(hc.ink) >= sum(normal.ink));
+        assert!(sum(hc.ink_dim) > sum(normal.ink_dim));
     }
 
     #[test]
@@ -381,30 +297,14 @@ mod tests {
             LayerNamespaces::RAIL,
             LayerNamespaces::DRAWER_TOP,
             LayerNamespaces::DRAWER_BOTTOM,
+            LayerNamespaces::FRAME,
         ];
-        assert_eq!(LayerNamespaces::RAIL, "hyprlume-rail");
-        assert_eq!(LayerNamespaces::DRAWER_TOP, "hyprlume-drawer-top");
-        assert_eq!(LayerNamespaces::DRAWER_BOTTOM, "hyprlume-drawer-bottom");
         for namespace in namespaces {
-            assert!(
-                namespace.starts_with("hyprlume-"),
-                "{namespace} must be hyprlume-prefixed"
-            );
+            assert!(namespace.starts_with("hyprlume-"), "{namespace}");
         }
         let mut unique = namespaces.to_vec();
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), namespaces.len(), "namespaces must be unique");
-    }
-
-    #[test]
-    fn rail_and_drawer_metrics_scale_from_baseline() {
-        let metrics = Metrics::scaled(1.0);
-        assert_eq!(metrics.rail_width, 56.0);
-        assert_eq!(metrics.radius_drawer, 24.0);
-
-        let large = Metrics::scaled(1.2);
-        assert_eq!(large.rail_width, 67.0);
-        assert_eq!(large.radius_drawer, 29.0);
     }
 }

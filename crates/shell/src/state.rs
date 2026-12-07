@@ -27,19 +27,164 @@ pub enum LauncherItem {
         subtitle: String,
         workspace_id: Option<u64>,
     },
+    /// A `>` command, the inline calculator or a wallpaper choice.
+    Command {
+        title: String,
+        subtitle: String,
+        glyph: &'static str,
+        command: LauncherCommand,
+    },
+}
+
+/// What a launcher command row does when chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherCommand {
+    /// Copy text (a calculator result) to the clipboard.
+    Copy(String),
+    /// Replace the query, e.g. `>calc ` to start typing an expression.
+    Complete(String),
+    /// Set the wallpaper and regenerate the color scheme from it.
+    SetWallpaper(std::path::PathBuf),
+    /// Open the Power sheet with this action awaiting confirmation.
+    Power(crate::overlays::PendingPowerAction),
+    OpenSettings,
 }
 
 impl LauncherItem {
     pub fn title(&self) -> &str {
         match self {
-            Self::App { title, .. } | Self::Window { title, .. } => title,
+            Self::App { title, .. } | Self::Window { title, .. } | Self::Command { title, .. } => {
+                title
+            }
         }
     }
 
     pub fn subtitle(&self) -> &str {
         match self {
-            Self::App { subtitle, .. } | Self::Window { subtitle, .. } => subtitle,
+            Self::App { subtitle, .. }
+            | Self::Window { subtitle, .. }
+            | Self::Command { subtitle, .. } => subtitle,
         }
+    }
+}
+
+/// Built-in `>` commands: (keyword, title, subtitle, glyph, command).
+fn builtin_commands() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    LauncherCommand,
+)> {
+    use crate::overlays::PendingPowerAction as P;
+    use hyprlume_ui::icons;
+    vec![
+        (
+            "calc",
+            "Calculator",
+            "Evaluate an expression and copy the result",
+            icons::CALCULATOR,
+            LauncherCommand::Complete(">calc ".into()),
+        ),
+        (
+            "wall",
+            "Wallpaper",
+            "Pick a wallpaper; the shell recolors to match",
+            icons::IMAGE,
+            LauncherCommand::Complete(">wall ".into()),
+        ),
+        (
+            "settings",
+            "Settings",
+            "Appearance, scale and accessibility",
+            icons::SETTINGS,
+            LauncherCommand::OpenSettings,
+        ),
+        (
+            "lock",
+            "Lock",
+            "Lock the session",
+            icons::LOCK,
+            LauncherCommand::Power(P::Lock),
+        ),
+        (
+            "suspend",
+            "Suspend",
+            "Lock, then sleep",
+            icons::MOON,
+            LauncherCommand::Power(P::Suspend),
+        ),
+        (
+            "reboot",
+            "Restart",
+            "Asks for confirmation",
+            icons::RESTART,
+            LauncherCommand::Power(P::Reboot),
+        ),
+        (
+            "shutdown",
+            "Shut down",
+            "Asks for confirmation",
+            icons::POWER,
+            LauncherCommand::Power(P::PowerOff),
+        ),
+    ]
+}
+
+fn calc_item(expression: &str) -> Option<LauncherItem> {
+    let value = crate::calc::format(crate::calc::eval(expression)?);
+    Some(LauncherItem::Command {
+        title: format!("= {value}"),
+        subtitle: format!("{}  ·  Enter copies the result", expression.trim()),
+        glyph: hyprlume_ui::icons::CALCULATOR,
+        command: LauncherCommand::Copy(value),
+    })
+}
+
+/// Results for a query that starts with `>`.
+fn command_results(rest: &str) -> Vec<LauncherItem> {
+    let rest = rest.trim_start();
+    let (head, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let head = head.to_ascii_lowercase();
+    match head.as_str() {
+        "calc" if !arg.trim().is_empty() => calc_item(arg).into_iter().collect(),
+        "wall" => {
+            let filter = arg.trim().to_ascii_lowercase();
+            crate::backends::wallpaper_candidates()
+                .into_iter()
+                .filter(|path| {
+                    filter.is_empty()
+                        || path.file_name().is_some_and(|n| {
+                            n.to_string_lossy().to_ascii_lowercase().contains(&filter)
+                        })
+                })
+                .take(24)
+                .map(|path| LauncherItem::Command {
+                    title: path
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    subtitle: path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    glyph: hyprlume_ui::icons::IMAGE,
+                    command: LauncherCommand::SetWallpaper(path),
+                })
+                .collect()
+        }
+        _ => builtin_commands()
+            .into_iter()
+            .filter(|(keyword, ..)| keyword.starts_with(&head))
+            .map(
+                |(keyword, title, subtitle, glyph, command)| LauncherItem::Command {
+                    title: title.to_owned(),
+                    subtitle: format!(">{keyword}  ·  {subtitle}"),
+                    glyph,
+                    command,
+                },
+            )
+            .collect(),
     }
 }
 
@@ -88,6 +233,12 @@ impl LauncherState {
     pub fn results(&self, comp: &CompState) -> Vec<LauncherItem> {
         match self.mode {
             LauncherMode::Apps => {
+                if let Some(rest) = self.query.strip_prefix('>') {
+                    return command_results(rest);
+                }
+                let calc = crate::calc::looks_like_math(&self.query)
+                    .then(|| calc_item(&self.query))
+                    .flatten();
                 let mut scored: Vec<(u32, &AppEntry)> = self
                     .apps
                     .iter()
@@ -100,15 +251,18 @@ impl LauncherState {
                             .cmp(&b.1.name.to_ascii_lowercase())
                     })
                 });
-                scored
-                    .into_iter()
-                    .take(24)
-                    .map(|(_, app)| LauncherItem::App {
-                        id: app.id.clone(),
-                        title: app.name.clone(),
-                        subtitle: app.subtitle().to_owned(),
-                        icon: app.icon.clone(),
-                    })
+                calc.into_iter()
+                    .chain(
+                        scored
+                            .into_iter()
+                            .take(24)
+                            .map(|(_, app)| LauncherItem::App {
+                                id: app.id.clone(),
+                                title: app.name.clone(),
+                                subtitle: app.subtitle().to_owned(),
+                                icon: app.icon.clone(),
+                            }),
+                    )
                     .collect()
             }
             LauncherMode::Windows => {
@@ -232,7 +386,6 @@ pub struct ShellState {
     pub comp: CompState,
     pub audio: AudioState,
     pub launcher: LauncherState,
-    pub atlas: crate::atlas::AtlasState,
     pub quick_settings: crate::quick_settings::QuickSettingsState,
     pub active_sheet: Option<crate::overlays::ActiveSheet>,
     pub overlays: crate::overlays::OverlayStates,
@@ -283,7 +436,6 @@ impl ShellState {
             comp,
             audio,
             launcher: LauncherState::new(apps),
-            atlas: crate::atlas::AtlasState::default(),
             quick_settings,
             active_sheet: None,
             overlays,
@@ -302,7 +454,6 @@ impl ShellState {
 
     pub fn close_all_sheets(&mut self) {
         self.launcher.close();
-        self.atlas.close();
         self.quick_settings.close();
         self.overlays.power.pending_confirm = None;
         self.active_sheet = None;
@@ -311,7 +462,6 @@ impl ShellState {
     pub fn open_sheet(&mut self, sheet: crate::overlays::ActiveSheet) {
         self.close_all_sheets();
         match sheet {
-            crate::overlays::ActiveSheet::Atlas => self.atlas.open_for(&self.comp),
             crate::overlays::ActiveSheet::Launcher(mode) => self.launcher.open_mode(mode),
             crate::overlays::ActiveSheet::QuickSettings => self.quick_settings.open = true,
             _ => {}
@@ -325,10 +475,6 @@ impl ShellState {
         } else {
             self.open_sheet(sheet);
         }
-    }
-
-    pub fn toggle_atlas(&mut self) {
-        self.toggle_sheet(crate::overlays::ActiveSheet::Atlas);
     }
 
     pub fn toggle_quick_settings(&mut self) {
@@ -357,6 +503,11 @@ impl ShellState {
             next,
             self.theme.reduced_effects,
         );
+    }
+
+    /// Rebuild the theme after the wallpaper seed changed.
+    pub fn refresh_theme(&mut self) {
+        self.set_accent(self.theme.accent_kind);
     }
 
     pub fn set_accent(&mut self, accent: hyprlume_services::config::Accent) {
@@ -544,5 +695,46 @@ mod tests {
         let calendar = live.calendar.as_ref().unwrap();
         assert!((1..=12).contains(&calendar.month));
         assert_eq!(calendar.cells.len() % 7, 0);
+    }
+}
+
+#[cfg(test)]
+mod launcher_command_tests {
+    use super::*;
+
+    fn launcher(query: &str) -> LauncherState {
+        let mut l = LauncherState::new(Vec::new());
+        l.open_mode(LauncherMode::Apps);
+        l.set_query(query);
+        l
+    }
+
+    #[test]
+    fn prefix_lists_and_filters_commands() {
+        let comp = CompState::default();
+        let all = launcher(">").results(&comp);
+        assert!(all.len() >= 7);
+        let reboot = launcher(">reb").results(&comp);
+        assert_eq!(reboot.len(), 1);
+        assert!(matches!(
+            &reboot[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Power(crate::overlays::PendingPowerAction::Reboot),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn math_queries_offer_a_copyable_result_first() {
+        let comp = CompState::default();
+        let rows = launcher("12*7").results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command { command: LauncherCommand::Copy(v), .. }) if v == "84"
+        ));
+        let rows = launcher(">calc (1+2)^2").results(&comp);
+        assert_eq!(rows[0].title(), "= 9");
+        assert!(launcher("firefox").results(&comp).is_empty());
     }
 }
