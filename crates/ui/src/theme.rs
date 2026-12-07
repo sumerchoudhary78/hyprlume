@@ -73,13 +73,13 @@ impl Typography {
             sans: "Inter",
             mono: "JetBrains Mono",
             editorial: "Instrument Serif",
-            micro: (10.0 * s).round(),
-            caption: (12.0 * s).round(),
-            body: (13.5 * s).round(),
-            label: (15.0 * s).round(),
-            title: (18.0 * s).round(),
-            headline: (22.0 * s).round(),
-            editorial_sheet: (30.0 * s).round(),
+            micro: (11.0 * s).round(),
+            caption: (12.5 * s).round(),
+            body: (14.0 * s).round(),
+            label: (16.0 * s).round(),
+            title: (19.0 * s).round(),
+            headline: (23.0 * s).round(),
+            editorial_sheet: (32.0 * s).round(),
         }
     }
 }

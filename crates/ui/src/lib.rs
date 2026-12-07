@@ -4,6 +4,7 @@
 //! namespaces shared with `hyprlume-comp`. `gpui_components` provides the GPUI
 //! element builders when built with `--features gpui-backend`.
 
+pub mod motion;
 pub mod theme;
 
 #[cfg(feature = "gpui-backend")]

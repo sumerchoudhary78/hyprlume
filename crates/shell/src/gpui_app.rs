@@ -13,9 +13,9 @@ use crate::overlays::{ActiveSheet, DashboardTab, PendingPowerAction};
 use crate::quick_settings::QuickTileId;
 use crate::state::{LauncherItem, LauncherMode, LauncherState, OsdFeedback, ShellState};
 use gpui::{
-    div, px, relative, Animation, AnimationExt, App, AppContext, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    Styled, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, px, relative, Animation, AnimationExt, App, AppContext, Context, Entity, Filter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Render, Styled, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use hyprlume_comp_client::{CompAction, CompClient, CompEvent, CompRequest, WorkspaceReference};
 use hyprlume_services::audio::apply_pipewire_volume;
@@ -23,6 +23,7 @@ use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon_button,
     liquid_glass_rail, quick_tile, section_divider, tactile_slider, workspace_rail_pill,
 };
+use hyprlume_ui::motion;
 use hyprlume_ui::theme::{CalderaTheme, RgbaHex};
 use hyprlume_ui::LayerNamespaces;
 use std::borrow::Cow;
@@ -66,12 +67,12 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
     match sheet {
         ActiveSheet::Atlas => gpui::size(px(888.0), px(264.0)),
         ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
-        ActiveSheet::QuickSettings => gpui::size(px(440.0), px(548.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(440.0), px(440.0)),
         ActiveSheet::Dashboard(tab) => match tab {
-            DashboardTab::Dashboard => gpui::size(px(760.0), px(600.0)),
-            DashboardTab::Media => gpui::size(px(700.0), px(560.0)),
-            DashboardTab::Performance => gpui::size(px(720.0), px(540.0)),
-            DashboardTab::System => gpui::size(px(760.0), px(620.0)),
+            DashboardTab::Dashboard => gpui::size(px(760.0), px(520.0)),
+            DashboardTab::Media => gpui::size(px(700.0), px(500.0)),
+            DashboardTab::Performance => gpui::size(px(720.0), px(480.0)),
+            DashboardTab::System => gpui::size(px(760.0), px(540.0)),
         },
         ActiveSheet::Sound => gpui::size(px(464.0), px(452.0)),
         ActiveSheet::Connections => gpui::size(px(480.0), px(528.0)),
@@ -211,6 +212,12 @@ fn rail_status_button(
         } else {
             theme.glass_deep
         }))
+        .hover(move |s| s.bg(color(theme.control_hover)))
+        .transitions(|t| {
+            t.bg(motion::FAST)
+                .border_color(motion::FAST)
+                .text_color(motion::FAST)
+        })
         .border_1()
         .border_color(color(if active { accent } else { theme.rim }))
         .text_size(px(theme.typography.caption))
@@ -342,13 +349,26 @@ impl Render for RailView {
                 workspaces.iter().find(|row| row.0 == idx).copied()
             {
                 let model_ws = self.model.clone();
+                let full_w = theme.metrics.rail_width - 20.0;
+                let pill = workspace_rail_pill(theme, idx, active, focused, count).with_animation(
+                    ("ws-pill", idx as u64 * 2 + active as u64),
+                    Animation::new(motion::BASE).with_easing(gpui::ease_out_quint()),
+                    move |el, delta| {
+                        if active {
+                            el.w(px(full_w - 4.0 + 4.0 * delta))
+                                .opacity(0.7 + 0.3 * delta)
+                        } else {
+                            el.w(px(full_w))
+                        }
+                    },
+                );
                 workspace_list = workspace_list.child(
                     div()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             focus_workspace(&model_ws, idx, cx);
                         })
-                        .child(workspace_rail_pill(theme, idx, active, focused, count)),
+                        .child(pill),
                 );
             } else {
                 workspace_list = workspace_list
@@ -369,6 +389,12 @@ impl Render for RailView {
             } else {
                 theme.control
             }))
+            .hover(move |s| s.bg(color(theme.control_hover)))
+            .transitions(|t| {
+                t.bg(motion::FAST)
+                    .border_color(motion::FAST)
+                    .text_color(motion::FAST)
+            })
             .border_1()
             .border_color(color(if atlas_open || launcher_open {
                 theme.rim_strong
@@ -436,7 +462,7 @@ impl Render for RailView {
                 .child(
                     div()
                         .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.body))
+                        .text_size(px(theme.typography.label))
                         .text_color(color(theme.ink))
                         .child(hour),
                 )
@@ -807,10 +833,22 @@ impl Render for SheetHostView {
                 ActiveSheet::Tray => "sheet-enter-tray",
                 ActiveSheet::Settings => "sheet-enter-settings",
             };
+            let edge = active.map(sheet_edge).unwrap_or(SheetEdge::Top);
             root.with_animation(
                 anim_id,
-                Animation::new(Duration::from_millis(160)).with_easing(|t| 1.0 - (1.0 - t).powi(5)),
-                |el, delta| el.mt(px((1.0 - delta) * 12.0)).opacity(0.35 + 0.65 * delta),
+                Animation::new(motion::SLOW).with_easing(gpui::ease_out_quint()),
+                move |el, delta| {
+                    let el = match edge {
+                        SheetEdge::Top => el.mt(px((1.0 - delta) * 14.0)),
+                        SheetEdge::Bottom => el.mb(px((1.0 - delta) * 14.0)),
+                    }
+                    .opacity(0.25 + 0.75 * delta);
+                    if reduced_effects {
+                        el
+                    } else {
+                        el.filter(vec![Filter::Blur(px((1.0 - delta) * 4.0))])
+                    }
+                },
             )
             .into_any_element()
         }
@@ -1382,7 +1420,7 @@ fn render_workspace_atlas(
                         )),
                 ),
         )
-        .child(strip)
+        .child(div().flex_1().flex().items_center().child(strip))
 }
 
 /// Spotlight-grade Floating Command Lens for Apps & live Windows.
@@ -1396,7 +1434,13 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
         LauncherMode::Windows => "Open windows",
     };
 
-    let mut list = div().flex().flex_col().gap(px(7.0)).w_full();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .w_full()
+        .flex_1()
+        .overflow_hidden();
     for (idx, item) in items.iter().take(LauncherState::VISIBLE_ROWS).enumerate() {
         let active = idx == state.launcher.selected;
         let model_item = model.clone();
@@ -1441,6 +1485,14 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         .flex()
                         .items_center()
                         .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(3.0))
+                                .h(px(28.0))
+                                .rounded_full()
+                                .bg(color(if active { theme.copper } else { theme.divider }))
+                                .transitions(|t| t.bg(motion::BASE)),
+                        )
                         .child(
                             div()
                                 .w(px(34.0))
