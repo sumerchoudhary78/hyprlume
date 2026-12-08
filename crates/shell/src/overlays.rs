@@ -260,6 +260,37 @@ impl ConnectionsOverlayState {
         }
     }
 
+    /// Right-hand status for one Bluetooth row in Connections: battery stays
+    /// visible for paired (disconnected) devices too, not only while connected.
+    pub fn bluetooth_status_label(&self, device: &BluetoothDeviceItem) -> String {
+        if device.connected && self.bluetooth_enabled {
+            match device.battery {
+                Some(battery) => format!("Connected · {battery}%"),
+                None => "Connected".into(),
+            }
+        } else {
+            match device.battery {
+                Some(battery) => format!("{battery}% · Paired"),
+                None => "Paired".into(),
+            }
+        }
+    }
+
+    /// Control Center Bluetooth summary: radio state, else the connected
+    /// device with its battery when known (`AirPods Pro · 88%`).
+    pub fn connected_bluetooth_summary(&self) -> String {
+        if !self.bluetooth_enabled {
+            return "Off".into();
+        }
+        match self.bluetooth_devices.iter().find(|d| d.connected) {
+            Some(device) => match device.battery {
+                Some(battery) => format!("{} · {battery}%", device.name),
+                None => device.name.clone(),
+            },
+            None => "On".into(),
+        }
+    }
+
     pub fn toggle_bluetooth_device(&mut self, address: &str) -> Option<bool> {
         self.bluetooth_enabled = true;
         if let Some(dev) = self
@@ -699,6 +730,39 @@ mod tests {
         assert!(!connections.wifi_enabled);
         assert_eq!(connections.networks.len(), 1);
         assert_eq!(connections.active_ssid(), None);
+    }
+
+    #[test]
+    fn bluetooth_battery_shows_connected_and_paired_and_in_control_center() {
+        let mut conn = ConnectionsOverlayState::sample();
+        let airpods = conn.bluetooth_devices[0].clone();
+        let mouse = conn.bluetooth_devices[2].clone();
+
+        // Connected headphones surface battery in both places.
+        assert_eq!(conn.bluetooth_status_label(&airpods), "Connected · 88%");
+        assert_eq!(conn.connected_bluetooth_summary(), "AirPods Pro · 88%");
+
+        // Paired-but-disconnected mouse still reports its last battery.
+        assert_eq!(conn.bluetooth_status_label(&mouse), "61% · Paired");
+
+        // No battery reading yet: plain states, no fabricated percentages.
+        let mut bare = airpods.clone();
+        bare.battery = None;
+        assert_eq!(conn.bluetooth_status_label(&bare), "Connected");
+        bare.connected = false;
+        assert_eq!(conn.bluetooth_status_label(&bare), "Paired");
+
+        // Radio off wins over device state in the summary.
+        conn.bluetooth_enabled = false;
+        assert_eq!(conn.connected_bluetooth_summary(), "Off");
+        assert_eq!(conn.bluetooth_status_label(&airpods), "88% · Paired");
+
+        // Nothing connected: bare "On".
+        conn.bluetooth_enabled = true;
+        for device in &mut conn.bluetooth_devices {
+            device.connected = false;
+        }
+        assert_eq!(conn.connected_bluetooth_summary(), "On");
     }
 
     #[test]

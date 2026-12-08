@@ -254,6 +254,52 @@ fn bluetooth_kind(icon: &str) -> &'static str {
     }
 }
 
+/// Parse `upower -e` output (one device path per line).
+fn parse_upower_device_paths(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("/org/freedesktop/UPower/devices/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a UPower device path belongs to a Bluetooth MAC: paths encode
+/// `bluetooth_A4_83_E7_...`, the MAC uses colons.
+fn upower_path_matches_address(path: &str, address: &str) -> bool {
+    let wanted = address.trim().to_ascii_uppercase().replace(':', "_");
+    !wanted.is_empty()
+        && path
+            .trim_end_matches('/')
+            .to_ascii_uppercase()
+            .ends_with(&wanted)
+}
+
+/// Parse `percentage:` from `upower -i <device>` (e.g. `percentage: 72%`).
+fn parse_upower_percentage(stdout: &str) -> Option<u8> {
+    stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("percentage:")?.trim();
+        let value = value.trim_end_matches('%').trim();
+        value
+            .parse::<f32>()
+            .ok()
+            .map(|v| v.round().clamp(0.0, 100.0) as u8)
+    })
+}
+
+/// Battery fallback for devices where BlueZ reports no `Battery Percentage`:
+/// UPower exposes the same hardware as `bluetooth_<MAC>` devices.
+fn upower_battery_for(address: &str, paths: &[String]) -> Option<u8> {
+    let path = paths
+        .iter()
+        .find(|path| upower_path_matches_address(path, address))?;
+    let output = run("upower", &["-i", path], None, QUICK_TIMEOUT).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_upower_percentage(&output.stdout)
+}
+
 pub fn read_bluetooth() -> BluetoothSnapshot {
     let Ok(show) = run("bluetoothctl", &["show"], None, BLUETOOTH_TIMEOUT) else {
         return BluetoothSnapshot::default();
@@ -265,18 +311,36 @@ pub fn read_bluetooth() -> BluetoothSnapshot {
     let mut devices = Vec::new();
     if let Ok(list) = run("bluetoothctl", &["devices"], None, BLUETOOTH_TIMEOUT) {
         if list.success {
+            // UPower paths fetched lazily, only if some device lacks a
+            // BlueZ battery reading.
+            let mut upower_paths: Option<Vec<String>> = None;
             for (address, listed_name) in parse_bluetooth_devices(&list.stdout) {
                 let info = run("bluetoothctl", &["info", &address], None, BLUETOOTH_TIMEOUT)
                     .ok()
                     .filter(|output| output.success)
                     .map(|output| parse_bluetooth_info(&output.stdout))
                     .unwrap_or_default();
+                let battery = match info.battery {
+                    Some(battery) => Some(battery),
+                    None => {
+                        if upower_paths.is_none() {
+                            upower_paths = Some(
+                                run("upower", &["-e"], None, QUICK_TIMEOUT)
+                                    .ok()
+                                    .filter(|output| output.success)
+                                    .map(|output| parse_upower_device_paths(&output.stdout))
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        upower_battery_for(&address, upower_paths.as_deref().unwrap_or(&[]))
+                    }
+                };
                 devices.push(BluetoothDeviceItem {
                     address,
                     name: info.name.unwrap_or(listed_name),
                     kind: bluetooth_kind(info.icon.as_deref().unwrap_or("")).to_owned(),
                     connected: info.connected,
-                    battery: info.battery,
+                    battery,
                 });
             }
         }
@@ -1354,6 +1418,30 @@ Device A4:83:E7:20:11:09 (public)
         assert!(!hex_only.connected);
         assert_eq!(hex_only.name, None);
         assert_eq!(parse_battery_percentage("not a number"), None);
+    }
+
+    #[test]
+    fn parses_upower_bluetooth_battery_fallback() {
+        let paths = parse_upower_device_paths(
+            "/org/freedesktop/UPower/devices/DisplayDevice\n\
+             /org/freedesktop/UPower/devices/bluetooth_A4_83_E7_20_11_09\n\
+             /org/freedesktop/UPower/devices/battery_BAT0\n\
+             not-a-path\n",
+        );
+        assert_eq!(paths.len(), 3);
+        assert!(upower_path_matches_address(&paths[1], "A4:83:E7:20:11:09"));
+        assert!(upower_path_matches_address(&paths[1], "a4:83:e7:20:11:09"));
+        assert!(!upower_path_matches_address(&paths[1], "D8:3A:DD:91:44:12"));
+        assert!(!upower_path_matches_address(&paths[2], ""));
+
+        let info = "\
+  native-path:          A4-83-E7-20-11-09
+  percentage:           72%
+  state:                discharging
+";
+        assert_eq!(parse_upower_percentage(info), Some(72));
+        assert_eq!(parse_upower_percentage("percentage: 33.6%\n"), Some(34));
+        assert_eq!(parse_upower_percentage("no battery here"), None);
     }
 
     #[test]

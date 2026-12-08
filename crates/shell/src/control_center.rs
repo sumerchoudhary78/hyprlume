@@ -124,15 +124,7 @@ fn connectivity_module(model: &Entity<ShellModel>, cx: &App) -> gpui::Div {
     } else {
         "Not connected".to_owned()
     };
-    let bt_detail = if !conn.bluetooth_enabled {
-        "Off".to_owned()
-    } else {
-        conn.bluetooth_devices
-            .iter()
-            .find(|d| d.connected)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "On".to_owned())
-    };
+    let bt_detail = conn.connected_bluetooth_summary();
 
     module(theme)
         .flex_1()

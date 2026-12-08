@@ -661,6 +661,7 @@ pub fn render_connections(
 
     let mut bt_list = div().flex().flex_col().gap(px(6.0)).w_full();
     for dev in bt_devices {
+        let status = conn.bluetooth_status_label(&dev);
         let addr = dev.address.clone();
         let name = dev.name.clone();
         let model_dev = model.clone();
@@ -778,11 +779,7 @@ pub fn render_connections(
                         } else {
                             theme.ink_dim
                         }))
-                        .child(match (dev.connected && bt_on, dev.battery) {
-                            (true, Some(b)) => format!("Connected · {b}%"),
-                            (true, None) => "Connected".into(),
-                            (false, _) => "Paired".into(),
-                        }),
+                        .child(status),
                 ),
         );
     }
