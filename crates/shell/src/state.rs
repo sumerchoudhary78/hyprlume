@@ -68,6 +68,12 @@ pub enum LauncherCommand {
     /// Open the Power sheet with this action awaiting confirmation.
     Power(crate::overlays::PendingPowerAction),
     OpenSettings,
+    /// Set (or, with `name: None`, clear) a workspace's name via compositor
+    /// IPC. `workspace: None` targets the focused workspace.
+    WorkspaceName {
+        name: Option<String>,
+        workspace: Option<hyprlume_comp_client::WorkspaceReference>,
+    },
 }
 
 impl LauncherItem {
@@ -134,6 +140,13 @@ fn builtin_commands() -> Vec<(
             LauncherCommand::OpenSettings,
         ),
         (
+            "name",
+            "Name workspace",
+            "Rename a workspace, e.g. >name ws dev",
+            icons::COLUMNS,
+            LauncherCommand::Complete(">name ws ".into()),
+        ),
+        (
             "lock",
             "Lock",
             "Lock the session",
@@ -198,12 +211,108 @@ fn emoji_results(rest: &str, recent: &[String]) -> Vec<LauncherItem> {
         .collect()
 }
 
+/// Results for `>name …` (workspace naming, #5).
+///
+/// Forms: `>name ws <new name>` renames the focused workspace,
+/// `>name <index> <new name>` renames by index, `>name clear [ws|<index>]`
+/// clears a name, and bare `>name`/`>name ws` complete the hint. The
+/// workspace argument may be omitted only for `clear` (focused workspace).
+fn name_command_results(rest: &str, comp: &CompState) -> Vec<LauncherItem> {
+    use hyprlume_comp_client::WorkspaceReference;
+    let focused_label = comp
+        .focused_workspace()
+        .map(|ws| ws.display_label())
+        .unwrap_or_else(|| "current workspace".into());
+    let mut words = rest.split_whitespace();
+    let target_word = words.next().unwrap_or("");
+    let remainder = words.collect::<Vec<_>>().join(" ");
+
+    let hint = |title: String, subtitle: String, query: String| LauncherItem::Command {
+        title,
+        subtitle,
+        glyph: hyprlume_ui::icons::COLUMNS,
+        command: LauncherCommand::Complete(query),
+    };
+    let action = |name: Option<String>,
+                  workspace: Option<WorkspaceReference>,
+                  title: String,
+                  subtitle: String| LauncherItem::Command {
+        title,
+        subtitle,
+        glyph: hyprlume_ui::icons::COLUMNS,
+        command: LauncherCommand::WorkspaceName { name, workspace },
+    };
+
+    if target_word.is_empty() {
+        return vec![hint(
+            "Name a workspace".into(),
+            format!(">{focused_label}  ·  type >name ws <name> (or >name clear)"),
+            ">name ws ".into(),
+        )];
+    }
+    if target_word.eq_ignore_ascii_case("clear") {
+        let (workspace, label) = match remainder.parse::<u8>() {
+            Ok(idx) if !remainder.is_empty() => (
+                Some(WorkspaceReference::Index(idx)),
+                format!("workspace {idx}"),
+            ),
+            _ => (None, focused_label.clone()),
+        };
+        return vec![action(
+            None,
+            workspace,
+            format!("Clear the name of {label}"),
+            ">name clear  ·  compositor workspace name removed".into(),
+        )];
+    }
+    let (workspace, label) =
+        if target_word.eq_ignore_ascii_case("ws") || target_word.eq_ignore_ascii_case("current") {
+            (None, focused_label.clone())
+        } else if let Ok(idx) = target_word.parse::<u8>() {
+            if idx == 0 {
+                return vec![hint(
+                    "Workspace indices start at 1".into(),
+                    ">name 1 dev  ·  rename workspace 1".into(),
+                    ">name 1 ".into(),
+                )];
+            }
+            (
+                Some(WorkspaceReference::Index(idx)),
+                format!("workspace {idx}"),
+            )
+        } else {
+            return vec![hint(
+                format!("Rename “{target_word}”"),
+                ">name ws <name> renames the focused workspace; >name 2 <name> by index".into(),
+                format!(">name ws {target_word}"),
+            )];
+        };
+    if remainder.is_empty() {
+        return vec![hint(
+            format!("Rename {label} to…"),
+            ">name ws dev  ·  type the new name after the workspace".into(),
+            if workspace.is_none() {
+                ">name ws ".into()
+            } else {
+                format!(">name {} ", target_word)
+            },
+        )];
+    }
+    vec![action(
+        Some(remainder.clone()),
+        workspace,
+        format!("Rename {label} to “{remainder}”"),
+        ">name  ·  sent to the compositor".into(),
+    )]
+}
+
 /// Results for a query that starts with `>`.
-fn command_results(rest: &str) -> Vec<LauncherItem> {
+fn command_results(rest: &str, comp: &CompState) -> Vec<LauncherItem> {
     let rest = rest.trim_start();
     let (head, arg) = rest.split_once(' ').unwrap_or((rest, ""));
     let head = head.to_ascii_lowercase();
     match head.as_str() {
+        "name" => name_command_results(arg, comp),
         "calc" if !arg.trim().is_empty() => calc_item(arg).into_iter().collect(),
         "wall" => {
             let filter = arg.trim().to_ascii_lowercase();
@@ -354,7 +463,7 @@ impl LauncherState {
                     return emoji_results(rest, self.emoji_history.recent());
                 }
                 if let Some(rest) = self.query.strip_prefix('>') {
-                    return command_results(rest);
+                    return command_results(rest, comp);
                 }
                 let calc = crate::calc::looks_like_math(&self.query)
                     .then(|| calc_item(&self.query))
@@ -619,10 +728,39 @@ pub struct BarWorkspaceApp {
     pub name: String,
 }
 
+/// Lucide glyph suggested by a workspace name (#5). Niri workspace names
+/// carry no icon metadata, so a few unambiguous keywords get a glyph;
+/// anything else has none and the bar shows the name alone.
+pub fn workspace_name_glyph(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    let has = |word: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == word)
+    };
+    if has("term") || has("terminal") || has("shell") {
+        Some(hyprlume_ui::icons::TERMINAL)
+    } else if has("music") || has("audio") {
+        Some(hyprlume_ui::icons::MUSIC)
+    } else if has("video") || has("media") || has("watch") {
+        Some(hyprlume_ui::icons::VIDEO)
+    } else if has("chat") || has("mail") || has("message") {
+        Some(hyprlume_ui::icons::MESSAGE)
+    } else if has("notes") || has("note") || has("docs") || has("doc") {
+        Some(hyprlume_ui::icons::CLIPBOARD)
+    } else if has("calendar") || has("schedule") {
+        Some(hyprlume_ui::icons::CALENDAR)
+    } else {
+        None
+    }
+}
+
 /// One workspace slot of the bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarWorkspace {
     pub idx: u8,
+    /// Compositor workspace name, when set (#5).
+    pub name: Option<String>,
     pub active: bool,
     pub apps: Vec<BarWorkspaceApp>,
     /// Distinct apps beyond [`BAR_WS_MAX_APPS`].
@@ -698,6 +836,13 @@ impl ShellState {
             .unwrap_or(1);
         (1..=highest)
             .map(|idx| {
+                let ws_name = self
+                    .comp
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.idx == idx)
+                    .and_then(|ws| ws.name.clone())
+                    .filter(|name| !name.trim().is_empty());
                 let mut windows = self
                     .comp
                     .workspaces
@@ -743,6 +888,7 @@ impl ShellState {
                 apps.truncate(BAR_WS_MAX_APPS);
                 BarWorkspace {
                     idx,
+                    name: ws_name,
                     active: idx == active,
                     apps,
                     more,
@@ -1160,6 +1306,96 @@ mod launcher_command_tests {
     }
 
     #[test]
+    fn name_command_renames_by_ws_index_and_clears() {
+        use hyprlume_comp_client::{Workspace, WorkspaceReference};
+        let comp = CompState {
+            workspaces: vec![Workspace {
+                id: 1,
+                idx: 1,
+                name: Some("old".into()),
+                is_focused: true,
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rename = |q: &str| {
+            let l = launcher(q);
+            l.results(&comp)
+        };
+        // Bare hints complete the syntax instead of acting.
+        assert!(matches!(
+            &rename(">name")[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Complete(q),
+                ..
+            } if q == ">name ws "
+        ));
+        assert!(matches!(
+            &rename(">name ws")[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Complete(q),
+                ..
+            } if q == ">name ws "
+        ));
+        // >name ws <name> renames the focused workspace (workspace: None).
+        let rows = rename(">name ws deep work");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName { name: Some(n), workspace: None },
+                ..
+            } if n == "deep work"
+        ));
+        // >name 2 <name> targets index 2.
+        let rows = rename(">name 2 research");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName {
+                    name: Some(n),
+                    workspace: Some(WorkspaceReference::Index(2)),
+                },
+                ..
+            } if n == "research"
+        ));
+        // Index 0 is rejected with a hint, never an action.
+        assert!(matches!(
+            &rename(">name 0 dev")[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Complete(_),
+                ..
+            }
+        ));
+        // Clear forms: focused by default, by index when given.
+        let rows = rename(">name clear");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName {
+                    name: None,
+                    workspace: None
+                },
+                ..
+            }
+        ));
+        let rows = rename(">name clear 3");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName {
+                    name: None,
+                    workspace: Some(WorkspaceReference::Index(3)),
+                },
+                ..
+            }
+        ));
+        // >nam still finds the builtin (prefix listing).
+        let rows = launcher(">nam").results(&comp);
+        assert!(rows.iter().any(|r| r.title() == "Name workspace"));
+    }
+
+    #[test]
     fn math_queries_offer_a_copyable_result_first() {
         let comp = CompState::default();
         let rows = launcher("12*7").results(&comp);
@@ -1399,6 +1635,38 @@ mod bar_workspace_tests {
         assert_eq!(first.apps[1].icon.as_deref(), Some("foot"));
         assert!(slots[1].active && !slots[0].active);
         assert!(slots[2].apps.is_empty());
+    }
+
+    #[test]
+    fn slots_carry_workspace_names_and_name_glyphs() {
+        let mut named = ws(10, 1, true);
+        named.name = Some("term stuff".into());
+        let comp = CompState {
+            workspaces: vec![named, ws(20, 2, false)],
+            ..Default::default()
+        };
+        let state = ShellState::new(
+            false,
+            hyprlume_ui::CalderaTheme::default(),
+            comp,
+            Vec::new(),
+        );
+        let slots = state.bar_workspaces();
+        assert_eq!(slots[0].name.as_deref(), Some("term stuff"));
+        assert_eq!(slots[1].name, None);
+        assert_eq!(
+            workspace_name_glyph("term stuff"),
+            Some(hyprlume_ui::icons::TERMINAL)
+        );
+        assert_eq!(
+            workspace_name_glyph("deep-work"),
+            None,
+            "hyphenated non-keyword names get no glyph"
+        );
+        assert_eq!(
+            workspace_name_glyph("Music"),
+            Some(hyprlume_ui::icons::MUSIC)
+        );
     }
 
     #[test]

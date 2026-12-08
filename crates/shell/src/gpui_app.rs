@@ -325,14 +325,29 @@ const WS_GAP: f32 = 2.0;
 
 /// Width of a workspace slot holding `apps` icons (plus an overflow label).
 fn ws_slot_width(apps: usize, more: bool) -> f32 {
+    ws_slot_width_named(apps, more, None)
+}
+
+/// Slot width including an optional name label (shown on the active slot,
+/// #5): bold micro text at roughly 6px per character plus icon/gap room.
+fn ws_slot_width_named(apps: usize, more: bool, label: Option<&str>) -> f32 {
+    let label_width = label
+        .map(|name| {
+            let chars = name.chars().count().min(14) as f32;
+            let glyph_room = crate::state::workspace_name_glyph(name)
+                .map(|_| WS_ICON_GAP + 13.0)
+                .unwrap_or(0.0);
+            glyph_room + chars * 6.0 + WS_ICON_GAP
+        })
+        .unwrap_or(0.0);
     if apps == 0 {
-        return WS_SLOT;
+        return WS_SLOT.max(label_width + WS_PAD * 2.0);
     }
     let mut width = WS_PAD * 2.0 + apps as f32 * WS_ICON + (apps - 1) as f32 * WS_ICON_GAP;
     if more {
         width += WS_ICON_GAP + WS_MORE;
     }
-    width
+    width + label_width
 }
 
 /// Highlight edges `(left, right)` for slot `active` given every slot width.
@@ -500,7 +515,13 @@ impl Render for BarView {
             let slots = state.bar_workspaces();
             let widths: Vec<f32> = slots
                 .iter()
-                .map(|s| ws_slot_width(s.apps.len(), s.more > 0))
+                .map(|s| {
+                    ws_slot_width_named(
+                        s.apps.len(),
+                        s.more > 0,
+                        (s.active).then(|| s.name.as_deref()).flatten(),
+                    )
+                })
                 .collect();
             let active = slots.iter().position(|s| s.active).unwrap_or(0);
             let (tl, tr) = ws_highlight_target(&widths, active);
@@ -552,7 +573,24 @@ impl Render for BarView {
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         focus_workspace(&model_ws, idx, cx);
                     });
-                if slot.apps.is_empty() {
+                // Active named slot: name label (plus its keyword glyph)
+                // leads the icons, no tooltip needed (#5).
+                let active_name = slot.active.then(|| slot.name.as_deref()).flatten();
+                if let Some(name) = active_name {
+                    if let Some(glyph) = crate::state::workspace_name_glyph(name) {
+                        cell = cell.child(icon(theme, glyph, 13.0));
+                    }
+                    cell = cell.child(
+                        div()
+                            .max_w(px(92.0))
+                            .truncate()
+                            .text_size(px(theme.typography.micro))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color(theme.ink_dim))
+                            .child(name.to_owned()),
+                    );
+                }
+                if slot.apps.is_empty() && active_name.is_none() {
                     cell =
                         cell.child(div().size(px(7.0)).rounded_full().bg(color(if slot.active {
                             theme.accent
@@ -2207,6 +2245,24 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
             });
         }
         LauncherItem::Command {
+            command: LauncherCommand::WorkspaceName { name, workspace },
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.close_all_sheets();
+                cx.notify();
+            });
+            if !demo {
+                let action = match name {
+                    Some(name) => CompAction::SetWorkspaceName { name, workspace },
+                    None => CompAction::UnsetWorkspaceName {
+                        reference: workspace,
+                    },
+                };
+                send_compositor_action(action);
+            }
+        }
+        LauncherItem::Command {
             command: LauncherCommand::OpenSettings,
             ..
         } => {
@@ -2870,6 +2926,11 @@ mod tests {
         let two = ws_slot_width(2, false);
         assert_eq!(two, WS_PAD * 2.0 + 2.0 * WS_ICON + WS_ICON_GAP);
         assert!(ws_slot_width(3, true) > ws_slot_width(3, false));
+        // A named active slot is wider than the same slot unnamed (#5), and
+        // an empty named slot still fits its label.
+        assert!(ws_slot_width_named(1, false, Some("dev")) > ws_slot_width(1, false));
+        assert!(ws_slot_width_named(0, false, Some("research")) > WS_SLOT);
+        assert_eq!(ws_slot_width_named(2, false, None), two);
 
         let widths = [WS_SLOT, two, WS_SLOT];
         assert_eq!(ws_highlight_target(&widths, 0), (0.0, WS_SLOT));
