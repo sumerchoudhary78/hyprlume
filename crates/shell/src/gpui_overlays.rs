@@ -2860,6 +2860,121 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         ),
                 ),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("SETTINGS BACKUP"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child({
+                                    let model_exp = model.clone();
+                                    chip(theme, "Export settings…", false).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            if model_exp.read(cx).state.demo {
+                                                ShellModel::show_osd(
+                                                    &model_exp,
+                                                    OsdFeedback::show(
+                                                        "Settings backup",
+                                                        "Unavailable in demo",
+                                                        "settings",
+                                                        None,
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            spawn_backend(
+                                                model_exp.clone(),
+                                                cx,
+                                                crate::backends::export_settings,
+                                                |_model, result| match result {
+                                                    Ok(path) => Some(OsdFeedback::show(
+                                                        "Settings backup",
+                                                        format!("Saved {}", path.display()),
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                    Err(error) => Some(OsdFeedback::show(
+                                                        "Export failed",
+                                                        error,
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                },
+                                            );
+                                        },
+                                    )
+                                })
+                                .child({
+                                    let model_imp = model.clone();
+                                    chip(theme, "Import settings…", false).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            if model_imp.read(cx).state.demo {
+                                                ShellModel::show_osd(
+                                                    &model_imp,
+                                                    OsdFeedback::show(
+                                                        "Settings backup",
+                                                        "Unavailable in demo",
+                                                        "settings",
+                                                        None,
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            spawn_backend(
+                                                model_imp.clone(),
+                                                cx,
+                                                crate::backends::import_settings,
+                                                |_model, result| match result {
+                                                    Ok(backup) => Some(OsdFeedback::show(
+                                                        "Settings imported",
+                                                        format!(
+                                                            "Previous settings backed up at {}",
+                                                            backup.display()
+                                                        ),
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                    Err(error) => Some(OsdFeedback::show(
+                                                        "Import failed",
+                                                        error,
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                },
+                                            );
+                                        },
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "~/Downloads/hyprlume-settings.tar.gz · import backs up current settings first and rejects unsafe archives.",
+                                ),
+                        ),
+                ),
+        )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

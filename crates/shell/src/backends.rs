@@ -1021,6 +1021,162 @@ pub fn persist_input(input: hyprlume_services::config::Input) -> Result<(), Stri
         .map_err(|error| format!("Save config: {error}"))
 }
 
+// ---------------------------------------------------------------------------
+// Settings backup (export / import ~/.config/hyprlume as .tar.gz)
+// ---------------------------------------------------------------------------
+
+/// Well-known backup location: `~/Downloads/hyprlume-settings.tar.gz`.
+pub fn settings_archive_path() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    home.join("Downloads/hyprlume-settings.tar.gz")
+}
+
+/// Validate the plain `tar -tzf` listing before any extraction: every entry
+/// must live under a top-level `hyprlume/` directory, with no absolute
+/// paths and no `..` components that could escape the config home.
+pub fn validate_archive_names(listing: &str) -> Result<(), String> {
+    let mut any = false;
+    for line in listing.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        any = true;
+        if entry.starts_with('/') || entry.starts_with('\\') {
+            return Err(format!("archive entry escapes the config folder: {entry}"));
+        }
+        let mut components = entry.split('/');
+        if components.next() != Some("hyprlume") {
+            return Err(format!("archive entry is outside hyprlume/: {entry}"));
+        }
+        if entry.split('/').any(|part| part == "..") {
+            return Err(format!("archive entry escapes the config folder: {entry}"));
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err("archive is empty".into())
+    }
+}
+
+/// True when a verbose `tar -tvzf` listing contains symlink/hardlink
+/// entries, which could point outside the extraction directory.
+pub fn archive_has_link_entries(verbose_listing: &str) -> bool {
+    verbose_listing
+        .lines()
+        .any(|line| matches!(line.chars().next(), Some('l' | 'h')))
+}
+
+/// Export `~/.config/hyprlume` to the well-known archive path. Blocking
+/// (tar subprocess): background thread only.
+pub fn export_settings() -> Result<std::path::PathBuf, String> {
+    let config_home = hyprlume_services::config::config_dir();
+    let source = config_home.join("hyprlume");
+    if !source.exists() {
+        return Err("No settings folder to export yet (setup creates it on first change)".into());
+    }
+    let archive = settings_archive_path();
+    if let Some(parent) = archive.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    let output = run(
+        "tar",
+        &[
+            "-czf",
+            &archive.to_string_lossy(),
+            "-C",
+            &config_home.to_string_lossy(),
+            "hyprlume",
+        ],
+        None,
+        ACTION_TIMEOUT,
+    )?;
+    if output.success {
+        Ok(archive)
+    } else {
+        Err(format!("tar export failed: {}", output.diagnostic()))
+    }
+}
+
+/// Import the well-known archive after validating its listing. The current
+/// settings folder is moved aside first and restored if extraction fails;
+/// on success its backup path is returned. Blocking: background only.
+pub fn import_settings() -> Result<std::path::PathBuf, String> {
+    let archive = settings_archive_path();
+    if !archive.exists() {
+        return Err(format!(
+            "No backup found at {} — export settings first",
+            archive.display()
+        ));
+    }
+    let names = run(
+        "tar",
+        &["-tzf", &archive.to_string_lossy()],
+        None,
+        QUICK_TIMEOUT,
+    )?;
+    if !names.success {
+        return Err(format!("could not read archive: {}", names.diagnostic()));
+    }
+    validate_archive_names(&names.stdout)?;
+    let verbose = run(
+        "tar",
+        &["-tvzf", &archive.to_string_lossy()],
+        None,
+        QUICK_TIMEOUT,
+    )?;
+    if archive_has_link_entries(&verbose.stdout) {
+        return Err("archive contains symlinks and was rejected".into());
+    }
+    let config_home = hyprlume_services::config::config_dir();
+    std::fs::create_dir_all(&config_home)
+        .map_err(|error| format!("create {}: {error}", config_home.display()))?;
+    let current = config_home.join("hyprlume");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = config_home.join(format!("hyprlume-backup-{stamp}"));
+    let had_current = current.exists();
+    if had_current {
+        std::fs::rename(&current, &backup)
+            .map_err(|error| format!("back up current settings: {error}"))?;
+    }
+    let extract = run(
+        "tar",
+        &[
+            "-xzf",
+            &archive.to_string_lossy(),
+            "-C",
+            &config_home.to_string_lossy(),
+        ],
+        None,
+        ACTION_TIMEOUT,
+    );
+    match extract {
+        Ok(output) if output.success => Ok(if had_current {
+            backup.clone()
+        } else {
+            config_home
+        }),
+        Ok(output) => Err(format!("tar import failed: {}", output.diagnostic())),
+        Err(error) => Err(error),
+    }
+    .map_err(|error| {
+        // Restore the previous settings so a failed import never leaves
+        // the user without a configuration.
+        if had_current && backup.exists() {
+            let _ = std::fs::remove_dir_all(&current);
+            let _ = std::fs::rename(&backup, &current);
+        }
+        error
+    })
+}
+
 /// Persist the top bar's module layout.
 pub fn persist_bar(bar: hyprlume_services::config::Bar) -> Result<(), String> {
     let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
@@ -1364,6 +1520,46 @@ Audio
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy()),
             Some(std::borrow::Cow::Borrowed("wallpaper-thumbs"))
+        );
+    }
+
+    #[test]
+    fn settings_archive_validation_rejects_escapes_and_foreign_entries() {
+        assert!(validate_archive_names("hyprlume/\nhyprlume/config.toml\n").is_ok());
+        assert!(validate_archive_names("hyprlume/config.toml").is_ok());
+        assert!(validate_archive_names("/etc/passwd").is_err());
+        assert!(validate_archive_names("hyprlume/../../etc/passwd").is_err());
+        assert!(validate_archive_names("hyprlume/../escape").is_err());
+        assert!(validate_archive_names("other/config.toml").is_err());
+        assert!(validate_archive_names("").is_err());
+        assert!(validate_archive_names("hyprlume/\n/etc/shadow").is_err());
+    }
+
+    #[test]
+    fn verbose_listings_expose_link_entries() {
+        let verbose = "\
+-rw------- 1000/users 42 2026-12-09 10:00 hyprlume/config.toml
+drwx------ 1000/users 0 2026-12-09 10:00 hyprlume/
+";
+        assert!(!archive_has_link_entries(verbose));
+        let linked = "\
+lrwxrwxrwx 1000/users 0 2026-12-09 10:00 hyprlume/evil -> /etc
+";
+        assert!(archive_has_link_entries(linked));
+    }
+
+    #[test]
+    fn settings_archive_lives_in_downloads() {
+        let path = settings_archive_path();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("hyprlume-settings.tar.gz")
+        );
+        assert_eq!(
+            path.parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy()),
+            Some(std::borrow::Cow::Borrowed("Downloads"))
         );
     }
 
