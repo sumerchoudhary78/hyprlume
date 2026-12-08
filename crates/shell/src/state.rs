@@ -788,9 +788,12 @@ impl ShellState {
             crate::overlays::OverlayStates::default()
         };
         if !demo {
-            // Metadata only (PATH stat scan): hides OCR where its tools are
-            // missing. Never shells out, so construction stays cheap.
+            // Metadata only (PATH stat scan): hides OCR/recording options
+            // where their tools are missing. Never shells out, so
+            // construction stays cheap.
             overlays.tools.ocr_available = crate::live::ocr_available();
+            overlays.tools.recording_available = crate::live::available("wf-recorder");
+            overlays.tools.ffmpeg_available = crate::live::available("ffmpeg");
         }
         let unread_notifications = overlays.notifications.items.len();
         // Demo seeds a fixed December 2026 grid; live computes the current

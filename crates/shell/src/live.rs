@@ -364,6 +364,145 @@ pub fn capture_region_ocr() -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Screen recording (`wf-recorder`, optional microphone, optional GIF export)
+// ---------------------------------------------------------------------------
+
+/// Directory recordings are written to, mirroring the capture service:
+/// `$XDG_VIDEOS_DIR/Hyprlume` or `~/Videos/Hyprlume`.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn recording_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    let base = std::env::var_os("XDG_VIDEOS_DIR")
+        .filter(|value| {
+            let path = std::path::PathBuf::from(value);
+            path.is_absolute()
+        })
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(&home).join("Videos"));
+    Some(base.join("Hyprlume"))
+}
+
+/// Timestamped recording path inside `dir`.
+pub fn recording_path(dir: &Path, stamp: u64) -> std::path::PathBuf {
+    dir.join(format!("hyprlume-{stamp}.mkv"))
+}
+
+/// `wf-recorder` arguments for one recording. `--audio` (microphone input)
+/// is only passed when the user toggled it on; an installed recorder that
+/// predates the flag exits immediately and start-up reports that.
+pub fn recorder_args(path: &Path, with_mic: bool) -> Vec<String> {
+    let mut args = vec![
+        "--overwrite".to_owned(),
+        "--no-damage".to_owned(),
+        "--muxer".to_owned(),
+        "matroska".to_owned(),
+        "--framerate".to_owned(),
+        "30".to_owned(),
+    ];
+    if with_mic {
+        args.push("--audio".to_owned());
+    }
+    args.push("--file".to_owned());
+    args.push(path.to_string_lossy().into_owned());
+    args
+}
+
+/// `ffmpeg` arguments turning a recording into a small looping GIF.
+pub fn gif_args(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input.to_string_lossy().into_owned(),
+        "-vf".to_owned(),
+        "fps=12,scale=640:-2:flags=lanczos".to_owned(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Convert a finished recording to GIF next to it. Blocking: run off the UI
+/// thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn convert_to_gif(input: &Path) -> Result<std::path::PathBuf, String> {
+    let output = input.with_extension("gif");
+    let status = Command::new("ffmpeg")
+        .args(gif_args(input, &output))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("Launch ffmpeg: {error}"))?;
+    if !status.success() {
+        return Err(format!("ffmpeg exited with {status}"));
+    }
+    Ok(output)
+}
+
+/// Poll until `pid` is gone or `timeout` passes. Blocking.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !hyprlume_services::process::process_alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Start recording with `wf-recorder`, returning its PID and output path.
+/// The child is owned by a reaper thread (see `spawn_reaped_pid`) and is
+/// stopped later with SIGINT so the file finalizes. Blocking briefly (it
+/// confirms the recorder survived its first moments, which catches bad
+/// flag combinations): run off the UI thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn start_recording(with_mic: bool) -> Result<(u32, std::path::PathBuf), String> {
+    let dir = recording_dir().ok_or_else(|| "No videos directory".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Create {}: {error}", dir.display()))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let path = recording_path(&dir, stamp);
+    let mut command = Command::new("wf-recorder");
+    command.args(recorder_args(&path, with_mic));
+    let pid = hyprlume_services::process::spawn_reaped_pid(&mut command)
+        .map_err(|error| format!("Launch wf-recorder: {error}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if !hyprlume_services::process::process_alive(pid) {
+        return Err(
+            "wf-recorder exited immediately; check the microphone option and your encoder".into(),
+        );
+    }
+    Ok((pid, path))
+}
+
+/// Stop a recording started by [`start_recording`]: SIGINT lets the recorder
+/// finalize the file, then (optionally) ffmpeg exports a GIF. Returns the
+/// final file's path. Blocking: run off the UI thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn finish_recording(
+    pid: u32,
+    source: &Path,
+    as_gif: bool,
+) -> Result<std::path::PathBuf, String> {
+    hyprlume_services::process::signal_int(pid);
+    if !wait_for_exit(pid, std::time::Duration::from_secs(10)) {
+        return Err(format!(
+            "Recorder did not stop; partial file kept at {}",
+            source.display()
+        ));
+    }
+    if as_gif {
+        return convert_to_gif(source)
+            .map_err(|error| format!("{error}; the video is kept at {}", source.display()));
+    }
+    Ok(source.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
 // Pure-Rust calendar (Howard Hinnant's days-from-civil / civil-from-days).
 // ---------------------------------------------------------------------------
 
@@ -742,6 +881,28 @@ no:Plain Network:48:--
         assert!(
             !available_in("tesseract", &paths),
             "non-executable files do not count"
+        );
+    }
+
+    #[test]
+    fn recorder_and_gif_arguments_follow_the_toggles() {
+        let path = Path::new("/tmp/rec/hyprlume-1.mkv");
+        let silent = recorder_args(path, false);
+        assert!(silent.contains(&"--file".to_owned()));
+        assert!(!silent.contains(&"--audio".to_owned()));
+        assert_eq!(silent.last().unwrap(), "/tmp/rec/hyprlume-1.mkv");
+
+        let with_mic = recorder_args(path, true);
+        assert!(with_mic.contains(&"--audio".to_owned()));
+
+        let gif = gif_args(path, Path::new("/tmp/rec/hyprlume-1.gif"));
+        assert_eq!(gif[0], "-y");
+        assert!(gif.iter().any(|arg| arg.contains("fps=12")), "{gif:?}");
+        assert_eq!(gif.last().unwrap(), "/tmp/rec/hyprlume-1.gif");
+
+        assert_eq!(
+            recording_path(Path::new("/tmp/rec"), 42),
+            Path::new("/tmp/rec/hyprlume-42.mkv")
         );
     }
 

@@ -1611,6 +1611,40 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
+    // Recording options for the *next* recording: microphone capture and
+    // GIF export. The GIF chip only appears when ffmpeg can do the export.
+    let show_rec_toggles =
+        state.overlays.tools.recording_available || state.overlays.tools.ffmpeg_available;
+    let mut rec_toggles = div().flex().flex_wrap().gap(px(8.0));
+    if state.overlays.tools.recording_available {
+        let model_mic = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(theme, "Microphone", state.overlays.tools.record_mic).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_mic.update(cx, |m, cx| {
+                        m.state.overlays.tools.toggle_record_mic();
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+    }
+    if state.overlays.tools.ffmpeg_available {
+        let model_gif = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(theme, "GIF output", state.overlays.tools.record_as_gif).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_gif.update(cx, |m, cx| {
+                        m.state.overlays.tools.toggle_record_as_gif();
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+    }
+
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -1677,27 +1711,118 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         .detach();
                     },
                 ))
-                .child(caldera_button(theme, "Record screen", false).on_mouse_down(
-                    MouseButton::Left,
-                    move |_, _, cx| {
-                        let rec = model_rec.update(cx, |m, cx| {
-                            m.state.recording = !m.state.recording;
+                .child(
+                    caldera_button(
+                        theme,
+                        if state.overlays.tools.recorder_pid.is_some() || state.recording {
+                            "Stop recording"
+                        } else {
+                            "Record screen"
+                        },
+                        state.overlays.tools.recorder_pid.is_some() || state.recording,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let (demo, pid, path, mic, gif) = {
+                            let tools = &model_rec.read(cx).state.overlays.tools;
+                            (
+                                model_rec.read(cx).state.demo,
+                                tools.recorder_pid,
+                                tools.recording_path.clone(),
+                                tools.record_mic,
+                                tools.record_as_gif,
+                            )
+                        };
+                        if demo {
+                            let rec = model_rec.update(cx, |m, cx| {
+                                m.state.recording = !m.state.recording;
+                                cx.notify();
+                                m.state.recording
+                            });
+                            ShellModel::show_osd(
+                                &model_rec,
+                                OsdFeedback::show(
+                                    "Recorder",
+                                    if rec { "Recording active" } else { "Stopped" },
+                                    "capture",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        if let (Some(pid), Some(path)) = (pid, path) {
+                            // SIGINT finalizes the file; the GIF export (if
+                            // toggled) runs right after, still off-thread.
+                            spawn_backend(
+                                model_rec.clone(),
+                                cx,
+                                move || crate::live::finish_recording(pid, &path, gif),
+                                |m, result| {
+                                    m.state.overlays.tools.recorder_pid = None;
+                                    m.state.overlays.tools.recording_path = None;
+                                    m.state.recording = false;
+                                    match result {
+                                        Ok(final_path) => {
+                                            let name = final_path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| {
+                                                    final_path.display().to_string()
+                                                });
+                                            Some(OsdFeedback::show(
+                                                "Recording saved",
+                                                name,
+                                                "capture",
+                                                None,
+                                            ))
+                                        }
+                                        Err(error) => Some(OsdFeedback::show(
+                                            "Recording issue",
+                                            error,
+                                            "capture",
+                                            None,
+                                        )),
+                                    }
+                                },
+                            );
+                            return;
+                        }
+                        // Dismiss the sheet so it is not recorded, then start
+                        // the recorder with the toggled options.
+                        model_rec.update(cx, |m, cx| {
+                            m.state.close_all_sheets();
                             cx.notify();
-                            m.state.recording
                         });
-                        ShellModel::show_osd(
-                            &model_rec,
-                            OsdFeedback::show(
-                                "Recorder",
-                                if rec { "Recording active" } else { "Stopped" },
-                                "capture",
-                                None,
-                            ),
+                        ShellModel::sync_sheet_window(&model_rec, cx);
+                        spawn_backend(
+                            model_rec.clone(),
                             cx,
+                            move || crate::live::start_recording(mic),
+                            move |m, result| match result {
+                                Ok((pid, path)) => {
+                                    m.state.overlays.tools.recorder_pid = Some(pid);
+                                    m.state.overlays.tools.recording_path = Some(path);
+                                    m.state.recording = true;
+                                    let detail = match (mic, gif) {
+                                        (true, true) => "With microphone \u{00b7} GIF on stop",
+                                        (true, false) => "With microphone",
+                                        (false, true) => "GIF on stop",
+                                        (false, false) => "Screen only",
+                                    };
+                                    Some(OsdFeedback::show("Recording", detail, "capture", None))
+                                }
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Recording failed",
+                                    error,
+                                    "capture",
+                                    None,
+                                )),
+                            },
                         );
-                    },
-                )),
+                    }),
+                ),
         )
+        .when(show_rec_toggles, |el| el.child(rec_toggles))
         .when(ocr_available, |el| {
             el.child(div().flex().gap(px(8.0)).child(
                 caldera_button(theme, "Text from screenshot", false).on_mouse_down(
