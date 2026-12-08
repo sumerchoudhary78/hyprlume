@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 /// Most apps remembered; the least recently used are dropped beyond this.
+// Launches are recorded only by the GPUI frontend; headless builds just read.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 const MAX_ENTRIES: usize = 200;
 /// Age at which a launch counts half as much as one made just now.
 const HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
@@ -32,6 +34,8 @@ pub fn now_secs() -> u64 {
 }
 
 impl LaunchHistory {
+    // Launches are recorded only by the GPUI frontend; headless builds just read.
+    #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
     pub fn record(&mut self, id: &str, now: u64) {
         let usage = self.apps.entry(id.to_owned()).or_default();
         usage.count = usage.count.saturating_add(1);
@@ -76,6 +80,8 @@ impl LaunchHistory {
     }
 
     /// Write atomically (temp file + rename) so a crash never leaves half a file.
+    // Launches are recorded only by the GPUI frontend; headless builds just read.
+    #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
     pub fn save(&self) -> std::io::Result<()> {
         let Some(path) = Self::path() else {
             return Ok(());
