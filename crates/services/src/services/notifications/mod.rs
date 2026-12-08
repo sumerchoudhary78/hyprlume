@@ -58,6 +58,16 @@ impl Controller {
         let _ = self.change(|store| store.request(Request::Close));
     }
 
+    /// Install the user's scheduled-Focus config (from
+    /// `[preferences.notifications]`); `tz_offset_secs` is the shell's
+    /// local UTC offset sampled at startup.
+    pub fn set_focus_schedule(&self, focus: crate::config::Notifications, tz_offset_secs: i64) {
+        let _ = self.change(|store| {
+            store.configure_focus(focus, tz_offset_secs);
+            Ok(())
+        });
+    }
+
     pub async fn handle(&self, request: Request) -> Result<Value> {
         if matches!(request, Request::Invoke { .. }) {
             anyhow::ensure!(

@@ -2773,6 +2773,25 @@ pub fn run(
         // the list, the unread badge and the toasts.
         if !demo && !preview {
             let controller = NotifyController::new(false);
+            // Scheduled Focus (#34): install the user's windows and
+            // re-evaluate them every 30 s so boundaries apply on time.
+            let (focus_prefs, tz_offset) = {
+                let prefs = model.read(cx).state.notification_prefs.clone();
+                let offset = model.read(cx).state.tz_offset_secs;
+                (prefs, offset)
+            };
+            let has_focus_windows = !focus_prefs.focus_windows.is_empty();
+            controller.set_focus_schedule(focus_prefs, tz_offset);
+            if has_focus_windows {
+                let refresh_model = model.clone();
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    cx.update(|cx| notify_request(&refresh_model, NotifyRequest::RefreshFocus, cx));
+                })
+                .detach();
+            }
             tokio::spawn(controller.clone().run());
             let mut changes = controller.subscribe();
             model.update(cx, |m, _| m.notifications = Some(controller));

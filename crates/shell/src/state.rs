@@ -602,6 +602,10 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// `[preferences.notifications]`: scheduled Focus windows + allow-list.
+    pub notification_prefs: hyprlume_services::config::Notifications,
+    /// Local UTC offset (seconds) sampled at startup for Focus windows.
+    pub tz_offset_secs: i64,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -833,6 +837,8 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            notification_prefs: Default::default(),
+            tz_offset_secs: 0,
         }
     }
 

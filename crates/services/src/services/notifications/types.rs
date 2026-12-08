@@ -5,10 +5,24 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     Toggle,
     Close,
-    Dnd { enabled: bool },
-    Dismiss { id: u32, revision: u64 },
-    Remove { id: u32, revision: u64 },
-    Invoke { id: u32, revision: u64, key: String },
+    Dnd {
+        enabled: bool,
+    },
+    /// Re-evaluate the scheduled Focus window against the wall clock.
+    RefreshFocus,
+    Dismiss {
+        id: u32,
+        revision: u64,
+    },
+    Remove {
+        id: u32,
+        revision: u64,
+    },
+    Invoke {
+        id: u32,
+        revision: u64,
+        key: String,
+    },
     Clear,
 }
 

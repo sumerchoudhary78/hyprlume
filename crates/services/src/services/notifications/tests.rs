@@ -386,6 +386,65 @@ fn malformed_images_drop_only_the_image_not_the_notification() {
 }
 
 #[test]
+fn scheduled_focus_silences_popups_except_allow_listed_apps() {
+    use crate::config::{FocusWindow, Notifications as FocusConfig};
+    let mut store = Store::default();
+    store.configure_focus(
+        FocusConfig {
+            focus_windows: vec![FocusWindow {
+                start: "22:00".into(),
+                end: "07:00".into(),
+                days: Vec::new(),
+            }],
+            focus_allow_list: vec!["Signal".into()],
+        },
+        0,
+    );
+    let now = Instant::now();
+    // Monday 2026-12-07 21:00 UTC: outside the window, popups flow.
+    store.set_wall_for_test(Some(1_796_677_200));
+    store.receive(":1.1", incoming(0), now).unwrap();
+    assert!(store.snapshot().items[0].popup);
+    assert!(!store.snapshot().dnd);
+    // 22:00: window starts; a normal app stays silent, Signal pops up.
+    store.set_wall_for_test(Some(1_796_680_800));
+    store.request(Request::RefreshFocus).unwrap();
+    assert!(store.snapshot().dnd);
+    assert!(!store.snapshot().items[0].popup, "pending popup withdrawn");
+    store.receive(":1.1", incoming(0), now).unwrap();
+    assert!(!store.snapshot().items[0].popup);
+    assert_eq!(store.snapshot().unread, 2);
+    let signal = Incoming {
+        app_name: "signal".into(),
+        ..incoming(0)
+    };
+    store.receive(":1.2", signal, now).unwrap();
+    assert!(store.snapshot().items[0].popup, "allow-list breaks through");
+    // Manual DND is a hard silence, even for allow-listed apps.
+    store.request(Request::Dnd { enabled: true }).unwrap();
+    store
+        .receive(
+            ":1.2",
+            Incoming {
+                app_name: "Signal".into(),
+                ..incoming(0)
+            },
+            now,
+        )
+        .unwrap();
+    assert!(!store.snapshot().items[0].popup);
+    store.request(Request::Dnd { enabled: false }).unwrap();
+    // Tuesday 07:00 UTC: window over; state.dnd clears on refresh and
+    // new popups flow again (old ones are never replayed).
+    store.set_wall_for_test(Some(1_796_713_200));
+    store.request(Request::RefreshFocus).unwrap();
+    assert!(!store.snapshot().dnd);
+    assert!(store.snapshot().items.iter().all(|item| !item.popup));
+    store.receive(":1.1", incoming(0), now).unwrap();
+    assert!(store.snapshot().items[0].popup);
+}
+
+#[test]
 fn a_lost_bus_keeps_history_but_invalidates_actions_popups_and_timers() {
     let mut store = Store::default();
     let (id, _) = store

@@ -2,6 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use super::markup;
 use super::types::{Action, ImageData, Incoming, Notice, RawImage, Request, Signal, State};
+use crate::config::Notifications as FocusConfig;
 use anyhow::{bail, Context, Result};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,14 @@ pub(super) struct Store {
     next_id: u32,
     revision: u64,
     pub state: State,
+    /// The user's manual DND toggle; `state.dnd` is manual OR scheduled.
+    manual_dnd: bool,
+    focus: FocusConfig,
+    /// Local UTC offset in seconds (sampled by the shell at startup;
+    /// refreshed on restart, so a DST change applies then).
+    tz_offset_secs: i64,
+    /// Test-only wall-clock override (epoch seconds).
+    wall_override: Option<u64>,
 }
 
 fn text(input: &str, max_bytes: usize) -> String {
@@ -118,6 +127,61 @@ impl Store {
         }
     }
 
+    /// Install the configured Focus schedule and re-evaluate DND now.
+    pub fn configure_focus(&mut self, focus: FocusConfig, tz_offset_secs: i64) {
+        self.focus = focus;
+        self.tz_offset_secs = tz_offset_secs;
+        self.refresh_dnd();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_wall_for_test(&mut self, epoch_secs: Option<u64>) {
+        self.wall_override = epoch_secs;
+    }
+
+    fn now_secs(&self) -> u64 {
+        match self.wall_override {
+            Some(secs) => secs,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
+    }
+
+    /// `(weekday Monday=0, minute of day)` in local time.
+    fn local_parts(&self, epoch_secs: u64) -> (usize, u32) {
+        let local = epoch_secs as i64 + self.tz_offset_secs;
+        let days = local.div_euclid(86_400);
+        let seconds = local.rem_euclid(86_400);
+        // 1970-01-01 was a Thursday (Monday-first index 3).
+        let weekday = (days + 3).rem_euclid(7) as usize;
+        (weekday, (seconds / 60) as u32)
+    }
+
+    fn scheduled_active(&self, epoch_secs: u64) -> bool {
+        if self.focus.focus_windows.is_empty() {
+            return false;
+        }
+        let (weekday, minute) = self.local_parts(epoch_secs);
+        self.focus.focus_active(weekday, minute)
+    }
+
+    fn effective_dnd(&self, epoch_secs: u64) -> bool {
+        self.manual_dnd || self.scheduled_active(epoch_secs)
+    }
+
+    /// Fold manual + scheduled DND into `state.dnd`; when effective,
+    /// pending popups are withdrawn (never replayed later).
+    fn refresh_dnd(&mut self) {
+        self.state.dnd = self.effective_dnd(self.now_secs());
+        if self.state.dnd {
+            for record in &mut self.records {
+                record.notice.popup = false;
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> State {
         State {
             items: self
@@ -190,7 +254,13 @@ impl Store {
         } else {
             Some(input.timeout_ms as u64)
         };
-        let popup = !self.state.dnd && !self.state.panel_open;
+        let now_secs = self.now_secs();
+        let scheduled = self.scheduled_active(now_secs);
+        self.state.dnd = self.manual_dnd || scheduled;
+        // The allow-list breaks through scheduled Focus only; the manual
+        // toggle is an immediate hard silence.
+        let allowed = scheduled && self.focus.allows(&input.app_name);
+        let popup = !self.manual_dnd && (!scheduled || allowed) && !self.state.panel_open;
         let body = text(&input.body, 512);
         let segments = markup::parse(&body);
         let image_path = sanitize_image_path(&input.image_path);
@@ -296,13 +366,12 @@ impl Store {
             }
             Request::Close => self.state.panel_open = false,
             Request::Dnd { enabled } => {
-                self.state.dnd = enabled;
-                if enabled {
-                    for record in &mut self.records {
-                        record.notice.popup = false;
-                    }
-                }
+                self.manual_dnd = enabled;
+                self.refresh_dnd();
             }
+            // Periodic re-evaluation so a window starting/stopping is
+            // reflected in the UI even when nothing arrives.
+            Request::RefreshFocus => self.refresh_dnd(),
             Request::Clear => {
                 let mut signals = Vec::new();
                 while !self.records.is_empty() {

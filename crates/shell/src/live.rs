@@ -20,6 +20,35 @@ pub fn current_clock_label() -> String {
     "12:00".into()
 }
 
+/// Parse a `date +%z` offset such as `+0530` or `-0400` into seconds.
+pub fn parse_tz_offset(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, raw.strip_prefix('+')?),
+    };
+    if digits.len() != 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i64 = digits[..2].parse().ok()?;
+    let minutes: i64 = digits[2..].parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// The local UTC offset in seconds, sampled once at startup via
+/// `date +%z` (the same source as the clock label). Used to evaluate
+/// scheduled Focus windows against local time; refreshed on restart.
+pub fn local_utc_offset_secs() -> i64 {
+    if let Ok(out) = Command::new("date").arg("+%z").output() {
+        if out.status.success() {
+            if let Some(offset) = parse_tz_offset(&String::from_utf8_lossy(&out.stdout)) {
+                return offset;
+            }
+        }
+    }
+    0
+}
+
 /// Read battery `(percent, charging)` from Linux sysfs (`/sys/class/power_supply/BAT*`).
 pub fn read_battery_sysfs() -> Option<(u8, bool)> {
     read_battery_from_dir(Path::new("/sys/class/power_supply"))
@@ -505,6 +534,16 @@ pub fn read_proc_loadavg() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_tz_offsets_for_focus_schedules() {
+        assert_eq!(parse_tz_offset("+0530"), Some(5 * 3600 + 30 * 60));
+        assert_eq!(parse_tz_offset("-0400"), Some(-4 * 3600));
+        assert_eq!(parse_tz_offset("+0000\n"), Some(0));
+        assert_eq!(parse_tz_offset("0530"), None);
+        assert_eq!(parse_tz_offset("+2460"), None);
+        assert_eq!(parse_tz_offset(""), None);
+    }
 
     #[test]
     fn parses_battery_and_backlight_safely() {
