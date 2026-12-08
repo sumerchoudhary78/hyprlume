@@ -1104,6 +1104,7 @@ fn apply_notify_state(model: &Entity<ShellModel>, state: NotifyState, cx: &mut A
     model.update(cx, |m, cx| {
         let active: Vec<_> = state.items.iter().filter(|n| n.active).collect();
         m.state.overlays.notifications.items = active.iter().map(|n| notice_item(n)).collect();
+        m.state.overlays.notifications.retain_expanded();
         m.state.unread_notifications = state.unread;
         m.state.dnd = state.dnd;
         m.toast = active.iter().find(|n| n.popup).map(|n| notice_item(n));
