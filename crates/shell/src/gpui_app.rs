@@ -2455,7 +2455,6 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         .child(hint("Tab", "Apps / Windows"))
                         .child(hint("↵", "Open")),
                 )
-                .child(div().child(": emoji · ? keys · > commands · ! run · / files"))
                 .child(hint("Esc", "Close")),
         )
 }

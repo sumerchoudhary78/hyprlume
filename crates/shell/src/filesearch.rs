@@ -188,7 +188,15 @@ pub fn external_search(query: &str, limit: usize) -> Vec<PathBuf> {
         return Vec::new();
     }
     if let Some(plocate) = find_on_path("plocate") {
-        let out = run_capture_timeout(&plocate.to_string_lossy(), &[query], SEARCH_TIMEOUT);
+        // Bounded and case-insensitive: an unbounded common word (231k hits for
+        // "hyprlume" with build trees indexed) outlasts the timeout and
+        // returns nothing at all.
+        let cap = (limit * 4).to_string();
+        let out = run_capture_timeout(
+            &plocate.to_string_lossy(),
+            &["-i", "-l", &cap, "--", query],
+            SEARCH_TIMEOUT,
+        );
         return out
             .lines()
             .map(|l| PathBuf::from(l.trim()))

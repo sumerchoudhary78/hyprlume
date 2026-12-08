@@ -238,7 +238,7 @@ fn calc_item(expression: &str) -> Option<LauncherItem> {
         Some(n) => crate::calc::format(n),
         None => {
             let c = crate::calc::convert(expression)?;
-            format!("{} {}", crate::calc::format(c.value), c.unit)
+            format!("{} {}", crate::calc::format_conversion(c.value), c.unit)
         }
     };
     Some(LauncherItem::Command {
@@ -2338,13 +2338,13 @@ mod launcher_command_tests {
     fn conversion_queries_offer_a_copyable_result_first() {
         let comp = CompState::default();
         let rows = launcher("10 km in mi").results(&comp);
-        assert_eq!(rows[0].title(), "= 6.2137119224 mi");
+        assert_eq!(rows[0].title(), "= 6.2137 mi");
         assert!(matches!(
             &rows[0],
-            LauncherItem::Command { command: LauncherCommand::Copy(v), .. } if v == "6.2137119224 mi"
+            LauncherItem::Command { command: LauncherCommand::Copy(v), .. } if v == "6.2137 mi"
         ));
         let rows = launcher(">calc 100 fahrenheit in celsius").results(&comp);
-        assert_eq!(rows[0].title(), "= 37.7777777778 °C");
+        assert_eq!(rows[0].title(), "= 37.7778 °C");
         // A mismatched conversion is not a calc row (falls back to web).
         let rows = launcher("10 km in lb").results(&comp);
         assert!(!rows.iter().any(|r| r.title().starts_with("= ")));

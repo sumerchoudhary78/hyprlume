@@ -171,6 +171,21 @@ pub fn format(value: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// Format a unit conversion: at most 4 decimals (`6.2137 mi`), more only
+/// when the value is tiny so it never collapses to `0`.
+pub fn format_conversion(value: f64) -> String {
+    if value != 0.0 && value.abs() < 0.001 {
+        return format(value);
+    }
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" {
+        "0".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Token {
     Num(f64),
@@ -306,6 +321,14 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conversions_round_to_four_decimals() {
+        assert_eq!(format_conversion(6.213_711_922_4), "6.2137");
+        assert_eq!(format_conversion(100.0), "100");
+        assert_eq!(format_conversion(0.000_12), "0.00012");
+        assert_eq!(format_conversion(-0.000_01 + 0.000_01), "0");
+    }
+
     use super::*;
 
     #[test]
