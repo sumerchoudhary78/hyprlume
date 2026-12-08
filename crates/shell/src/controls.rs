@@ -67,8 +67,35 @@ pub fn pill_slider(
     };
     let set_on_down = set_at.clone();
     let enabled = slider.enabled;
-    // The readout sits on the fill once the fill reaches it.
-    let over_fill = shown > 0.86;
+    // The readout is drawn twice: dim over the empty track, and inside the
+    // (clipping) fill in on-accent ink, so the fill edge can cross the text
+    // without making it unreadable.
+    let readout = |ink| {
+        div()
+            .absolute()
+            .top_0()
+            .right(px(14.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .text_size(px(theme.typography.caption))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(color(ink))
+            .child(slider.readout.clone())
+    };
+    let track_layer = readout(theme.ink_dim);
+    let fill_layer = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .h_full()
+        // Track-wide box inside the fill, so the copy lines up with the other.
+        .w(gpui::relative(1.0 / shown.max(0.01)))
+        .child(readout(if slider.dimmed {
+            theme.ink_dim
+        } else {
+            theme.on_accent
+        }));
 
     div()
         .id(slider.id)
@@ -80,6 +107,7 @@ pub fn pill_slider(
         .bg(color(theme.field))
         .when(enabled, |el| el.cursor_pointer())
         .child(probe)
+        .child(track_layer)
         .child(
             div()
                 .absolute()
@@ -87,6 +115,7 @@ pub fn pill_slider(
                 .left_0()
                 .h_full()
                 .w(gpui::relative(shown))
+                .overflow_hidden()
                 // Never narrower than the glyph well, so the icon stays on it.
                 .min_w(px(h))
                 .rounded_full()
@@ -94,7 +123,8 @@ pub fn pill_slider(
                     theme.control
                 } else {
                     theme.accent
-                })),
+                }))
+                .child(fill_layer),
         )
         .child(
             div()
@@ -111,23 +141,6 @@ pub fn pill_slider(
                     theme.on_accent
                 }))
                 .child(icon(theme, slider.glyph, 15.0)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right(px(14.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .text_size(px(theme.typography.caption))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(color(if over_fill && !slider.dimmed {
-                    theme.on_accent
-                } else {
-                    theme.ink_dim
-                }))
-                .child(slider.readout),
         )
         .when(enabled, |el| {
             el.on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
