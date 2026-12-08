@@ -1446,8 +1446,52 @@ pub(crate) fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App
 /// Spotlight-grade Floating Command Lens for Apps & live Windows.
 /// Leading visual for a launcher row: the app's themed icon, else a glyph.
 fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) -> gpui::AnyElement {
+    if let LauncherItem::Emoji { glyph, .. } = item {
+        // Glyphs need a color emoji face; the UI sans has no color emoji and
+        // would fall back to monochrome/missing glyphs.
+        return div()
+            .size(px(36.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family("Noto Color Emoji")
+            .text_size(px(24.0))
+            .child(glyph.clone())
+            .into_any_element();
+    }
+    if let LauncherItem::Keybind { keys, .. } = item {
+        // Keycap chips for the combo, in place of the row icon.
+        let mut chips = div().flex().items_center().gap(px(4.0)).flex_none();
+        for label in keys {
+            chips = chips.child(
+                div()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(color(if active {
+                        theme.control_hover
+                    } else {
+                        theme.control
+                    }))
+                    .border_1()
+                    .border_color(color(theme.divider))
+                    .text_size(px(theme.typography.micro))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(if active { theme.ink } else { theme.ink_dim }))
+                    .child(label.clone()),
+            );
+        }
+        return chips.into_any_element();
+    }
     let path = match item {
         LauncherItem::App {
+            icon: Some(name), ..
+        } => crate::app_icons::resolve(name),
+        LauncherItem::AppAction {
             icon: Some(name), ..
         } => crate::app_icons::resolve(name),
         LauncherItem::Command {
@@ -1484,6 +1528,10 @@ fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) ->
                     LauncherItem::Window { .. } => icons::APP_WINDOW,
                     LauncherItem::Command { glyph, .. } => glyph,
                     LauncherItem::App { .. } => icons::TERMINAL,
+                    LauncherItem::AppAction { .. } => icons::ENTER,
+                    // Unreachable: handled by the early returns above.
+                    LauncherItem::Emoji { .. } => icons::SEARCH,
+                    LauncherItem::Keybind { .. } => icons::KEYBOARD,
                 },
                 15.0,
             ))
@@ -1571,7 +1619,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                 .justify_center()
                 .text_color(color(theme.ink_faint))
                 .child(if state.launcher.query.is_empty() {
-                    "Nothing here yet".to_owned()
+                    "Type to search · : emoji · ? keybindings · > commands".to_owned()
                 } else {
                     format!("No results for “{}”", state.launcher.query)
                 }),
@@ -1694,6 +1742,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         .child(hint("Tab", "Apps / Windows"))
                         .child(hint("↵", "Open")),
                 )
+                .child(div().child(": emoji · ? keys · > commands"))
                 .child(hint("Esc", "Close")),
         )
 }
@@ -1768,6 +1817,13 @@ fn overlay_window_options(
 fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &mut App) {
     let demo = model.read(cx).state.demo;
     match item {
+        // Cheat-sheet rows are informational: keep the sheet open.
+        LauncherItem::Keybind { .. } => {
+            model.update(cx, |_, cx| {
+                cx.notify();
+            });
+            return;
+        }
         LauncherItem::Command {
             command: LauncherCommand::Complete(query),
             ..
@@ -1811,6 +1867,27 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     launch_app_by_id(model, &id, cx);
                     record_launch(model, &id, cx);
                 }
+                LauncherItem::AppAction {
+                    app_id, action_id, ..
+                } => {
+                    launch_app_action_by_id(model, &app_id, &action_id, cx);
+                    record_launch(model, &app_id, cx);
+                }
+                LauncherItem::Emoji { glyph, .. } => {
+                    record_emoji(model, &glyph, cx);
+                    let shown = glyph.clone();
+                    gpui_overlays::spawn_backend(
+                        model.clone(),
+                        cx,
+                        move || crate::backends::write_clipboard(&glyph),
+                        move |_, result| {
+                            Some(match result {
+                                Ok(()) => OsdFeedback::show("Copied", shown, "clip", None),
+                                Err(error) => OsdFeedback::show("Copy failed", error, "clip", None),
+                            })
+                        },
+                    );
+                }
                 LauncherItem::Command {
                     command: LauncherCommand::Copy(text),
                     ..
@@ -1832,6 +1909,8 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     command: LauncherCommand::SetWallpaper(path),
                     ..
                 } => set_wallpaper(model, path.display().to_string(), true, cx),
+                // Handled by the early return above; kept for exhaustiveness.
+                LauncherItem::Keybind { .. } => {}
                 LauncherItem::Command { .. } => {}
             }
         }
@@ -1902,6 +1981,23 @@ fn record_launch(model: &Entity<ShellModel>, id: &str, cx: &mut App) {
     }
 }
 
+/// Remember a copied emoji for the `:` picker and persist it off the UI thread.
+fn record_emoji(model: &Entity<ShellModel>, glyph: &str, cx: &mut App) {
+    let snapshot = model.update(cx, |m, _| {
+        m.state.launcher.emoji_history.record(glyph);
+        (!m.state.demo).then(|| m.state.launcher.emoji_history.clone())
+    });
+    if let Some(history) = snapshot {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = history.save() {
+                    tracing::warn!(%error, "could not save emoji history");
+                }
+            })
+            .detach();
+    }
+}
+
 fn launch_app_by_id(model: &Entity<ShellModel>, id: &str, cx: &App) {
     let app = model
         .read(cx)
@@ -1921,6 +2017,28 @@ fn launch_app_by_id(model: &Entity<ShellModel>, id: &str, cx: &App) {
             let _ = hyprlume_services::process::spawn_reaped(
                 std::process::Command::new("gtk-launch").arg(id),
             );
+        }
+    }
+}
+
+/// Run a `[Desktop Action]`'s Exec (field codes stripped) detached.
+fn launch_app_action_by_id(model: &Entity<ShellModel>, app_id: &str, action_id: &str, cx: &App) {
+    let action = model
+        .read(cx)
+        .state
+        .launcher
+        .apps
+        .iter()
+        .find(|app| app.id == app_id)
+        .and_then(|app| app.actions.iter().find(|a| a.id == action_id).cloned());
+    match action {
+        Some(action) => {
+            if let Err(error) = hyprlume_services::desktop::spawn_desktop_action(&action) {
+                tracing::warn!(%error, %app_id, %action_id, "could not run desktop action");
+            }
+        }
+        None => {
+            tracing::warn!(%app_id, %action_id, "desktop action vanished from the index");
         }
     }
 }
