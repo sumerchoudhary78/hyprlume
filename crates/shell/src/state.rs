@@ -68,6 +68,8 @@ pub enum LauncherCommand {
     /// Open the Power sheet with this action awaiting confirmation.
     Power(crate::overlays::PendingPowerAction),
     OpenSettings,
+    /// Open a shell sheet (settings search, #17).
+    OpenSheet(crate::overlays::ActiveSheet),
     /// Run a shell command detached via `sh -c`.
     RunShell(String),
     /// Run a shell command inside a terminal via `sh -c`.
@@ -285,6 +287,124 @@ fn run_results(rest: &str) -> Vec<LauncherItem> {
             command: LauncherCommand::RunShellInTerminal(command.to_owned()),
         },
     ]
+}
+
+/// Shell sheets reachable from the launcher by keyword (#17).
+/// `(title, subtitle, keywords, glyph, sheet)`.
+fn settings_sheet_catalog() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    crate::overlays::ActiveSheet,
+)> {
+    use crate::overlays::{ActiveSheet, DashboardTab};
+    use hyprlume_ui::icons;
+    vec![
+        (
+            "Settings",
+            "Appearance, scale and accessibility",
+            "settings appearance theme accent colour color scale accessibility contrast wallpaper",
+            icons::SETTINGS,
+            ActiveSheet::Settings,
+        ),
+        (
+            "Sound",
+            "Output devices, volume and microphone",
+            "sound audio volume speaker speakers output microphone mic headphones mute",
+            icons::VOLUME,
+            ActiveSheet::Sound,
+        ),
+        (
+            "Connections",
+            "Wi-Fi, Bluetooth and network radios",
+            "connections connect wifi wi-fi wireless bluetooth network internet ethernet",
+            icons::WIFI,
+            ActiveSheet::Connections,
+        ),
+        (
+            "Power",
+            "Battery, power profile and session",
+            "power battery profile saver performance suspend charging",
+            icons::BATTERY,
+            ActiveSheet::Power,
+        ),
+        (
+            "Control Center",
+            "Quick settings toggles and brightness",
+            "control center quick settings toggles brightness disturb dnd",
+            icons::SLIDERS,
+            ActiveSheet::QuickSettings,
+        ),
+        (
+            "Notifications",
+            "Notification centre and do-not-disturb",
+            "notifications notification alerts bell disturb dnd",
+            icons::BELL,
+            ActiveSheet::Notifications,
+        ),
+        (
+            "Dashboard",
+            "Media, performance and system overview",
+            "dashboard media performance system monitor cpu memory overview",
+            icons::GAUGE,
+            ActiveSheet::Dashboard(DashboardTab::Dashboard),
+        ),
+        (
+            "Tools",
+            "Clipboard history, capture and storage",
+            "tools clipboard screenshot recording storage drives capture history",
+            icons::CLIPBOARD,
+            ActiveSheet::Tools,
+        ),
+        (
+            "Tray",
+            "Status icons and indicators",
+            "tray status icons indicators system tray applets",
+            icons::LAYERS,
+            ActiveSheet::Tray,
+        ),
+    ]
+}
+
+/// Sheet rows whose title/keywords contain every query word. Title matches
+/// rank ahead of keyword-only matches; catalog order breaks ties.
+fn settings_sheet_results(query: &str) -> Vec<LauncherItem> {
+    let words: Vec<String> = query
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, usize, LauncherItem)> = Vec::new();
+    for (idx, (title, subtitle, keywords, glyph, sheet)) in
+        settings_sheet_catalog().into_iter().enumerate()
+    {
+        let title_lc = title.to_ascii_lowercase();
+        let haystack = format!("{title_lc} {keywords}");
+        if !words.iter().all(|w| haystack.contains(w.as_str())) {
+            continue;
+        }
+        let rank = if words.iter().all(|w| title_lc.contains(w.as_str())) {
+            0
+        } else {
+            1
+        };
+        scored.push((
+            rank,
+            idx,
+            LauncherItem::Command {
+                title: title.to_owned(),
+                subtitle: format!("{subtitle}  ·  Open sheet"),
+                glyph,
+                command: LauncherCommand::OpenSheet(sheet),
+            },
+        ));
+    }
+    scored.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// Results for a query that starts with `>`.
@@ -577,6 +697,14 @@ impl LauncherState {
                     rows.push(make_action(app, action));
                 }
                 let mut all: Vec<LauncherItem> = calc.into_iter().chain(rows).collect();
+                // Settings/sheet jumps (#17) follow app rows, before the web
+                // fallback, capped with the rest of the list.
+                for item in settings_sheet_results(&self.query) {
+                    if all.len() >= 24 {
+                        break;
+                    }
+                    all.push(item);
+                }
                 // Web fallback: a non-empty query with no app/calc match can
                 // still search the web in the default browser.
                 let query = self.query.trim();
@@ -1290,6 +1418,49 @@ mod launcher_command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sheet_keywords_open_the_matching_sheet_and_suppress_web_fallback() {
+        use crate::overlays::ActiveSheet;
+        let comp = CompState::default();
+        let sheet_of = |q: &str| {
+            launcher(q).results(&comp).iter().find_map(|r| match r {
+                LauncherItem::Command {
+                    command: LauncherCommand::OpenSheet(sheet),
+                    ..
+                } => Some(*sheet),
+                _ => None,
+            })
+        };
+        assert_eq!(sheet_of("volume"), Some(ActiveSheet::Sound));
+        assert_eq!(sheet_of("speaker"), Some(ActiveSheet::Sound));
+        assert_eq!(sheet_of("wifi"), Some(ActiveSheet::Connections));
+        assert_eq!(sheet_of("bluetooth"), Some(ActiveSheet::Connections));
+        assert_eq!(sheet_of("battery"), Some(ActiveSheet::Power));
+        assert_eq!(sheet_of("appearance"), Some(ActiveSheet::Settings));
+        assert_eq!(sheet_of("quick settings"), Some(ActiveSheet::QuickSettings));
+        assert_eq!(sheet_of("notifications"), Some(ActiveSheet::Notifications));
+        assert_eq!(
+            sheet_of("dashboard"),
+            Some(ActiveSheet::Dashboard(
+                crate::overlays::DashboardTab::Dashboard
+            ))
+        );
+        assert_eq!(sheet_of("clipboard"), Some(ActiveSheet::Tools));
+        // Title match ranks first for its own name.
+        let rows = launcher("power").results(&comp);
+        assert_eq!(rows[0].title(), "Power");
+        assert!(!rows.iter().any(|r| matches!(
+            r,
+            LauncherItem::Command {
+                command: LauncherCommand::OpenUrl(_),
+                ..
+            }
+        )));
+        // Empty and unrelated queries offer no sheets.
+        assert_eq!(sheet_of(""), None);
+        assert_eq!(sheet_of("zzzznope"), None);
     }
 
     #[test]

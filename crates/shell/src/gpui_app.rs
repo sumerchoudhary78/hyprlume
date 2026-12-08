@@ -2261,6 +2261,15 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                 cx.notify();
             });
         }
+        LauncherItem::Command {
+            command: LauncherCommand::OpenSheet(sheet),
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(sheet);
+                cx.notify();
+            });
+        }
         other => {
             model.update(cx, |m, cx| {
                 m.state.close_all_sheets();
