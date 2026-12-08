@@ -4,6 +4,8 @@
 mod app_icons;
 mod backends;
 mod calc;
+#[cfg(all(feature = "gpui-backend", target_os = "linux"))]
+mod gpu_select;
 mod ipc;
 mod live;
 mod overlays;
@@ -139,6 +141,8 @@ async fn main() -> Result<()> {
             .preferences
             .appearance;
         let theme = CalderaTheme::new(appearance.accent, appearance.scale, false, false);
+        #[cfg(target_os = "linux")]
+        gpu_select::skip_unused_nvidia_driver();
         return frame_bench::run(theme, seconds);
     }
 
@@ -277,6 +281,8 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "gpui-backend")]
     {
+        #[cfg(target_os = "linux")]
+        gpu_select::skip_unused_nvidia_driver();
         return gpui_app::run(shell_state, cli.preview, ipc_listener, wallpaper);
     }
 

@@ -22,7 +22,7 @@ use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
     liquid_glass_drawer, luminous_slider, progress_bar, section_divider, segmented_glass_tabs,
-    spherical_glass_toggle, tactile_slider,
+    spherical_glass_toggle,
 };
 use hyprlume_ui::icons;
 use hyprlume_ui::theme::RgbaHex;
@@ -83,6 +83,198 @@ fn persist_appearance(
     );
 }
 
+/// Width shared by every side sheet, so drawers line up as they swap.
+const SHEET_WIDTH: f32 = 460.0;
+/// Height of the volume pill and its mute button.
+const VOLUME_BAR_HEIGHT: f32 = 40.0;
+
+/// Set the default output to `fraction` (0..=1); pushes to PipeWire only
+/// when the whole-percent value changes, so a drag spawns few `wpctl` calls.
+fn set_output_volume(model: &Entity<ShellModel>, fraction: f32, cx: &mut gpui::App) {
+    let target = (fraction.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    let applied = model.update(cx, |m, cx| {
+        let current = m
+            .state
+            .audio
+            .default_output()
+            .map(|d| (d.volume, d.muted))?;
+        if (current.0 - target).abs() < 0.005 && !current.1 {
+            return None;
+        }
+        let pct = m.state.audio.adjust_output_volume(target - current.0)?;
+        cx.notify();
+        Some((m.state.demo, pct))
+    });
+    if let Some((false, pct)) = applied {
+        apply_pipewire_volume(pct as f32 / 100.0);
+    }
+}
+
+/// Sound sheet volume control: one pill you click or drag to set the level,
+/// with the speaker glyph riding the fill and a round mute button beside it.
+fn volume_bar(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    use gpui::{Bounds, MouseDownEvent, MouseMoveEvent, Pixels};
+    use std::{cell::Cell, rc::Rc};
+
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let output = state.audio.default_output();
+    let (volume, muted) = output.map_or((0.0, false), |d| (d.volume, d.muted));
+    let available = output.is_some();
+    let shown = if muted { 0.0 } else { volume.clamp(0.0, 1.0) };
+    let pct = (shown * 100.0).round() as u8;
+    let h = VOLUME_BAR_HEIGHT;
+
+    // Track bounds, captured during paint for the mouse handlers.
+    let track: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let probe_track = track.clone();
+    let probe = gpui::canvas(
+        move |bounds, _, _| probe_track.set(Some(bounds)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    let fraction_at = move |track: &Rc<Cell<Option<Bounds<Pixels>>>>, x: Pixels| {
+        track.get().map(|b| {
+            let w = f32::from(b.size.width).max(1.0);
+            (f32::from(x - b.origin.x) / w).clamp(0.0, 1.0)
+        })
+    };
+
+    let (down_model, down_track) = (model.clone(), track.clone());
+    let (move_model, move_track) = (model.clone(), track);
+    // The fill never gets narrower than the glyph well, so the icon stays on it.
+    let over_fill = shown > 0.86;
+    let glyph = if muted || pct == 0 {
+        icons::VOLUME_MUTED
+    } else {
+        icons::VOLUME
+    };
+
+    let pill = div()
+        .id("sound-volume")
+        .relative()
+        .flex_1()
+        .h(px(h))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(color(theme.field))
+        .when(available, |el| el.cursor_pointer())
+        .child(probe)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(gpui::relative(shown))
+                .min_w(px(h))
+                .rounded_full()
+                .bg(color(if muted { theme.control } else { theme.accent })),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(h))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(color(if muted {
+                    theme.ink_dim
+                } else {
+                    theme.on_accent
+                }))
+                .child(icon(theme, glyph, 16.0)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right(px(16.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .font_family(theme.typography.mono)
+                .text_size(px(theme.typography.caption))
+                .text_color(color(if over_fill {
+                    theme.on_accent
+                } else {
+                    theme.ink_dim
+                }))
+                .child(if !available {
+                    "No output".to_owned()
+                } else if muted {
+                    "Muted".to_owned()
+                } else {
+                    format!("{pct}%")
+                }),
+        )
+        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
+            if let Some(f) = fraction_at(&down_track, e.position.x) {
+                set_output_volume(&down_model, f, cx);
+            }
+        })
+        .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
+            if e.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            if let Some(f) = fraction_at(&move_track, e.position.x) {
+                set_output_volume(&move_model, f, cx);
+            }
+        });
+
+    let mute_model = model.clone();
+    let mute = div()
+        .size(px(h))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(color(if muted {
+            theme.accent_tint
+        } else {
+            theme.control
+        }))
+        .hover(|s| s.bg(color(theme.control_hover)))
+        .text_color(color(if muted {
+            theme.on_accent_container
+        } else {
+            theme.ink
+        }))
+        .child(icon(
+            theme,
+            if muted {
+                icons::VOLUME_MUTED
+            } else {
+                icons::VOLUME
+            },
+            16.0,
+        ))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let changed = mute_model.update(cx, |m, cx| {
+                let muted = m.state.audio.toggle_output_mute()?;
+                cx.notify();
+                Some((m.state.demo, muted))
+            });
+            if let Some((false, muted)) = changed {
+                apply_pipewire_mute(muted);
+            }
+        });
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(pill)
+        .child(mute)
+}
+
 fn sheet_header(
     model: &Entity<ShellModel>,
     cx: &Context<SheetHostView>,
@@ -131,18 +323,8 @@ fn sheet_header(
 pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
-    let output_vol = state
-        .audio
-        .default_output()
-        .map(|d| if d.muted { 0.0 } else { d.volume })
-        .unwrap_or(0.0);
-    let output_pct = (output_vol * 100.0).round() as u8;
     let outputs = state.audio.outputs.clone();
     let player = state.audio.active_player.clone();
-
-    let model_dn = model.clone();
-    let model_up = model.clone();
-    let model_mute = model.clone();
 
     let mut out_list = div().flex().flex_col().gap(px(6.0)).w_full();
     for dev in outputs {
@@ -211,13 +393,13 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         } else {
                             theme.ink_faint
                         }))
-                        .child(if dev.is_default { "ACTIVE" } else { "SELECT" }),
+                        .child(if dev.is_default { "In use" } else { "" }),
                 ),
         );
     }
 
     let mut card = glass_surface(theme)
-        .w(px(460.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -229,156 +411,7 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
             "PIPEWIRE".into(),
             true,
         ))
-        .child(
-            div()
-                .p(px(14.0))
-                .rounded(px(theme.metrics.radius_card))
-                .bg(color(theme.glass_deep))
-                .border_1()
-                .border_color(color(theme.rim))
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.caption))
-                                .text_color(color(theme.ink_dim))
-                                .child("Master volume"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(icon_button(theme, "−").on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
-                                        let (demo, pct) = model_dn.update(cx, |m, cx| {
-                                            let p = m.state.audio.adjust_output_volume(-0.10);
-                                            cx.notify();
-                                            (m.state.demo, p)
-                                        });
-                                        match pct {
-                                            Some(pct) => {
-                                                if !demo {
-                                                    apply_pipewire_volume(pct as f32 / 100.0);
-                                                }
-                                                ShellModel::show_osd(
-                                                    &model_dn,
-                                                    OsdFeedback::show(
-                                                        "Volume",
-                                                        format!("{pct}%"),
-                                                        "audio",
-                                                        Some(pct),
-                                                    ),
-                                                    cx,
-                                                );
-                                            }
-                                            None => ShellModel::show_osd(
-                                                &model_dn,
-                                                OsdFeedback::show(
-                                                    "Volume",
-                                                    "No output device",
-                                                    "audio",
-                                                    None,
-                                                ),
-                                                cx,
-                                            ),
-                                        }
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .w(px(38.0))
-                                        .flex()
-                                        .justify_center()
-                                        .font_family(theme.typography.mono)
-                                        .text_size(px(theme.typography.caption))
-                                        .text_color(color(theme.accent))
-                                        .child(format!("{output_pct}%")),
-                                )
-                                .child(icon_button(theme, "+").on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
-                                        let (demo, pct) = model_up.update(cx, |m, cx| {
-                                            let p = m.state.audio.adjust_output_volume(0.10);
-                                            cx.notify();
-                                            (m.state.demo, p)
-                                        });
-                                        match pct {
-                                            Some(pct) => {
-                                                if !demo {
-                                                    apply_pipewire_volume(pct as f32 / 100.0);
-                                                }
-                                                ShellModel::show_osd(
-                                                    &model_up,
-                                                    OsdFeedback::show(
-                                                        "Volume",
-                                                        format!("{pct}%"),
-                                                        "audio",
-                                                        Some(pct),
-                                                    ),
-                                                    cx,
-                                                );
-                                            }
-                                            None => ShellModel::show_osd(
-                                                &model_up,
-                                                OsdFeedback::show(
-                                                    "Volume",
-                                                    "No output device",
-                                                    "audio",
-                                                    None,
-                                                ),
-                                                cx,
-                                            ),
-                                        }
-                                    },
-                                ))
-                                .child(caldera_button(theme, "Mute", false).on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
-                                        let (demo, muted) = model_mute.update(cx, |m, cx| {
-                                            let muted = m.state.audio.toggle_output_mute();
-                                            cx.notify();
-                                            (m.state.demo, muted)
-                                        });
-                                        let Some(muted) = muted else {
-                                            ShellModel::show_osd(
-                                                &model_mute,
-                                                OsdFeedback::show(
-                                                    "Sound",
-                                                    "No output device",
-                                                    "audio",
-                                                    None,
-                                                ),
-                                                cx,
-                                            );
-                                            return;
-                                        };
-                                        if !demo {
-                                            apply_pipewire_mute(muted);
-                                        }
-                                        ShellModel::show_osd(
-                                            &model_mute,
-                                            OsdFeedback::show(
-                                                "Sound",
-                                                if muted { "Muted" } else { "Unmuted" },
-                                                "audio",
-                                                if muted { Some(0) } else { None },
-                                            ),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                        ),
-                )
-                .child(tactile_slider(theme, output_vol, false)),
-        );
+        .child(volume_bar(model, cx));
 
     if let Some(p) = player {
         let model_prev = model.clone();
@@ -577,12 +610,12 @@ pub fn render_connections(
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.caption))
                         .text_color(color(if net.connected && wifi_on {
-                            theme.mint
+                            theme.accent
                         } else {
                             theme.ink_dim
                         }))
                         .child(if net.connected && wifi_on {
-                            format!("{}% · LINKED", net.signal)
+                            format!("{}% · Connected", net.signal)
                         } else {
                             format!("{}%", net.signal)
                         }),
@@ -710,16 +743,16 @@ pub fn render_connections(
                             theme.ink_dim
                         }))
                         .child(match (dev.connected && bt_on, dev.battery) {
-                            (true, Some(b)) => format!("{b}% · ON"),
-                            (true, None) => "CONNECTED".into(),
-                            (false, _) => "IDLE".into(),
+                            (true, Some(b)) => format!("Connected · {b}%"),
+                            (true, None) => "Connected".into(),
+                            (false, _) => "Paired".into(),
                         }),
                 ),
         );
     }
 
     glass_surface(theme)
-        .w(px(476.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -907,19 +940,7 @@ pub fn render_notifications(
 
     let mut list = div().flex().flex_col().gap(px(8.0)).w_full();
     if items.is_empty() {
-        list = list.child(
-            div()
-                .p(px(22.0))
-                .rounded(px(theme.metrics.radius_card))
-                .bg(color(theme.glass_deep))
-                .border_1()
-                .border_color(color(theme.rim))
-                .flex()
-                .justify_center()
-                .text_size(px(theme.typography.caption))
-                .text_color(color(theme.ink_faint))
-                .child("All caught up — no unread notifications."),
-        );
+        list = list.child(empty_state(theme, icons::BELL, "You're all caught up."));
     } else {
         for item in items {
             let (id, revision) = (item.id, item.revision);
@@ -988,7 +1009,7 @@ pub fn render_notifications(
     }
 
     glass_surface(theme)
-        .w(px(444.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -1122,7 +1143,7 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     }
 
     let mut sheet = glass_surface(theme)
-        .w(px(444.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -1299,20 +1320,7 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let theme = &state.theme;
     let clip_items = state.overlays.tools.clipboard_history.clone();
     let drives = state.overlays.tools.drives.clone();
-    let empty_hint = |glyph: &'static str, text: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(theme.metrics.radius_tile))
-            .bg(color(theme.card))
-            .text_size(px(theme.typography.caption))
-            .text_color(color(theme.ink_faint))
-            .child(icon(theme, glyph, 14.0))
-            .child(text)
-    };
+    let empty_hint = |glyph: &'static str, text: &'static str| empty_state(theme, glyph, text);
     let clip_empty = clip_items.is_empty();
     let drives_empty = drives.is_empty();
 
@@ -1497,7 +1505,7 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     }
 
     glass_surface(theme)
-        .w(px(476.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -1623,17 +1631,11 @@ pub fn render_tray(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
 
     let mut list = div().flex().flex_col().gap(px(7.0));
     if items.is_empty() {
-        list = list.child(
-            div()
-                .p(px(20.0))
-                .rounded(px(theme.metrics.radius_card))
-                .bg(color(theme.glass_deep))
-                .border_1()
-                .border_color(color(theme.rim))
-                .text_size(px(theme.typography.caption))
-                .text_color(color(theme.ink_faint))
-                .child("No background StatusNotifier apps registered."),
-        );
+        list = list.child(empty_state(
+            theme,
+            icons::GRID,
+            "No background apps. Apps with a tray icon show up here.",
+        ));
     } else {
         for item in items {
             let title = item.title.clone();
@@ -1675,7 +1677,7 @@ pub fn render_tray(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
     }
 
     glass_surface(theme)
-        .w(px(420.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -1768,7 +1770,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     let model_hc = model.clone();
 
     glass_surface(theme)
-        .w(px(476.0))
+        .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -1790,7 +1792,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
                         .text_color(color(theme.ink_faint))
-                        .child("ACCENT SPECTRUM"),
+                        .child("ACCENT"),
                 )
                 .child(accents),
         )
@@ -1804,7 +1806,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
                         .text_color(color(theme.ink_faint))
-                        .child("OPTICS & ACCESSIBILITY"),
+                        .child("MOTION & CONTRAST"),
                 )
                 .child(
                     div()
@@ -1814,9 +1816,9 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                             chip(
                                 theme,
                                 if reduced {
-                                    "Liquid Glass · Reduced"
+                                    "Animations · Reduced"
                                 } else {
-                                    "Liquid Glass · Active"
+                                    "Animations · Full"
                                 },
                                 !reduced,
                             )
@@ -1902,31 +1904,6 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                 )
                 .child(scales),
         )
-        .child(section_divider(theme))
-        .child(
-            div()
-                .p(px(12.0))
-                .rounded(px(theme.metrics.radius_card))
-                .bg(color(theme.glass_deep))
-                .border_1()
-                .border_color(color(theme.rim))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink_dim))
-                        .child("Session stack"),
-                )
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.micro))
-                        .text_color(color(theme.accent))
-                        .child("hyprlume-comp + GPUI 0.3"),
-                ),
-        )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1969,6 +1946,22 @@ fn frosted_panel(theme: &CalderaTheme) -> gpui::Div {
         .border_1()
         .border_color(color(theme.rim))
         .overflow_hidden()
+}
+
+/// One look for every "nothing here" row: glyph + plain sentence on a card.
+fn empty_state(theme: &CalderaTheme, glyph: &'static str, text: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(theme.metrics.radius_tile))
+        .bg(color(theme.card))
+        .text_size(px(theme.typography.caption))
+        .text_color(color(theme.ink_faint))
+        .child(icon(theme, glyph, 14.0))
+        .child(text)
 }
 
 /// Monospace micro caption used for every eyebrow label in the drawer.
@@ -3276,7 +3269,7 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(micro_label(&theme, "ACCENT SPECTRUM"))
+                .child(micro_label(&theme, "ACCENT"))
                 .child(accents),
         )
         .child(
@@ -3284,7 +3277,7 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(micro_label(&theme, "OPTICS & ACCESSIBILITY"))
+                .child(micro_label(&theme, "MOTION & CONTRAST"))
                 .child(
                     div()
                         .flex()
@@ -3294,9 +3287,9 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
                             chip(
                                 &theme,
                                 if reduced {
-                                    "Liquid Glass · Reduced"
+                                    "Animations · Reduced"
                                 } else {
-                                    "Liquid Glass · Active"
+                                    "Animations · Full"
                                 },
                                 !reduced,
                             )
