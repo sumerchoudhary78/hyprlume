@@ -93,7 +93,7 @@ pub fn pill_slider(
                 .bg(color(if slider.dimmed {
                     theme.control
                 } else {
-                    theme.ink
+                    theme.accent
                 })),
         )
         .child(
@@ -108,7 +108,7 @@ pub fn pill_slider(
                 .text_color(color(if slider.dimmed {
                     theme.ink_dim
                 } else {
-                    theme.bar
+                    theme.on_accent
                 }))
                 .child(icon(theme, slider.glyph, 15.0)),
         )
@@ -121,9 +121,9 @@ pub fn pill_slider(
                 .flex()
                 .items_center()
                 .text_size(px(theme.typography.caption))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(color(if over_fill && !slider.dimmed {
-                    theme.bar
+                    theme.on_accent
                 } else {
                     theme.ink_dim
                 }))

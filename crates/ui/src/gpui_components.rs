@@ -36,6 +36,9 @@ fn lift_shadow() -> BoxShadow {
 /// A Lucide line icon. Legacy placeholder glyphs (`×`, `−`, `WF`, ...) are
 /// translated; any other text renders unchanged in the UI font.
 pub fn icon(theme: &CalderaTheme, symbol: &str, size: f32) -> Div {
+    // Lucide's 2 px strokes look faint below ~16 px; draw every icon about one
+    // step larger, snapped to whole pixels so strokes land on the pixel grid.
+    let size = (size * 1.15).round().max(14.0);
     let el = div()
         .flex()
         .items_center()

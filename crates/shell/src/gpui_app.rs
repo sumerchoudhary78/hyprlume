@@ -25,7 +25,8 @@ use hyprlume_services::services::notifications::{
 };
 use hyprlume_ui::frame::{self, DrawerEdge};
 use hyprlume_ui::gpui_components::{
-    color, glass_surface, icon, icon_button, progress_bar, section_divider, segmented_glass_tabs,
+    color, fade, glass_surface, icon, icon_button, progress_bar, section_divider,
+    segmented_glass_tabs,
 };
 use hyprlume_ui::icons;
 use hyprlume_ui::motion;
@@ -271,9 +272,9 @@ fn osd_icon(name: &str, muted: bool) -> &'static str {
 /// Hoverable round hit target for one top-bar icon.
 fn bar_icon_button(theme: &CalderaTheme, glyph: &str, active: bool) -> gpui::Div {
     div()
-        .h(px(26.0))
-        .min_w(px(26.0))
-        .px(px(5.0))
+        .h(px(30.0))
+        .min_w(px(30.0))
+        .px(px(6.0))
         .rounded_full()
         .flex()
         .items_center()
@@ -300,9 +301,9 @@ pub struct BarView {
 }
 
 /// Width of one workspace slot in the bar.
-const WS_SLOT: f32 = 18.0;
+const WS_SLOT: f32 = 20.0;
 /// Resting size of the active-workspace blob.
-const WS_BLOB: (f32, f32) = (24.0, 8.0);
+const WS_BLOB: (f32, f32) = (28.0, 10.0);
 
 impl Render for BarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -386,7 +387,7 @@ impl Render for BarView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(22.0))
+            .h(px(30.0))
             .mx(px(4.0));
         for idx in 1..=highest {
             let occupied = workspaces
@@ -406,8 +407,8 @@ impl Render for BarView {
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         focus_workspace(&model_ws, idx, cx);
                     })
-                    .child(div().size(px(6.0)).rounded_full().bg(color(if occupied {
-                        theme.ink_dim
+                    .child(div().size(px(7.0)).rounded_full().bg(color(if occupied {
+                        theme.ink
                     } else {
                         theme.ink_faint
                     }))),
@@ -416,7 +417,7 @@ impl Render for BarView {
         workspace_row = workspace_row.child(
             div()
                 .absolute()
-                .top(px((22.0 - WS_BLOB.1) / 2.0))
+                .top(px((30.0 - WS_BLOB.1) / 2.0))
                 .left(px(blob_x - blob_w / 2.0))
                 .w(px(blob_w))
                 .h(px(WS_BLOB.1))
@@ -497,7 +498,7 @@ impl Render for BarView {
         } else {
             div()
                 .text_size(px(theme.typography.body))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(gpui::FontWeight::BOLD)
                 .child(clock_label)
                 .into_any_element()
         };
@@ -512,8 +513,8 @@ impl Render for BarView {
             .justify_center()
             .child(
                 div()
-                    .h(px(26.0))
-                    .px(px(12.0))
+                    .h(px(30.0))
+                    .px(px(14.0))
                     .rounded_full()
                     .flex()
                     .items_center()
@@ -540,8 +541,8 @@ impl Render for BarView {
             icons::BATTERY
         };
         let mut status = div()
-            .h(px(26.0))
-            .px(px(8.0))
+            .h(px(30.0))
+            .px(px(12.0))
             .rounded_full()
             .flex()
             .items_center()
@@ -590,8 +591,8 @@ impl Render for BarView {
                     .child(icon(theme, battery_glyph, 16.0))
                     .child(
                         div()
-                            .text_size(px(theme.typography.caption))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_size(px(theme.typography.body))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(format!("{battery}%")),
                     ),
             );
@@ -640,6 +641,7 @@ impl Render for BarView {
             .pr(px(frame::THICKNESS))
             .bg(color(theme.bar))
             .font_family(theme.typography.sans)
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(color(theme.ink))
             .child(center)
             .child(left)
@@ -1387,6 +1389,9 @@ impl Render for SheetHostView {
                     .left_0()
                     .top(px(content_top))
                     .w(px(target_w))
+                    // Medium is the base weight for every sheet: regular Inter
+                    // reads thin on the dark surfaces.
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .opacity(reveal * reveal)
                     .child(content)
                     .child(probe),
@@ -1512,7 +1517,12 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         div()
                             .text_size(px(theme.typography.body + 1.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(color(if active { theme.on_accent } else { theme.ink }))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(color(if active {
+                                theme.on_accent_container
+                            } else {
+                                theme.ink
+                            }))
                             .truncate()
                             .child(item.title().to_owned()),
                     )
@@ -1520,7 +1530,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         div()
                             .text_size(px(theme.typography.caption))
                             .text_color(if active {
-                                color(RgbaHex::rgb(0xffffff).with_alpha(0xc0))
+                                fade(theme.on_accent_container, 0.75)
                             } else {
                                 color(theme.ink_faint)
                             })
@@ -1529,12 +1539,13 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                     ),
             );
         row = if active {
-            row.bg(color(theme.accent))
-                .child(div().text_color(color(theme.on_accent)).child(icon(
-                    theme,
-                    icons::ENTER,
-                    14.0,
-                )))
+            // Tonal highlight, not the solid accent: a full mint bar shouted
+            // and its text was hard to read.
+            row.bg(color(theme.accent_tint)).child(
+                div()
+                    .text_color(color(theme.accent))
+                    .child(icon(theme, icons::ENTER, 14.0)),
+            )
         } else {
             row.hover(|s| s.bg(color(theme.control)))
         };

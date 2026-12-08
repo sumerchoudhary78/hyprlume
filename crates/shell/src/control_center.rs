@@ -165,8 +165,8 @@ fn connectivity_module(model: &Entity<ShellModel>, cx: &App) -> gpui::Div {
         ))
 }
 
-/// Small square tile: round icon over a label, the whole tile clickable.
-fn small_tile(
+/// Small tile: round icon beside a label, the whole tile clickable.
+pub fn small_tile(
     theme: &CalderaTheme,
     glyph: &'static str,
     title: &'static str,

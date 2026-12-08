@@ -22,7 +22,6 @@ use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
     liquid_glass_drawer, luminous_slider, progress_bar, section_divider, segmented_glass_tabs,
-    spherical_glass_toggle,
 };
 use hyprlume_ui::icons;
 use hyprlume_ui::theme::RgbaHex;
@@ -1903,14 +1902,16 @@ fn dashboard_clock_tile(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
         .gap(px(5.0))
         .child(
             div()
-                .font_family(theme.typography.mono)
-                .text_size(px(theme.typography.headline * 1.4))
+                .text_size(px(theme.typography.headline * 2.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .line_height(px(theme.typography.headline * 2.2))
                 .text_color(color(theme.ink))
                 .child(time),
         )
         .child(
             div()
-                .text_size(px(theme.typography.caption))
+                .text_size(px(theme.typography.label))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(color(theme.ink_dim))
                 .child(date),
         )
@@ -1956,11 +1957,11 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
         .or_else(|| crate::live::build_month_calendar(2026, 12, Some(7)));
 
     let card = frosted_panel(&theme)
-        .w(px(300.0))
-        .p(px(9.0))
+        .w(px(320.0))
+        .p(px(12.0))
         .flex()
         .flex_col()
-        .gap(px(4.0));
+        .gap(px(6.0));
 
     let Some(calendar) = calendar else {
         return card.child(micro_label(&theme, "Calendar unavailable"));
@@ -1988,7 +1989,7 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
             let is_today = day.is_some() && day == calendar.today;
             let mut cell_div = div()
                 .flex_1()
-                .h(px(18.0))
+                .h(px(26.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2001,15 +2002,25 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
                 } else {
                     theme.ink_faint
                 }));
+            let label = day.map(|d| d.to_string()).unwrap_or_default();
             if is_today {
-                cell_div = cell_div
-                    .rounded_full()
-                    .bg(color(theme.accent_tint))
-                    .border_1()
-                    .border_color(color(theme.accent))
-                    .shadow_md();
+                // A true circle, centered in the flexible cell.
+                cell_div = cell_div.child(
+                    div()
+                        .size(px(24.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(color(theme.accent))
+                        .text_color(color(theme.on_accent))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(label),
+                );
+            } else {
+                cell_div = cell_div.child(label);
             }
-            row = row.child(cell_div.child(day.map(|d| d.to_string()).unwrap_or_default()));
+            row = row.child(cell_div);
         }
         weeks = weeks.child(row);
     }
@@ -2227,45 +2238,66 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
     let power_on = matches!(state.active_sheet, Some(ActiveSheet::Power))
         || state.overlays.power.pending_confirm.is_some();
 
+    let tile = |glyph: &'static str, title: &'static str, detail: &str, on: bool| {
+        crate::control_center::small_tile(&theme, glyph, title, detail.to_owned(), on).flex_1()
+    };
     let model_wifi = model.clone();
-    let wifi = spherical_glass_toggle(&theme, icons::WIFI, "Wi-Fi", wifi_on, theme.mint)
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            crate::controls::toggle_wifi(&model_wifi, cx)
-        });
-
     let model_bt = model.clone();
-    let bt = spherical_glass_toggle(&theme, icons::BLUETOOTH, "Bluetooth", bt_on, theme.accent)
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            crate::controls::toggle_bluetooth(&model_bt, cx)
-        });
-
     let model_focus = model.clone();
-    let focus = spherical_glass_toggle(&theme, icons::MOON, "Focus", focus_on, theme.amber)
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            crate::controls::toggle_focus(&model_focus, cx)
-        });
-
     let model_power = model.clone();
-    let power = spherical_glass_toggle(&theme, "⏻", "Power", power_on, theme.accent).on_mouse_down(
-        MouseButton::Left,
-        move |_, _, cx| {
-            model_power.update(cx, |m, cx| {
-                m.state.open_sheet(ActiveSheet::Power);
-                cx.notify();
-            });
-            ShellModel::sync_sheet_window(&model_power, cx);
-        },
-    );
 
     div()
         .flex()
-        .items_center()
-        .justify_between()
-        .px(px(8.0))
-        .child(wifi)
-        .child(bt)
-        .child(focus)
-        .child(power)
+        .gap(px(10.0))
+        .child(
+            tile(
+                if wifi_on {
+                    icons::WIFI
+                } else {
+                    icons::WIFI_OFF
+                },
+                "Wi-Fi",
+                if wifi_on { "On" } else { "Off" },
+                wifi_on,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                crate::controls::toggle_wifi(&model_wifi, cx)
+            }),
+        )
+        .child(
+            tile(
+                icons::BLUETOOTH,
+                "Bluetooth",
+                if bt_on { "On" } else { "Off" },
+                bt_on,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                crate::controls::toggle_bluetooth(&model_bt, cx)
+            }),
+        )
+        .child(
+            tile(
+                icons::MOON,
+                "Focus",
+                if focus_on { "On" } else { "Off" },
+                focus_on,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                crate::controls::toggle_focus(&model_focus, cx)
+            }),
+        )
+        .child(
+            tile(icons::POWER, "Power", "Lock, sleep…", power_on).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_power.update(cx, |m, cx| {
+                        m.state.open_sheet(ActiveSheet::Power);
+                        cx.notify();
+                    });
+                    ShellModel::sync_sheet_window(&model_power, cx);
+                },
+            ),
+        )
 }
 
 /// Volume and brightness pill sliders.
@@ -2297,10 +2329,19 @@ fn render_dashboard_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
                 .flex()
                 .gap(px(12.0))
                 .w_full()
-                .child(dashboard_clock_tile(model, cx))
+                .child(
+                    // Clock on top, Now Playing filling the space beside the calendar.
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(dashboard_clock_tile(model, cx))
+                        .child(now_playing_card(model, cx, false)),
+                )
                 .child(dashboard_calendar_card(model, cx)),
         )
-        .child(now_playing_card(model, cx, false))
         .child(dashboard_toggles(model, cx))
         .child(dashboard_sliders(model, cx))
 }
