@@ -481,8 +481,10 @@ mod bar_tests {
         assert!(!night.is_night_at(12 * 60));
         assert!(!night.is_night_at(19 * 60 + 59));
 
-        let mut bad = NightLight::default();
-        bad.sunset = "8pm".into();
+        let mut bad = NightLight {
+            sunset: "8pm".into(),
+            ..NightLight::default()
+        };
         assert!(bad.validate().is_err());
         bad.sunset = "24:00".into();
         assert!(bad.validate().is_err());
