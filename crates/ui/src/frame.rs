@@ -22,6 +22,9 @@ pub enum DrawerEdge {
     /// In the top-right corner, touching the bar and the right edge: shoulders
     /// left of its top and below its right side.
     TopRight,
+    /// In the top-left corner, touching the bar and the left edge: shoulders
+    /// right of its top and below its left side (mirror of `TopRight`).
+    TopLeft,
     /// Above the bottom edge, centered: shoulders at its bottom corners.
     Bottom,
 }
@@ -31,7 +34,7 @@ impl DrawerEdge {
     pub fn shoulder_extent(self, radius: f32) -> (f32, f32) {
         match self {
             DrawerEdge::Top | DrawerEdge::Bottom => (radius * 2.0, 0.0),
-            DrawerEdge::TopRight => (radius, radius),
+            DrawerEdge::TopRight | DrawerEdge::TopLeft => (radius, radius),
         }
     }
 
@@ -43,6 +46,7 @@ impl DrawerEdge {
         match self {
             DrawerEdge::Top => ((ww - pw) / 2.0, 0.0, pw, ph),
             DrawerEdge::TopRight => (ww - pw, 0.0, pw, ph),
+            DrawerEdge::TopLeft => (0.0, 0.0, pw, ph),
             DrawerEdge::Bottom => ((ww - pw) / 2.0, wh - ph, pw, ph),
         }
     }
@@ -129,6 +133,17 @@ pub fn drawer_path(
             pen.arc(r, false, x0 - r, 0.0); // shoulder into the bar
             pen
         }
+        DrawerEdge::TopLeft => {
+            let mut pen = Pen::new(o, x1 + r, 0.0);
+            pen.line(x0, 0.0);
+            pen.line(x0, h + r);
+            pen.arc(r, true, x0 + r, h); // shoulder into the left edge
+            pen.line(x1 - r, h);
+            pen.arc(r, false, x1, h - r); // bottom-right corner
+            pen.line(x1, r);
+            pen.arc(r, true, x1 + r, 0.0); // shoulder into the bar
+            pen
+        }
         DrawerEdge::Bottom => {
             let y0 = wh - h;
             let mut pen = Pen::new(o, x0 - r, wh);
@@ -201,10 +216,31 @@ mod tests {
             DrawerEdge::TopRight.panel_rect((420.0, 320.0), (400.0, 300.0)),
             (20.0, 0.0, 400.0, 300.0)
         );
+        assert_eq!(DrawerEdge::TopLeft.shoulder_extent(20.0), (20.0, 20.0));
+        assert_eq!(
+            DrawerEdge::TopLeft.panel_rect((420.0, 320.0), (400.0, 300.0)),
+            (0.0, 0.0, 400.0, 300.0)
+        );
         assert_eq!(
             DrawerEdge::Bottom.panel_rect((440.0, 300.0), (400.0, 120.0)),
             (20.0, 180.0, 400.0, 120.0)
         );
+    }
+
+    #[test]
+    fn drawer_path_builds_for_every_edge() {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(440.0), px(320.0)));
+        for edge in [
+            DrawerEdge::Top,
+            DrawerEdge::TopRight,
+            DrawerEdge::TopLeft,
+            DrawerEdge::Bottom,
+        ] {
+            assert!(
+                drawer_path(bounds, edge, 400.0, 300.0, SHOULDER).is_some(),
+                "{edge:?}"
+            );
+        }
     }
 
     #[test]

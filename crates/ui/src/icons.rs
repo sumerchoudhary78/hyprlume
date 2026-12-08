@@ -42,6 +42,15 @@ pub const RESTART: &str = "\u{e148}";
 pub const CLIPBOARD: &str = "\u{e085}";
 pub const CAMERA: &str = "\u{e064}";
 pub const APP_WINDOW: &str = "\u{e426}";
+pub const FULLSCREEN: &str = "\u{e534}";
+/// Lucide `picture-in-picture-2`: a small window floating over content.
+pub const FLOAT: &str = "\u{e3af}";
+/// Lucide `columns-2`.
+pub const COLUMNS: &str = "\u{e098}";
+/// Lucide `align-center-horizontal`.
+pub const ALIGN_CENTER_HORIZONTAL: &str = "\u{e26c}";
+/// Lucide `arrow-right-to-line`.
+pub const ARROW_RIGHT_TO_LINE: &str = "\u{e459}";
 pub const LAYERS: &str = "\u{e529}";
 pub const SPARKLES: &str = "\u{e412}";
 pub const MUSIC: &str = "\u{e122}";

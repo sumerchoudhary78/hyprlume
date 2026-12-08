@@ -56,6 +56,8 @@ enum SheetEdge {
     /// Under the status cluster, like Control Center: quick settings, its
     /// sub-pages and notifications.
     TopRight,
+    /// Under the app-name pill at the left of the bar: the window menu.
+    TopLeft,
     /// Legacy `atlas` target; it opens niri's overview and never draws.
     Bottom,
 }
@@ -66,6 +68,7 @@ fn sheet_edge(sheet: ActiveSheet) -> SheetEdge {
     match sheet {
         ActiveSheet::Atlas => SheetEdge::Bottom,
         ActiveSheet::Dashboard(_) | ActiveSheet::Launcher(_) => SheetEdge::Top,
+        ActiveSheet::WindowMenu => SheetEdge::TopLeft,
         _ => SheetEdge::TopRight,
     }
 }
@@ -75,7 +78,7 @@ fn sheet_edge(sheet: ActiveSheet) -> SheetEdge {
 fn sheet_namespace(sheet: ActiveSheet) -> &'static str {
     match sheet_edge(sheet) {
         SheetEdge::Top => LayerNamespaces::DRAWER_TOP,
-        SheetEdge::TopRight => LayerNamespaces::SHEET,
+        SheetEdge::TopRight | SheetEdge::TopLeft => LayerNamespaces::SHEET,
         SheetEdge::Bottom => LayerNamespaces::DRAWER_BOTTOM,
     }
 }
@@ -98,6 +101,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
         ActiveSheet::Tools => gpui::size(px(480.0), px(492.0)),
         ActiveSheet::Tray => gpui::size(px(424.0), px(258.0)),
         ActiveSheet::Settings => gpui::size(px(480.0), px(356.0)),
+        ActiveSheet::WindowMenu => gpui::size(px(gpui_overlays::WINDOW_MENU_WIDTH), px(420.0)),
     }
 }
 
@@ -445,12 +449,17 @@ impl Render for BarView {
                     .text_size(px(theme.typography.body))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(color(theme.ink))
+                    .bg(color(if sheet == Some(ActiveSheet::WindowMenu) {
+                        theme.control_hover
+                    } else {
+                        RgbaHex::new(0)
+                    }))
                     .cursor_pointer()
                     .hover(|s| s.bg(color(theme.control)))
-                    // Click the app name to switch between open windows.
+                    // Click the app name for the focused window's menu.
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         model_windows.update(cx, |m, cx| {
-                            m.state.toggle_launcher(LauncherMode::Windows);
+                            m.state.toggle_sheet(ActiveSheet::WindowMenu);
                             cx.notify();
                         });
                         ShellModel::sync_sheet_window(&model_windows, cx);
@@ -1065,6 +1074,7 @@ fn drawer_edge(sheet: ActiveSheet) -> DrawerEdge {
     match sheet_edge(sheet) {
         SheetEdge::Top => DrawerEdge::Top,
         SheetEdge::TopRight => DrawerEdge::TopRight,
+        SheetEdge::TopLeft => DrawerEdge::TopLeft,
         SheetEdge::Bottom => DrawerEdge::Bottom,
     }
 }
@@ -1332,6 +1342,7 @@ impl Render for SheetHostView {
             ActiveSheet::Tools => gpui_overlays::render_tools(&self.model, cx),
             ActiveSheet::Tray => gpui_overlays::render_tray(&self.model, cx),
             ActiveSheet::Settings => gpui_overlays::render_settings(&self.model, cx),
+            ActiveSheet::WindowMenu => gpui_overlays::render_window_menu(&self.model, cx),
         };
 
         let measured = self.natural.clone();
@@ -1373,7 +1384,7 @@ impl Render for SheetHostView {
             1.0
         };
         let content_top = match edge {
-            DrawerEdge::Top | DrawerEdge::TopRight => h - content_h,
+            DrawerEdge::Top | DrawerEdge::TopRight | DrawerEdge::TopLeft => h - content_h,
             DrawerEdge::Bottom => 0.0,
         };
         let clip = div()
@@ -1722,6 +1733,9 @@ fn overlay_window_options(
                         SheetEdge::TopRight => {
                             gpui::layer_shell::Anchor::TOP | gpui::layer_shell::Anchor::RIGHT
                         }
+                        SheetEdge::TopLeft => {
+                            gpui::layer_shell::Anchor::TOP | gpui::layer_shell::Anchor::LEFT
+                        }
                         SheetEdge::Bottom => gpui::layer_shell::Anchor::BOTTOM,
                     },
                     // Flush against the bar and the frame edges, so the
@@ -1729,6 +1743,7 @@ fn overlay_window_options(
                     margin: Some(match edge {
                         SheetEdge::Top => (px(0.0), px(0.0), px(0.0), px(0.0)),
                         SheetEdge::TopRight => (px(0.0), px(frame::THICKNESS), px(0.0), px(0.0)),
+                        SheetEdge::TopLeft => (px(0.0), px(0.0), px(0.0), px(frame::THICKNESS)),
                         SheetEdge::Bottom => (px(0.0), px(0.0), px(frame::THICKNESS), px(0.0)),
                     }),
                     keyboard_interactivity: if exclusive_keyboard {
@@ -1910,7 +1925,7 @@ fn launch_app_by_id(model: &Entity<ShellModel>, id: &str, cx: &App) {
     }
 }
 
-fn send_compositor_action(action: CompAction) {
+pub(crate) fn send_compositor_action(action: CompAction) {
     tokio::spawn(async move {
         if let Ok(client) = CompClient::from_env() {
             if let Err(err) = client.send(&CompRequest::Action(action)).await {
@@ -2325,6 +2340,15 @@ mod tests {
             SheetEdge::Top
         );
         assert_eq!(sheet_edge(ActiveSheet::QuickSettings), SheetEdge::TopRight);
+        assert_eq!(sheet_edge(ActiveSheet::WindowMenu), SheetEdge::TopLeft);
+        assert_eq!(
+            drawer_edge(ActiveSheet::WindowMenu),
+            hyprlume_ui::frame::DrawerEdge::TopLeft
+        );
+        assert_eq!(
+            sheet_namespace(ActiveSheet::WindowMenu),
+            LayerNamespaces::SHEET
+        );
         assert_eq!(sheet_edge(ActiveSheet::Connections), SheetEdge::TopRight);
         assert_eq!(sheet_edge(ActiveSheet::Notifications), SheetEdge::TopRight);
         assert_eq!(sheet_edge(ActiveSheet::Atlas), SheetEdge::Bottom);
