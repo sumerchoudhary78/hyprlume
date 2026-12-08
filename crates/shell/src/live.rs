@@ -155,7 +155,7 @@ pub fn parse_nmcli_radio_wifi(stdout: &str) -> Option<bool> {
 ///
 /// `nmcli -t` escapes colons and backslashes in values (SSIDs such as `5G:Home`),
 /// so a plain `splitn` would shift every following field.
-fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
+pub(crate) fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
     let mut fields = Vec::with_capacity(max_fields);
     let mut current = String::new();
     let mut chars = line.chars();

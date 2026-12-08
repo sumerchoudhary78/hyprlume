@@ -9,7 +9,9 @@
 
 #![allow(dead_code)]
 
-use crate::overlays::{BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem};
+use crate::overlays::{
+    BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem, VpnConnectionItem,
+};
 use hyprlume_services::audio::{parse_wpctl_volume, AppStream, AudioDevice, MediaPlayer};
 use hyprlume_services::config::{Accent, AppColor, Config, NightLight};
 use serde::Deserialize;
@@ -409,6 +411,66 @@ pub fn connect_wifi(ssid: &str) -> Result<(), String> {
     } else {
         format!("Could not connect to {ssid}: {text}")
     })
+}
+
+/// Connection types NetworkManager reports for VPNs (`nmcli -f TYPE`).
+fn is_vpn_type(kind: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    kind.contains("vpn") || kind.contains("wireguard") || kind.contains("openvpn")
+}
+
+/// Parse `nmcli -t -f NAME,TYPE,ACTIVE connection show`, keeping only VPNs.
+/// Escaped colons in names (`Home\:VPN`) stay intact via the shared splitter.
+fn parse_nmcli_vpn(stdout: &str) -> Vec<VpnConnectionItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut vpns = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = crate::live::split_nmcli_fields(trimmed, 3);
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim();
+        let kind = parts[1].trim();
+        if name.is_empty() || !is_vpn_type(kind) || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        vpns.push(VpnConnectionItem {
+            name: name.to_owned(),
+            kind: kind.to_ascii_lowercase(),
+            active: parts[2].trim() == "yes",
+        });
+    }
+    vpns.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    vpns
+}
+
+pub fn read_vpn_connections() -> Vec<VpnConnectionItem> {
+    let Ok(output) = run(
+        "nmcli",
+        &["-t", "-f", "NAME,TYPE,ACTIVE", "connection", "show"],
+        None,
+        QUICK_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    parse_nmcli_vpn(&output.stdout)
+}
+
+pub fn set_vpn_connection(name: &str, active: bool) -> Result<(), String> {
+    let output = run(
+        "nmcli",
+        &["connection", if active { "up" } else { "down" }, name],
+        None,
+        ACTION_TIMEOUT,
+    )?;
+    ensure_command(&output, "nmcli connection")
 }
 
 // ---------------------------------------------------------------------------
@@ -1453,6 +1515,30 @@ Device A4:83:E7:20:11:09 (public)
         assert_eq!(bluetooth_kind("computer"), "Computer");
         assert_eq!(bluetooth_kind("printer"), "Other");
         assert_eq!(bluetooth_kind(""), "Other");
+    }
+
+    #[test]
+    fn parses_nmcli_vpn_connections_and_skips_plain_networks() {
+        let raw = "\
+Caldera VPN:wireguard:yes
+Office:openvpn:no
+Wired connection 1:802-3-ethernet:yes
+Home\\:VPN:vpn:no
+caldera vpn:wireguard:no
+Home wifi:802-11-wireless:yes
+";
+        let vpns = parse_nmcli_vpn(raw);
+        // Active first; ethernet/wifi skipped; duplicate name (any case) dropped.
+        assert_eq!(vpns.len(), 3);
+        assert_eq!(vpns[0].name, "Caldera VPN");
+        assert!(vpns[0].active);
+        assert_eq!(vpns[0].kind, "wireguard");
+        assert!(vpns.iter().any(|v| v.name == "Home:VPN" && !v.active));
+        assert!(vpns.iter().any(|v| v.name == "Office"));
+        assert!(is_vpn_type("WireGuard"));
+        assert!(!is_vpn_type("802-3-ethernet"));
+        assert!(parse_nmcli_vpn("").is_empty());
+        assert!(parse_nmcli_vpn("garbage line").is_empty());
     }
 
     #[test]

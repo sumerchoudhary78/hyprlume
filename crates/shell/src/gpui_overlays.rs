@@ -571,6 +571,7 @@ pub fn render_connections(
     let bt_on = conn.bluetooth_enabled;
     let networks = conn.networks.clone();
     let bt_devices = conn.bluetooth_devices.clone();
+    let vpn_connections = conn.vpn_connections.clone();
 
     let model_wifi = model.clone();
     let model_bt = model.clone();
@@ -784,7 +785,7 @@ pub fn render_connections(
         );
     }
 
-    glass_surface(theme)
+    let mut sheet = glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
@@ -954,7 +955,143 @@ pub fn render_connections(
                         .child("BLUETOOTH DEVICES"),
                 )
                 .child(bt_list),
-        )
+        );
+
+    // VPN (#28): only when NetworkManager has VPN connections configured.
+    if !vpn_connections.is_empty() {
+        let mut vpn_list = div().flex().flex_col().gap(px(6.0)).w_full();
+        for vpn in vpn_connections {
+            let name = vpn.name.clone();
+            let model_vpn = model.clone();
+            vpn_list = vpn_list.child(
+                caldera_card(theme, vpn.active)
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let demo = model_vpn.read(cx).state.demo;
+                        if demo {
+                            let active = model_vpn.update(cx, |m, cx| {
+                                let active = m
+                                    .state
+                                    .overlays
+                                    .connections
+                                    .toggle_vpn(&name)
+                                    .unwrap_or(false);
+                                cx.notify();
+                                active
+                            });
+                            ShellModel::show_osd(
+                                &model_vpn,
+                                OsdFeedback::show(
+                                    "VPN",
+                                    format!(
+                                        "{} {}",
+                                        name,
+                                        if active { "connected" } else { "disconnected" }
+                                    ),
+                                    "wifi",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let connect = !model_vpn
+                            .read(cx)
+                            .state
+                            .overlays
+                            .connections
+                            .vpn_connections
+                            .iter()
+                            .find(|v| v.name == name)
+                            .map(|v| v.active)
+                            .unwrap_or(false);
+                        let target_name = name.clone();
+                        let label = name.clone();
+                        spawn_backend(
+                            model_vpn.clone(),
+                            cx,
+                            move || {
+                                let result =
+                                    crate::backends::set_vpn_connection(&target_name, connect);
+                                let vpns = crate::backends::read_vpn_connections();
+                                (result, vpns)
+                            },
+                            move |m, (result, vpns)| match result {
+                                Ok(()) => {
+                                    if vpns.is_empty() {
+                                        let _ = m.state.overlays.connections.toggle_vpn(&label);
+                                    } else {
+                                        m.state.overlays.connections.apply_vpn_connections(vpns);
+                                    }
+                                    Some(OsdFeedback::show(
+                                        "VPN",
+                                        format!(
+                                            "{} {}",
+                                            label,
+                                            if connect { "connected" } else { "disconnected" }
+                                        ),
+                                        "wifi",
+                                        None,
+                                    ))
+                                }
+                                Err(error) => {
+                                    Some(OsdFeedback::show("VPN failed", error, "wifi", None))
+                                }
+                            },
+                        );
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(div().text_size(px(theme.typography.body)).child(vpn.name))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typography.micro))
+                                    .text_color(color(theme.ink_faint))
+                                    .child(vpn.kind),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.typography.mono)
+                            .text_size(px(theme.typography.caption))
+                            .text_color(color(if vpn.active {
+                                theme.accent
+                            } else {
+                                theme.ink_dim
+                            }))
+                            .child(if vpn.active {
+                                "Connected"
+                            } else {
+                                "Disconnected"
+                            }),
+                    ),
+            );
+        }
+        sheet = sheet.child(section_divider(theme)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("VPN"),
+                )
+                .child(vpn_list),
+        );
+    }
+
+    sheet
 }
 
 /// Notifications centre overlay with dismiss, Clear All, and DND toggle.

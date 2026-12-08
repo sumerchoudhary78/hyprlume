@@ -14,7 +14,7 @@ use crate::state::ShellState;
 use hyprlume_services::audio::{AppStream, AudioDevice, MediaPlayer};
 
 use crate::backends::BluetoothSnapshot;
-use crate::overlays::{RemovableDriveItem, WifiNetworkItem};
+use crate::overlays::{RemovableDriveItem, VpnConnectionItem, WifiNetworkItem};
 
 /// How often the worker re-polls the system when nobody asks for a refresh.
 pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(15);
@@ -47,6 +47,8 @@ pub struct LiveTelemetrySnapshot {
     pub calendar: Option<crate::live::MonthCalendar>,
     /// Local minutes since midnight, for the Night Light schedule detail.
     pub local_minutes: Option<u16>,
+    /// NetworkManager VPN connections for the Connections sheet.
+    pub vpn_connections: Vec<VpnConnectionItem>,
 }
 
 /// Requests the UI can send to the telemetry worker.
@@ -145,6 +147,7 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         load_1m: crate::live::read_proc_loadavg(),
         calendar: Some(crate::live::current_month_calendar()),
         local_minutes: Some(crate::live::local_minutes_now()),
+        vpn_connections: crate::backends::read_vpn_connections(),
     }
 }
 
@@ -200,6 +203,10 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
 
     state.overlays.connections.bluetooth_enabled = snapshot.bluetooth.powered;
     state.overlays.connections.bluetooth_devices = snapshot.bluetooth.devices;
+    state
+        .overlays
+        .connections
+        .apply_vpn_connections(snapshot.vpn_connections);
 
     // `wpctl` may be missing or PipeWire may be restarting: an empty poll must
     // not erase the outputs the UI is already showing.
@@ -305,6 +312,11 @@ mod tests {
             load_1m: Some("0.42".into()),
             calendar: Some(crate::live::build_month_calendar(2026, 12, Some(7)).unwrap()),
             local_minutes: Some(22 * 60 + 5),
+            vpn_connections: vec![VpnConnectionItem {
+                name: "Caldera VPN".into(),
+                kind: "wireguard".into(),
+                active: true,
+            }],
         }
     }
 
@@ -368,6 +380,10 @@ mod tests {
             (2026, 12, Some(7))
         );
         assert_eq!(state.local_minutes, 22 * 60 + 5);
+        assert_eq!(
+            state.overlays.connections.active_vpn_name(),
+            Some("Caldera VPN")
+        );
     }
 
     #[test]

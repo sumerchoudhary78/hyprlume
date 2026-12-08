@@ -157,12 +157,22 @@ pub struct BluetoothDeviceItem {
     pub battery: Option<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnConnectionItem {
+    pub name: String,
+    /// NetworkManager connection type (`wireguard`, `openvpn`, `vpn`, …).
+    pub kind: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionsOverlayState {
     pub wifi_enabled: bool,
     pub bluetooth_enabled: bool,
     pub networks: Vec<WifiNetworkItem>,
     pub bluetooth_devices: Vec<BluetoothDeviceItem>,
+    /// NetworkManager VPN connections (`nmcli connection show`).
+    pub vpn_connections: Vec<VpnConnectionItem>,
 }
 
 impl Default for ConnectionsOverlayState {
@@ -172,6 +182,7 @@ impl Default for ConnectionsOverlayState {
             bluetooth_enabled: true,
             networks: Vec::new(),
             bluetooth_devices: Vec::new(),
+            vpn_connections: Vec::new(),
         }
     }
 }
@@ -222,6 +233,18 @@ impl ConnectionsOverlayState {
                     kind: "Pointer".into(),
                     connected: false,
                     battery: Some(61),
+                },
+            ],
+            vpn_connections: vec![
+                VpnConnectionItem {
+                    name: "Caldera VPN".into(),
+                    kind: "wireguard".into(),
+                    active: true,
+                },
+                VpnConnectionItem {
+                    name: "Office".into(),
+                    kind: "openvpn".into(),
+                    active: false,
                 },
             ],
         }
@@ -289,6 +312,25 @@ impl ConnectionsOverlayState {
             },
             None => "On".into(),
         }
+    }
+
+    /// Replace the VPN list from a fresh `nmcli` scan (authoritative, like Wi-Fi).
+    pub fn apply_vpn_connections(&mut self, vpn_connections: Vec<VpnConnectionItem>) {
+        self.vpn_connections = vpn_connections;
+    }
+
+    pub fn active_vpn_name(&self) -> Option<&str> {
+        self.vpn_connections
+            .iter()
+            .find(|vpn| vpn.active)
+            .map(|vpn| vpn.name.as_str())
+    }
+
+    /// Flip one VPN connection optimistically; returns its new active state.
+    pub fn toggle_vpn(&mut self, name: &str) -> Option<bool> {
+        let vpn = self.vpn_connections.iter_mut().find(|v| v.name == name)?;
+        vpn.active = !vpn.active;
+        Some(vpn.active)
     }
 
     pub fn toggle_bluetooth_device(&mut self, address: &str) -> Option<bool> {
@@ -763,6 +805,29 @@ mod tests {
             device.connected = false;
         }
         assert_eq!(conn.connected_bluetooth_summary(), "On");
+    }
+
+    #[test]
+    fn vpn_connections_toggle_and_replace_like_wifi() {
+        let mut conn = ConnectionsOverlayState::sample();
+        assert_eq!(conn.active_vpn_name(), Some("Caldera VPN"));
+        assert_eq!(conn.toggle_vpn("Office"), Some(true));
+        assert_eq!(conn.toggle_vpn("Caldera VPN"), Some(false));
+        assert_eq!(conn.active_vpn_name(), Some("Office"));
+        assert_eq!(conn.toggle_vpn("missing"), None);
+
+        conn.apply_vpn_connections(vec![VpnConnectionItem {
+            name: "Home".into(),
+            kind: "wireguard".into(),
+            active: false,
+        }]);
+        assert_eq!(conn.vpn_connections.len(), 1);
+        assert_eq!(conn.active_vpn_name(), None);
+        conn.apply_vpn_connections(Vec::new());
+        assert!(
+            conn.vpn_connections.is_empty(),
+            "empty scan clears stale VPNs"
+        );
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
             DashboardTab::System => gpui::size(px(760.0), px(540.0)),
         },
         ActiveSheet::Sound => gpui::size(px(464.0), px(640.0)),
-        ActiveSheet::Connections => gpui::size(px(480.0), px(528.0)),
+        ActiveSheet::Connections => gpui::size(px(480.0), px(610.0)),
         ActiveSheet::Notifications => gpui::size(px(448.0), px(352.0)),
         ActiveSheet::Power => gpui::size(px(448.0), px(316.0)),
         ActiveSheet::Tools => gpui::size(px(480.0), px(492.0)),
