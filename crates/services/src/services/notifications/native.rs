@@ -82,7 +82,8 @@ impl Interface {
         };
         let image_path = hints
             .get("image-path")
-            .and_then(|value| String::try_from(value).ok());
+            .and_then(|value| <&str>::try_from(value).ok())
+            .map(str::to_owned);
         let image_data = hints.get("image-data").and_then(|value| {
             let (width, height, rowstride, has_alpha, bits_per_sample, channels, data): (
                 i32,
@@ -92,7 +93,10 @@ impl Interface {
                 i32,
                 i32,
                 Vec<u8>,
-            ) = <(i32, i32, i32, bool, i32, i32, Vec<u8>)>::try_from(value.clone()).ok()?;
+            ) = <(i32, i32, i32, bool, i32, i32, Vec<u8>)>::try_from(zbus::zvariant::Value::from(
+                value.try_clone().ok()?,
+            ))
+            .ok()?;
             Some(RawImage {
                 width,
                 height,
