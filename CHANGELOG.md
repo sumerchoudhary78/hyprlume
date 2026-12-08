@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.6.0 — 2026-12-09
+
+- macOS-style touchpad (hyprlume-comp v2.6.0): workspaces sit side by side;
+  three-finger swipe left/right switches workspace, up/down opens the
+  overview, four-finger pinch in opens the launcher. Two-finger right click,
+  tap-drag and adaptive acceleration are on by default.
+- Control Center replaces Quick Settings: Wi-Fi/Bluetooth module, Focus and
+  Capture tiles, draggable brightness and volume pills, now playing, battery
+  and session footer.
+- Launcher ranks apps by how often and how recently you open them, and
+  matches word starts and initials (`code`, `vsc`).
+- The bar shows the focused app's name; clicking it opens the window switcher.
+- Sharper, higher-contrast look: neutral graphite surfaces, larger type and
+  icons, a taller bar, accent-filled sliders, a tidier Dashboard.
+- Fixed zombie processes left by volume, brightness and media controls and by
+  apps launched from the shell.
+- Shell restarts show the bar in ~110 ms instead of ~500 ms.
+
 ## 2.5.0 — 2026-12-08
 
 - New look: the Liquid Glass/Graphite style is replaced by an opaque screen
