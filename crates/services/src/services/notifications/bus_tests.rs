@@ -90,7 +90,16 @@ async fn native_methods_emit_owner_bound_action_and_close_signals() {
     .await
     .unwrap();
     let capabilities: Vec<String> = proxy.call("GetCapabilities", &()).await.unwrap();
-    assert_eq!(capabilities, ["actions", "body"]);
+    assert_eq!(
+        capabilities,
+        [
+            "actions",
+            "body",
+            "body-markup",
+            "icon-static",
+            "image-data"
+        ]
+    );
     let information: (String, String, String, String) =
         proxy.call("GetServerInformation", &()).await.unwrap();
     assert_eq!(information.0, "Hyprlume");

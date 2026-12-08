@@ -9,6 +9,14 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct DesktopPreferences {
     pub wallpaper: String,
+    /// Extra folders the wallpaper picker scans (absolute paths). Empty
+    /// means the built-in defaults (`~/Pictures/Wallpapers`, …).
+    pub wallpaper_folders: Vec<String>,
+    /// Minutes between automatic wallpaper rotations; 0 disables rotation.
+    pub wallpaper_rotation_minutes: u32,
+    /// Export the wallpaper-derived palette to GTK, foot and kitty theme
+    /// files Hyprlume owns (opt-in; regenerated on wallpaper change).
+    pub export_app_theme: bool,
     pub gtk_theme: String,
     pub qt_style: QtStyle,
     pub locale: String,
@@ -16,6 +24,10 @@ pub struct DesktopPreferences {
     pub clock_24h: bool,
     pub qt_scale: f32,
     pub accessibility_bus: bool,
+    /// Session restore (#56): remember open apps per workspace and reopen
+    /// them after login. Off by default.
+    #[serde(default)]
+    pub session_restore: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,6 +62,9 @@ impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             wallpaper: String::new(),
+            wallpaper_folders: Vec::new(),
+            wallpaper_rotation_minutes: 0,
+            export_app_theme: false,
             gtk_theme: String::new(),
             qt_style: QtStyle::System,
             locale: String::new(),
@@ -57,6 +72,7 @@ impl Default for DesktopPreferences {
             clock_24h: true,
             qt_scale: 1.0,
             accessibility_bus: false,
+            session_restore: false,
         }
     }
 }
@@ -76,6 +92,20 @@ impl DesktopPreferences {
                             "png" | "jpg" | "jpeg" | "webp"
                         ))),
             "Choose an absolute path to a PNG, JPEG or WebP wallpaper"
+        );
+        ensure!(
+            self.wallpaper_folders.len() <= 16
+                && self.wallpaper_folders.iter().all(|folder| {
+                    folder.len() <= 512
+                        && !folder.chars().any(char::is_control)
+                        && Path::new(folder).is_absolute()
+                }),
+            "Wallpaper folders must be at most 16 absolute paths"
+        );
+        ensure!(
+            self.wallpaper_rotation_minutes == 0
+                || (5..=1440).contains(&self.wallpaper_rotation_minutes),
+            "Wallpaper rotation must be 0 (off) or 5–1440 minutes"
         );
         ensure!(
             token(&self.locale, 80, b"_.-@"),
@@ -176,6 +206,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn session_restore_defaults_off_and_parses_when_set() {
+        let default: DesktopPreferences = toml::from_str("").unwrap();
+        assert!(!default.session_restore, "restore is opt-in");
+        let set: DesktopPreferences = toml::from_str("session_restore = true\n").unwrap();
+        assert!(set.session_restore);
+        assert!(toml::from_str::<DesktopPreferences>("session_restore = \"yes\"\n").is_err());
+    }
+
+    #[test]
     fn session_profile_accepts_installed_values_and_rejects_injected_assignments() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("UTC"), b"TZif").unwrap();
@@ -194,6 +233,27 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.timezone.clear();
         settings.gtk_theme = "Adwaita\nPATH=/tmp".into();
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn wallpaper_folders_and_rotation_are_validated() {
+        let mut settings = DesktopPreferences {
+            wallpaper_folders: vec!["/home/me/Pictures/Wallpapers".into()],
+            wallpaper_rotation_minutes: 60,
+            ..DesktopPreferences::default()
+        };
+        assert!(settings.validate().is_ok());
+        settings.wallpaper_folders = vec!["relative/path".into()];
+        assert!(settings.validate().is_err());
+        settings.wallpaper_folders = (0..17).map(|i| format!("/wallpapers/{i}")).collect();
+        assert!(settings.validate().is_err());
+        settings.wallpaper_folders.clear();
+        settings.wallpaper_rotation_minutes = 3;
+        assert!(settings.validate().is_err());
+        settings.wallpaper_rotation_minutes = 0;
+        assert!(settings.validate().is_ok());
+        settings.wallpaper_rotation_minutes = 1441;
         assert!(settings.validate().is_err());
     }
 }

@@ -39,6 +39,7 @@ pub enum SheetTarget {
     Tools,
     Tray,
     Settings,
+    Wallpaper,
 }
 
 impl SheetTarget {
@@ -59,6 +60,7 @@ impl SheetTarget {
             "tools" | "storage" => Some(Self::Tools),
             "tray" => Some(Self::Tray),
             "settings" => Some(Self::Settings),
+            "wallpaper" | "wallpapers" => Some(Self::Wallpaper),
             _ => None,
         }
     }
@@ -79,6 +81,7 @@ impl SheetTarget {
             Self::Tools => "tools",
             Self::Tray => "tray",
             Self::Settings => "settings",
+            Self::Wallpaper => "wallpaper",
         }
     }
 }
@@ -89,6 +92,8 @@ pub enum IpcCommand {
     Toggle(SheetTarget),
     Open(SheetTarget),
     Close,
+    /// Toggle the drop-down quick terminal (#7); not a sheet.
+    ToggleQuickTerminal,
 }
 
 impl IpcCommand {
@@ -104,7 +109,15 @@ impl IpcCommand {
             return words.next().is_none().then_some(Self::Close);
         }
 
-        let target = SheetTarget::parse(words.next()?)?;
+        let target_word = words.next()?;
+        if verb.eq_ignore_ascii_case("toggle")
+            && (target_word.eq_ignore_ascii_case("quick-terminal")
+                || target_word.eq_ignore_ascii_case("quick-term"))
+        {
+            return words.next().is_none().then_some(Self::ToggleQuickTerminal);
+        }
+
+        let target = SheetTarget::parse(target_word)?;
         if words.next().is_some() {
             return None;
         }
@@ -124,6 +137,7 @@ impl IpcCommand {
             Self::Toggle(target) => format!("toggle {}", target.name()),
             Self::Open(target) => format!("open {}", target.name()),
             Self::Close => "close".to_owned(),
+            Self::ToggleQuickTerminal => "toggle quick-terminal".to_owned(),
         }
     }
 }
@@ -283,6 +297,23 @@ mod tests {
         }
     }
 
+    /// Wait (bounded) for a dropped listener to stop answering probes.
+    ///
+    /// Closing a listener with unaccepted probe connections queued can take
+    /// a moment to tear down under load, during which `connect` still
+    /// succeeds; asserting immediately after `drop` flakes in full-suite runs.
+    fn wait_until_stale(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while probe(path) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener at {} still answers probes after drop",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn canonical_sheet_names_roundtrip() {
         for &target in ALL_TARGETS {
@@ -358,6 +389,19 @@ mod tests {
         );
         assert_eq!(IpcCommand::Close.render(), "close");
         assert_eq!(
+            IpcCommand::parse("toggle quick-terminal"),
+            Some(IpcCommand::ToggleQuickTerminal)
+        );
+        assert_eq!(
+            IpcCommand::parse("toggle quick-term"),
+            Some(IpcCommand::ToggleQuickTerminal)
+        );
+        assert_eq!(
+            IpcCommand::ToggleQuickTerminal.render(),
+            "toggle quick-terminal"
+        );
+        assert_eq!(IpcCommand::parse("open quick-terminal"), None);
+        assert_eq!(
             IpcCommand::Toggle(SheetTarget::QuickSettings).render(),
             "toggle quick-settings"
         );
@@ -392,9 +436,9 @@ mod tests {
         let listener = bind(socket.path()).expect("first bind");
         assert!(probe(socket.path()));
         drop(listener);
-        // The socket file survives its listener; it is stale now.
+        // The socket file survives its listener; it is stale once teardown settles.
         assert!(socket.path().exists());
-        assert!(!probe(socket.path()));
+        wait_until_stale(socket.path());
 
         let listener = bind(socket.path()).expect("rebind over stale socket");
         assert!(probe(socket.path()));
@@ -413,7 +457,8 @@ mod tests {
         assert!(probe(socket.path()));
 
         drop(listener);
-        // Once the owner is gone, recovery works again.
+        // Once the owner is gone (and teardown settles), recovery works again.
+        wait_until_stale(socket.path());
         let listener = bind(socket.path()).expect("rebind after owner exit");
         drop(listener);
     }

@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-comp-client"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-services"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "bluer",
@@ -2975,26 +2975,29 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-shell"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-util",
  "gpui-ce",
  "gpui_ce_platform",
  "hyprlume-comp-client",
  "hyprlume-services",
  "hyprlume-ui",
+ "image",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus 5.19.0",
 ]
 
 [[package]]
 name = "hyprlume-ui"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "gpui-ce",
  "hyprlume-services",

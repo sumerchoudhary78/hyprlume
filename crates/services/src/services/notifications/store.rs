@@ -1,11 +1,17 @@
 //! Bounded, memory-only notification lifecycle. No timers, I/O or UI code.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-use super::types::{Action, Incoming, Notice, Request, Signal, State};
+use super::markup;
+use super::types::{Action, ImageData, Incoming, Notice, RawImage, Request, Signal, State};
+use crate::config::Notifications as FocusConfig;
 use anyhow::{bail, Context, Result};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MAX_ITEMS: usize = 24;
 const MAX_POPUPS: usize = 3;
+/// Bounds for the `image-data` hint: thumbnails only, so a sender cannot
+/// bloat shell state with a full-frame buffer.
+const MAX_IMAGE_DIM: i32 = 256;
+const MAX_IMAGE_PIXELS: u32 = 65_536;
 
 struct Record {
     notice: Notice,
@@ -21,6 +27,14 @@ pub(super) struct Store {
     next_id: u32,
     revision: u64,
     pub state: State,
+    /// The user's manual DND toggle; `state.dnd` is manual OR scheduled.
+    manual_dnd: bool,
+    focus: FocusConfig,
+    /// Local UTC offset in seconds (sampled by the shell at startup;
+    /// refreshed on restart, so a DST change applies then).
+    tz_offset_secs: i64,
+    /// Test-only wall-clock override (epoch seconds).
+    wall_override: Option<u64>,
 }
 
 fn text(input: &str, max_bytes: usize) -> String {
@@ -34,6 +48,74 @@ fn text(input: &str, max_bytes: usize) -> String {
     output
 }
 
+/// An `image-path` hint is a sender-supplied absolute path; only ever used
+/// as an image source for rendering, never executed or opened.
+fn sanitize_image_path(path: &Option<String>) -> Option<String> {
+    let path = path.as_deref()?.trim();
+    if path.is_empty()
+        || path.len() > 1024
+        || !path.starts_with('/')
+        || path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+/// `app_icon` is a themed icon name or an absolute path.
+fn sanitize_app_icon(icon: &Option<String>) -> Option<String> {
+    let icon = icon.as_deref()?.trim();
+    if icon.is_empty()
+        || icon.len() > 512
+        || icon.chars().any(char::is_control)
+        || icon.contains("..")
+    {
+        return None;
+    }
+    Some(text(icon, 512))
+}
+
+/// Validate one `image-data` hint and repack it as packed RGBA8. Returns
+/// `None` for anything out of bounds or malformed (the notification itself
+/// is still delivered, just without the image).
+fn convert_image(raw: RawImage) -> Option<ImageData> {
+    if raw.bits_per_sample != 8
+        || !(1..=MAX_IMAGE_DIM).contains(&raw.width)
+        || !(1..=MAX_IMAGE_DIM).contains(&raw.height)
+        || !(3..=4).contains(&raw.channels)
+    {
+        return None;
+    }
+    let (width, height) = (raw.width as u32, raw.height as u32);
+    if width.saturating_mul(height) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let channels = raw.channels as usize;
+    let rowstride = raw.rowstride as usize;
+    if raw.rowstride < raw.width * raw.channels {
+        return None;
+    }
+    let needed = rowstride
+        .checked_mul(height as usize - 1)?
+        .checked_add(width as usize * channels)?;
+    if raw.data.len() < needed {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height as usize {
+        let row = &raw.data[y * rowstride..y * rowstride + width as usize * channels];
+        for pixel in row.chunks_exact(channels) {
+            rgba.extend_from_slice(&pixel[..3]);
+            rgba.push(if channels == 4 { pixel[3] } else { 255 });
+        }
+    }
+    Some(ImageData {
+        width,
+        height,
+        rgba,
+    })
+}
+
 impl Store {
     pub fn offline(&mut self, message: &str) {
         self.state.available = false;
@@ -42,6 +124,61 @@ impl Store {
             record.notice.active = false;
             record.notice.popup = false;
             record.expires = None;
+        }
+    }
+
+    /// Install the configured Focus schedule and re-evaluate DND now.
+    pub fn configure_focus(&mut self, focus: FocusConfig, tz_offset_secs: i64) {
+        self.focus = focus;
+        self.tz_offset_secs = tz_offset_secs;
+        self.refresh_dnd();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_wall_for_test(&mut self, epoch_secs: Option<u64>) {
+        self.wall_override = epoch_secs;
+    }
+
+    fn now_secs(&self) -> u64 {
+        match self.wall_override {
+            Some(secs) => secs,
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
+    }
+
+    /// `(weekday Monday=0, minute of day)` in local time.
+    fn local_parts(&self, epoch_secs: u64) -> (usize, u32) {
+        let local = epoch_secs as i64 + self.tz_offset_secs;
+        let days = local.div_euclid(86_400);
+        let seconds = local.rem_euclid(86_400);
+        // 1970-01-01 was a Thursday (Monday-first index 3).
+        let weekday = (days + 3).rem_euclid(7) as usize;
+        (weekday, (seconds / 60) as u32)
+    }
+
+    fn scheduled_active(&self, epoch_secs: u64) -> bool {
+        if self.focus.focus_windows.is_empty() {
+            return false;
+        }
+        let (weekday, minute) = self.local_parts(epoch_secs);
+        self.focus.focus_active(weekday, minute)
+    }
+
+    fn effective_dnd(&self, epoch_secs: u64) -> bool {
+        self.manual_dnd || self.scheduled_active(epoch_secs)
+    }
+
+    /// Fold manual + scheduled DND into `state.dnd`; when effective,
+    /// pending popups are withdrawn (never replayed later).
+    fn refresh_dnd(&mut self) {
+        self.state.dnd = self.effective_dnd(self.now_secs());
+        if self.state.dnd {
+            for record in &mut self.records {
+                record.notice.popup = false;
+            }
         }
     }
 
@@ -117,7 +254,18 @@ impl Store {
         } else {
             Some(input.timeout_ms as u64)
         };
-        let popup = !self.state.dnd && !self.state.panel_open;
+        let now_secs = self.now_secs();
+        let scheduled = self.scheduled_active(now_secs);
+        self.state.dnd = self.manual_dnd || scheduled;
+        // The allow-list breaks through scheduled Focus only; the manual
+        // toggle is an immediate hard silence.
+        let allowed = scheduled && self.focus.allows(&input.app_name);
+        let popup = !self.manual_dnd && (!scheduled || allowed) && !self.state.panel_open;
+        let body = text(&input.body, 512);
+        let segments = markup::parse(&body);
+        let image_path = sanitize_image_path(&input.image_path);
+        let app_icon = sanitize_app_icon(&input.app_icon);
+        let image = input.image_data.and_then(convert_image);
         self.records.insert(
             0,
             Record {
@@ -126,7 +274,7 @@ impl Store {
                     revision: self.revision,
                     app_name: text(&input.app_name, 64),
                     summary: text(&input.summary, 128),
-                    body: text(&input.body, 512),
+                    body,
                     actions,
                     urgency: input.urgency.min(2),
                     created_at: SystemTime::now()
@@ -136,6 +284,10 @@ impl Store {
                     active: true,
                     popup,
                     read: self.state.panel_open,
+                    segments,
+                    image_path,
+                    image,
+                    app_icon,
                 },
                 owner: owner.into(),
                 expires: timeout_ms.map(|ms| now + Duration::from_millis(ms)),
@@ -154,6 +306,11 @@ impl Store {
             }
         }
         let mut signals = Vec::new();
+        if popup {
+            if let Some(sound) = self.focus.sound_for(input.urgency.min(2)) {
+                signals.push(Signal::Sound(sound.to_owned()));
+            }
+        }
         if self.records.len() > MAX_ITEMS {
             let removed = self.records.pop().unwrap();
             if removed.notice.active {
@@ -214,13 +371,12 @@ impl Store {
             }
             Request::Close => self.state.panel_open = false,
             Request::Dnd { enabled } => {
-                self.state.dnd = enabled;
-                if enabled {
-                    for record in &mut self.records {
-                        record.notice.popup = false;
-                    }
-                }
+                self.manual_dnd = enabled;
+                self.refresh_dnd();
             }
+            // Periodic re-evaluation so a window starting/stopping is
+            // reflected in the UI even when nothing arrives.
+            Request::RefreshFocus => self.refresh_dnd(),
             Request::Clear => {
                 let mut signals = Vec::new();
                 while !self.records.is_empty() {

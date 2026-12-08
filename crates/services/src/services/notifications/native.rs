@@ -1,6 +1,6 @@
 //! freedesktop.org notification interface. Never replaces an existing owner.
 use super::{
-    types::{Incoming, Signal},
+    types::{Incoming, RawImage, Signal},
     Controller,
 };
 use anyhow::{Context, Result};
@@ -28,7 +28,15 @@ impl Interface {
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Interface {
     fn get_capabilities(&self) -> Vec<&str> {
-        vec!["actions", "body"]
+        // Exactly what is rendered: actions, plain+markup bodies, the
+        // sender's static icon, and bounded `image-data` thumbnails.
+        vec![
+            "actions",
+            "body",
+            "body-markup",
+            "icon-static",
+            "image-data",
+        ]
     }
 
     fn get_server_information(&self) -> (&str, &str, &str, &str) {
@@ -40,7 +48,7 @@ impl Interface {
         &self,
         app_name: String,
         replaces_id: u32,
-        _app_icon: String,
+        app_icon: String,
         summary: String,
         body: String,
         actions: Vec<String>,
@@ -72,6 +80,33 @@ impl Interface {
                 .and_then(|value| bool::try_from(value).ok())
                 .unwrap_or(false)
         };
+        let image_path = hints
+            .get("image-path")
+            .and_then(|value| <&str>::try_from(value).ok())
+            .map(str::to_owned);
+        let image_data = hints.get("image-data").and_then(|value| {
+            let (width, height, rowstride, has_alpha, bits_per_sample, channels, data): (
+                i32,
+                i32,
+                i32,
+                bool,
+                i32,
+                i32,
+                Vec<u8>,
+            ) = <(i32, i32, i32, bool, i32, i32, Vec<u8>)>::try_from(zbus::zvariant::Value::from(
+                value.try_clone().ok()?,
+            ))
+            .ok()?;
+            Some(RawImage {
+                width,
+                height,
+                rowstride,
+                has_alpha,
+                bits_per_sample,
+                channels,
+                data,
+            })
+        });
         let input = Incoming {
             app_name,
             replaces_id,
@@ -82,6 +117,9 @@ impl Interface {
             timeout_ms: expire_timeout,
             transient: flag("transient"),
             resident: flag("resident"),
+            image_path,
+            app_icon: Some(app_icon),
+            image_data,
         };
         let (id, signals) = controller
             .change(|store| store.receive(owner, input, Instant::now()))
@@ -202,6 +240,8 @@ pub(super) async fn emit(connection: &Connection, signals: Vec<Signal>) -> Resul
                     )
                     .await?
             }
+            // Sounds are played by the controller, not over D-Bus.
+            Signal::Sound(_) => {}
             Signal::Action { owner, id, key } => {
                 connection
                     .emit_signal(

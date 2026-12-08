@@ -20,6 +20,35 @@ pub fn current_clock_label() -> String {
     "12:00".into()
 }
 
+/// Parse a `date +%z` offset such as `+0530` or `-0400` into seconds.
+pub fn parse_tz_offset(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, raw.strip_prefix('+')?),
+    };
+    if digits.len() != 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i64 = digits[..2].parse().ok()?;
+    let minutes: i64 = digits[2..].parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// The local UTC offset in seconds, sampled once at startup via
+/// `date +%z` (the same source as the clock label). Used to evaluate
+/// scheduled Focus windows against local time; refreshed on restart.
+pub fn local_utc_offset_secs() -> i64 {
+    if let Ok(out) = Command::new("date").arg("+%z").output() {
+        if out.status.success() {
+            if let Some(offset) = parse_tz_offset(&String::from_utf8_lossy(&out.stdout)) {
+                return offset;
+            }
+        }
+    }
+    0
+}
+
 /// Read battery `(percent, charging)` from Linux sysfs (`/sys/class/power_supply/BAT*`).
 pub fn read_battery_sysfs() -> Option<(u8, bool)> {
     read_battery_from_dir(Path::new("/sys/class/power_supply"))
@@ -48,6 +77,78 @@ pub fn parse_battery_reading(capacity_raw: &str, status_raw: &str) -> Option<(u8
     let status = status_raw.trim().to_ascii_lowercase();
     let charging = matches!(status.as_str(), "charging" | "full");
     Some((pct, charging))
+}
+
+/// Battery charge-limit reading from sysfs `charge_control_end_threshold`:
+/// `value` is the current end threshold (`100` = charge fully), `writable`
+/// whether the current user may write it without root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargeLimitInfo {
+    pub value: Option<u8>,
+    pub writable: bool,
+}
+
+/// Parse a `charge_control_end_threshold` body (`80\n`); 0..=100 accepted
+/// (some drivers report 0 for "disabled"), anything else is junk.
+pub fn parse_charge_limit(raw: &str) -> Option<u8> {
+    let value: u32 = raw.trim().parse().ok()?;
+    u8::try_from(value).ok().filter(|v| *v <= 100)
+}
+
+/// Writable without root only when we own the file and it has an owner write
+/// bit. Sysfs thresholds are normally root-owned `0644`, i.e. read-only here.
+pub fn charge_limit_writable(mode: u32, owner_uid: u32, euid: u32) -> bool {
+    owner_uid == euid && mode & 0o200 != 0
+}
+
+/// First `BAT*/charge_control_end_threshold` under `root`, if any.
+pub fn find_charge_limit_path(root: &Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("BAT") {
+            continue;
+        }
+        let path = entry.path().join("charge_control_end_threshold");
+        if path.is_file() {
+            found = Some(path);
+            break;
+        }
+    }
+    found
+}
+
+pub fn read_charge_limit_from_dir(root: &Path) -> Option<ChargeLimitInfo> {
+    let path = find_charge_limit_path(root)?;
+    let value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| parse_charge_limit(&raw));
+    let writable = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    // SAFETY: geteuid takes no arguments and cannot fail.
+                    extern "C" {
+                        fn geteuid() -> u32;
+                    }
+                    let euid = unsafe { geteuid() };
+                    charge_limit_writable(meta.mode(), meta.uid(), euid)
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    Some(ChargeLimitInfo { value, writable })
+}
+
+pub fn read_charge_limit_sysfs() -> Option<ChargeLimitInfo> {
+    read_charge_limit_from_dir(Path::new("/sys/class/power_supply"))
 }
 
 /// Read display brightness percentage from Linux sysfs (`/sys/class/backlight/*`).
@@ -155,7 +256,7 @@ pub fn parse_nmcli_radio_wifi(stdout: &str) -> Option<bool> {
 ///
 /// `nmcli -t` escapes colons and backslashes in values (SSIDs such as `5G:Home`),
 /// so a plain `splitn` would shift every following field.
-fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
+pub(crate) fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
     let mut fields = Vec::with_capacity(max_fields);
     let mut current = String::new();
     let mut chars = line.chars();
@@ -244,6 +345,287 @@ pub fn capture_screenshot() -> Result<std::path::PathBuf, String> {
         return Err(format!("grim exited with {status}"));
     }
     Ok(path)
+}
+
+/// Whether `program` resolves to an executable file in any of `paths`.
+/// Metadata only — never spawns a process. Kept separate from [`available`]
+/// so tests can pass a fixture directory instead of mutating `PATH`.
+pub fn available_in(program: &str, paths: &[std::path::PathBuf]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    paths.iter().any(|dir| {
+        std::fs::metadata(dir.join(program))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// Whether `program` is on `PATH` (capability check for capture tools).
+pub fn available(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        available_in(program, &std::env::split_paths(&paths).collect::<Vec<_>>())
+    })
+}
+
+/// OCR needs the full chain: select (`slurp`), capture (`grim`), read
+/// (`tesseract`) and copy (`wl-copy`). The Tools action hides unless all
+/// four are installed.
+pub fn ocr_available() -> bool {
+    ["grim", "slurp", "tesseract", "wl-copy"]
+        .into_iter()
+        .all(available)
+}
+
+/// Validate a `slurp` geometry string (`"x,y wxh"`) before it is handed to
+/// `grim -g` as a single argument. Coordinates may be negative (multi-output
+/// layouts); width/height must be positive.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn validate_geometry(geometry: &str) -> Result<(), String> {
+    let invalid = || format!("invalid region: {geometry:?}");
+    let (origin, size) = geometry.trim().split_once(' ').ok_or_else(invalid)?;
+    let (x, y) = origin.split_once(',').ok_or_else(invalid)?;
+    let (w, h) = size.trim().split_once('x').ok_or_else(invalid)?;
+    let parse = |value: &str| value.trim().parse::<i32>().map_err(|_| invalid());
+    let (x, y, w, h) = (parse(x)?, parse(y)?, parse(w)?, parse(h)?);
+    let _ = (x, y);
+    if w <= 0 || h <= 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Clean raw `tesseract` stdout for the clipboard: drop the form feed it
+/// appends per page and surrounding blank lines.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn trim_ocr_text(raw: &str) -> String {
+    raw.replace('\u{c}', "").trim().to_owned()
+}
+
+/// One-line OSD preview of recognized text: first non-empty line, clipped.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn ocr_preview(text: &str, max_chars: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut preview: String = line.chars().take(max_chars).collect();
+    if line.chars().count() > max_chars {
+        preview.push('\u{2026}');
+    }
+    preview
+}
+
+/// Select a region, screenshot it, OCR it and copy the text. Blocking (the
+/// selector waits for the user): run off the UI thread. The caller closes
+/// the sheet first; the short sleep lets its surface unmap before `slurp`.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn capture_region_ocr() -> Result<String, String> {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let selection = Command::new("slurp")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("Launch slurp: {error}"))?;
+    if !selection.status.success() {
+        return Err("Region selection cancelled".into());
+    }
+    let geometry = String::from_utf8_lossy(&selection.stdout).trim().to_owned();
+    validate_geometry(&geometry)?;
+
+    let path = std::env::temp_dir().join(format!("hyprlume-ocr-{}.png", std::process::id()));
+    let result = (|| -> Result<String, String> {
+        let shot = Command::new("grim")
+            .args(["-g", &geometry, "-t", "png"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| format!("Launch grim: {error}"))?;
+        if !shot.success() {
+            return Err(format!("grim exited with {shot}"));
+        }
+        let read = Command::new("tesseract")
+            .args([&path.to_string_lossy(), "stdout"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("Launch tesseract: {error}"))?;
+        if !read.status.success() {
+            return Err(format!("tesseract exited with {}", read.status));
+        }
+        let text = trim_ocr_text(&String::from_utf8_lossy(&read.stdout));
+        if text.is_empty() {
+            return Err("No text found in the selected region".into());
+        }
+        crate::backends::write_clipboard(&text)?;
+        Ok(text)
+    })();
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Screen recording (`wf-recorder`, optional microphone, optional GIF export)
+// ---------------------------------------------------------------------------
+
+/// Directory recordings are written to, mirroring the capture service:
+/// `$XDG_VIDEOS_DIR/Hyprlume` or `~/Videos/Hyprlume`.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn recording_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    let base = std::env::var_os("XDG_VIDEOS_DIR")
+        .filter(|value| {
+            let path = std::path::PathBuf::from(value);
+            path.is_absolute()
+        })
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(&home).join("Videos"));
+    Some(base.join("Hyprlume"))
+}
+
+/// Timestamped recording path inside `dir`.
+pub fn recording_path(dir: &Path, stamp: u64) -> std::path::PathBuf {
+    dir.join(format!("hyprlume-{stamp}.mkv"))
+}
+
+/// `wf-recorder` arguments for one recording. `--audio` (microphone input)
+/// is only passed when the user toggled it on; an installed recorder that
+/// predates the flag exits immediately and start-up reports that.
+pub fn recorder_args(path: &Path, with_mic: bool) -> Vec<String> {
+    let mut args = vec![
+        "--overwrite".to_owned(),
+        "--no-damage".to_owned(),
+        "--muxer".to_owned(),
+        "matroska".to_owned(),
+        "--framerate".to_owned(),
+        "30".to_owned(),
+    ];
+    if with_mic {
+        args.push("--audio".to_owned());
+    }
+    args.push("--file".to_owned());
+    args.push(path.to_string_lossy().into_owned());
+    args
+}
+
+/// `ffmpeg` arguments turning a recording into a small looping GIF.
+pub fn gif_args(input: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "-y".to_owned(),
+        "-i".to_owned(),
+        input.to_string_lossy().into_owned(),
+        "-vf".to_owned(),
+        "fps=12,scale=640:-2:flags=lanczos".to_owned(),
+        output.to_string_lossy().into_owned(),
+    ]
+}
+
+/// Convert a finished recording to GIF next to it. Blocking: run off the UI
+/// thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn convert_to_gif(input: &Path) -> Result<std::path::PathBuf, String> {
+    let output = input.with_extension("gif");
+    let status = Command::new("ffmpeg")
+        .args(gif_args(input, &output))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("Launch ffmpeg: {error}"))?;
+    if !status.success() {
+        return Err(format!("ffmpeg exited with {status}"));
+    }
+    Ok(output)
+}
+
+/// Poll until `pid` is gone or `timeout` passes. Blocking.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn wait_for_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !hyprlume_services::process::process_alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Start recording with `wf-recorder`, returning its PID and output path.
+/// The child is owned by a reaper thread (see `spawn_reaped_pid`) and is
+/// stopped later with SIGINT so the file finalizes. Blocking briefly (it
+/// confirms the recorder survived its first moments, which catches bad
+/// flag combinations): run off the UI thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn start_recording(with_mic: bool) -> Result<(u32, std::path::PathBuf), String> {
+    let dir = recording_dir().ok_or_else(|| "No videos directory".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Create {}: {error}", dir.display()))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let path = recording_path(&dir, stamp);
+    let mut command = Command::new("wf-recorder");
+    command.args(recorder_args(&path, with_mic));
+    let pid = hyprlume_services::process::spawn_reaped_pid(&mut command)
+        .map_err(|error| format!("Launch wf-recorder: {error}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if !hyprlume_services::process::process_alive(pid) {
+        return Err(
+            "wf-recorder exited immediately; check the microphone option and your encoder".into(),
+        );
+    }
+    Ok((pid, path))
+}
+
+/// Stop a recording started by [`start_recording`]: SIGINT lets the recorder
+/// finalize the file, then (optionally) ffmpeg exports a GIF. Returns the
+/// final file's path. Blocking: run off the UI thread.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn finish_recording(
+    pid: u32,
+    source: &Path,
+    as_gif: bool,
+) -> Result<std::path::PathBuf, String> {
+    hyprlume_services::process::signal_int(pid);
+    if !wait_for_exit(pid, std::time::Duration::from_secs(10)) {
+        return Err(format!(
+            "Recorder did not stop; partial file kept at {}",
+            source.display()
+        ));
+    }
+    if as_gif {
+        return convert_to_gif(source)
+            .map_err(|error| format!("{error}; the video is kept at {}", source.display()));
+    }
+    Ok(source.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot annotation (`satty` / `swappy` when installed)
+// ---------------------------------------------------------------------------
+
+/// Preferred annotation editor among `satty`, then `swappy`, using the
+/// caller's availability check so the choice is testable without a PATH.
+pub fn pick_editor(available: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["satty", "swappy"]
+        .into_iter()
+        .find(|candidate| available(candidate))
+}
+
+/// The annotation editor to offer after a screenshot, if one is installed.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn screenshot_editor() -> Option<&'static str> {
+    pick_editor(available)
+}
+
+/// Open `path` in the annotation editor (fire-and-forget, reaped).
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn launch_editor(editor: &str, path: &Path) -> Result<(), String> {
+    hyprlume_services::process::spawn_reaped(Command::new(editor).arg(path))
+        .map_err(|error| format!("Launch {editor}: {error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +741,36 @@ pub fn build_month_calendar(year: i32, month: u32, today: Option<u32>) -> Option
         cells,
         today: today.filter(|day| (1..=days).contains(day)),
     })
+}
+
+/// Parse `date "+%H %M"` output into minutes since local midnight.
+pub fn parse_local_minutes(hour_raw: &str, minute_raw: &str) -> Option<u16> {
+    let hour: u16 = hour_raw.trim().parse().ok()?;
+    let minute: u16 = minute_raw.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+/// Local minutes since midnight via `date`, falling back to UTC epoch minutes.
+pub fn local_minutes_now() -> u16 {
+    if let Ok(out) = Command::new("date").args(["+%H", "+%M"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(hour), Some(minute)) = (parts.next(), parts.next()) {
+                if let Some(minutes) = parse_local_minutes(hour, minute) {
+                    return minutes;
+                }
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs / 60) % 1440) as u16
 }
 
 /// Today's local date, via `date` when available and UTC epoch days otherwise.
@@ -507,6 +919,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_tz_offsets_for_focus_schedules() {
+        assert_eq!(parse_tz_offset("+0530"), Some(5 * 3600 + 30 * 60));
+        assert_eq!(parse_tz_offset("-0400"), Some(-4 * 3600));
+        assert_eq!(parse_tz_offset("+0000\n"), Some(0));
+        assert_eq!(parse_tz_offset("0530"), None);
+        assert_eq!(parse_tz_offset("+2460"), None);
+        assert_eq!(parse_tz_offset(""), None);
+    }
+
+    #[test]
     fn parses_battery_and_backlight_safely() {
         assert_eq!(
             parse_battery_reading("84\n", "Discharging\n"),
@@ -562,6 +984,61 @@ no:Plain Network:48:--
     }
 
     #[test]
+    fn parses_local_minutes_since_midnight() {
+        assert_eq!(parse_local_minutes("07", "05"), Some(425));
+        assert_eq!(parse_local_minutes("0", "0"), Some(0));
+        assert_eq!(parse_local_minutes("23", "59"), Some(1439));
+        assert_eq!(parse_local_minutes("24", "00"), None);
+        assert_eq!(parse_local_minutes("12", "60"), None);
+        assert_eq!(parse_local_minutes("noon", "0"), None);
+        assert!((0..1440).contains(&local_minutes_now()));
+    }
+
+    #[test]
+    fn reads_charge_limit_from_sysfs_dir_and_its_writability() {
+        assert_eq!(parse_charge_limit("80\n"), Some(80));
+        assert_eq!(parse_charge_limit("100"), Some(100));
+        assert_eq!(parse_charge_limit("0"), Some(0));
+        assert_eq!(parse_charge_limit("101"), None);
+        assert_eq!(parse_charge_limit("full"), None);
+        assert_eq!(parse_charge_limit(""), None);
+
+        // Writable only for the owner with a write bit (root-owned 0644 is not).
+        assert!(charge_limit_writable(0o644, 1000, 1000));
+        assert!(!charge_limit_writable(0o644, 0, 1000));
+        assert!(!charge_limit_writable(0o444, 1000, 1000));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(read_charge_limit_from_dir(empty.path()), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bat = dir.path().join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        let file = bat.join("charge_control_end_threshold");
+        std::fs::write(&file, "80\n").unwrap();
+        let reading = read_charge_limit_from_dir(dir.path()).unwrap();
+        assert_eq!(reading.value, Some(80));
+        assert!(reading.writable, "tempfile is owned by the test user");
+
+        // Read-only mode flips writability off without hiding the value.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let reading = read_charge_limit_from_dir(dir.path()).unwrap();
+            assert_eq!(reading.value, Some(80));
+            assert!(!reading.writable);
+        }
+
+        // Non-BAT entries never count; a threshold file must exist.
+        let other = tempfile::tempdir().unwrap();
+        let ac = other.path().join("AC0");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("charge_control_end_threshold"), "80").unwrap();
+        assert_eq!(read_charge_limit_from_dir(other.path()), None);
+    }
+
+    #[test]
     fn parses_nmcli_radio_state_and_screenshot_paths() {
         assert_eq!(parse_nmcli_radio_wifi("enabled\n"), Some(true));
         assert_eq!(parse_nmcli_radio_wifi("disabled\n"), Some(false));
@@ -576,6 +1053,88 @@ no:Plain Network:48:--
             path,
             screenshot_path(Path::new("/tmp/shots"), 1_700_000_001)
         );
+    }
+
+    #[test]
+    fn region_geometry_is_validated_before_grim_sees_it() {
+        for valid in ["0,0 1920x1080", "-1920,-300 200x600", "10,20 1x1"] {
+            assert!(validate_geometry(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "0,0",
+            "0,0 0x10",
+            "0,0 10x0",
+            "0 10x10",
+            "0,0 10x10 --file bad",
+            "0;sh,0 10x10",
+            "x,y wxh",
+        ] {
+            assert!(validate_geometry(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ocr_text_is_trimmed_and_previewed_on_one_line() {
+        assert_eq!(trim_ocr_text("  hello world\n\u{c}\n"), "hello world");
+        assert_eq!(trim_ocr_text("\n\n  multi\nline \n"), "multi\nline");
+
+        assert_eq!(ocr_preview("first line\nsecond", 64), "first line");
+        assert_eq!(ocr_preview("\n\n  later line  \nrest", 64), "later line");
+        assert_eq!(ocr_preview("", 64), "");
+        assert_eq!(ocr_preview("abcdef", 3), "abc\u{2026}");
+        assert_eq!(ocr_preview("abc", 3), "abc");
+    }
+
+    #[test]
+    fn tool_availability_requires_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tesseract");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        // Freshly written files are not executable until chmodded.
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = vec![dir.path().to_path_buf()];
+        assert!(available_in("tesseract", &paths));
+        assert!(!available_in("grim", &paths));
+
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !available_in("tesseract", &paths),
+            "non-executable files do not count"
+        );
+    }
+
+    #[test]
+    fn recorder_and_gif_arguments_follow_the_toggles() {
+        let path = Path::new("/tmp/rec/hyprlume-1.mkv");
+        let silent = recorder_args(path, false);
+        assert!(silent.contains(&"--file".to_owned()));
+        assert!(!silent.contains(&"--audio".to_owned()));
+        assert_eq!(silent.last().unwrap(), "/tmp/rec/hyprlume-1.mkv");
+
+        let with_mic = recorder_args(path, true);
+        assert!(with_mic.contains(&"--audio".to_owned()));
+
+        let gif = gif_args(path, Path::new("/tmp/rec/hyprlume-1.gif"));
+        assert_eq!(gif[0], "-y");
+        assert!(gif.iter().any(|arg| arg.contains("fps=12")), "{gif:?}");
+        assert_eq!(gif.last().unwrap(), "/tmp/rec/hyprlume-1.gif");
+
+        assert_eq!(
+            recording_path(Path::new("/tmp/rec"), 42),
+            Path::new("/tmp/rec/hyprlume-42.mkv")
+        );
+    }
+
+    #[test]
+    fn annotation_editor_prefers_satty_then_swappy() {
+        assert_eq!(
+            pick_editor(|tool| tool == "satty" || tool == "swappy"),
+            Some("satty")
+        );
+        assert_eq!(pick_editor(|tool| tool == "swappy"), Some("swappy"));
+        assert_eq!(pick_editor(|_| false), None);
     }
 
     #[test]

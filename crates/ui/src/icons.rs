@@ -18,6 +18,12 @@ pub const WIFI_OFF: &str = "\u{e1af}";
 pub const BLUETOOTH: &str = "\u{e05c}";
 pub const BLUETOOTH_OFF: &str = "\u{e1b9}";
 pub const MOON: &str = "\u{e11e}";
+/// Lucide `sun-moon`: scheduled warm light (Night Light).
+pub const SUN_MOON: &str = "\u{e2b2}";
+/// Lucide `contrast`: half-filled circle for the dark/light toggle.
+pub const CONTRAST: &str = "\u{e09d}";
+/// Lucide `coffee`: staying awake (Keep Awake tile).
+pub const COFFEE: &str = "\u{e096}";
 pub const POWER: &str = "\u{e140}";
 pub const VOLUME: &str = "\u{e1ab}";
 pub const VOLUME_MUTED: &str = "\u{e1ac}";
@@ -42,11 +48,21 @@ pub const RESTART: &str = "\u{e148}";
 pub const CLIPBOARD: &str = "\u{e085}";
 pub const CAMERA: &str = "\u{e064}";
 pub const APP_WINDOW: &str = "\u{e426}";
+pub const FULLSCREEN: &str = "\u{e534}";
+/// Lucide `picture-in-picture-2`: a small window floating over content.
+pub const FLOAT: &str = "\u{e3af}";
+/// Lucide `columns-2`.
+pub const COLUMNS: &str = "\u{e098}";
+/// Lucide `align-center-horizontal`.
+pub const ALIGN_CENTER_HORIZONTAL: &str = "\u{e26c}";
+/// Lucide `arrow-right-to-line`.
+pub const ARROW_RIGHT_TO_LINE: &str = "\u{e459}";
 pub const LAYERS: &str = "\u{e529}";
 pub const SPARKLES: &str = "\u{e412}";
 pub const MUSIC: &str = "\u{e122}";
 pub const ZAP: &str = "\u{e1b4}";
 pub const GAUGE: &str = "\u{e1bf}";
+pub const LEAF: &str = "\u{e2de}";
 pub const MIC: &str = "\u{e118}";
 pub const MIC_OFF: &str = "\u{e119}";
 pub const HEADPHONES: &str = "\u{e0f1}";
@@ -111,6 +127,43 @@ pub fn resolve(symbol: &str) -> Option<&str> {
     }
 }
 
+/// Lucide `screen-share`.
+pub const SCREEN_SHARE: &str = "\u{e14f}";
+/// Lucide `arrow-big-up-dash`: Caps Lock.
+pub const CAPS_LOCK: &str = "\u{e420}";
+/// Lucide `package`.
+pub const PACKAGE: &str = "\u{e129}";
+/// Lucide `activity`.
+pub const ACTIVITY: &str = "\u{e038}";
+/// Lucide `video`: webcam.
+pub const VIDEO: &str = "\u{e1a5}";
+/// Lucide `cloud`.
+pub const CLOUD: &str = "\u{e088}";
+/// Lucide `cloud-sun`.
+pub const CLOUD_SUN: &str = "\u{e216}";
+/// Lucide `cloud-moon`.
+pub const CLOUD_MOON: &str = "\u{e215}";
+/// Lucide `cloud-rain`.
+pub const CLOUD_RAIN: &str = "\u{e08e}";
+/// Lucide `cloud-drizzle`.
+pub const CLOUD_DRIZZLE: &str = "\u{e08a}";
+/// Lucide `cloud-snow`.
+pub const CLOUD_SNOW: &str = "\u{e090}";
+/// Lucide `snowflake`.
+pub const SNOWFLAKE: &str = "\u{e165}";
+/// Lucide `cloud-lightning`.
+pub const CLOUD_LIGHTNING: &str = "\u{e08c}";
+/// Lucide `cloud-fog`.
+pub const CLOUD_FOG: &str = "\u{e214}";
+/// Lucide `wind`.
+pub const WIND: &str = "\u{e1b0}";
+/// Lucide `droplets`.
+pub const DROPLETS: &str = "\u{e0b5}";
+/// Lucide `sticky-note`.
+pub const STICKY_NOTE: &str = "\u{e303}";
+/// Lucide `scan-text`.
+pub const SCAN_TEXT: &str = "\u{e538}";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +177,7 @@ mod tests {
             assert!(is_icon(icon), "{legacy}");
         }
         assert_eq!(resolve(X), Some(X));
+        assert_eq!(resolve(LEAF), Some(LEAF));
         assert_eq!(resolve("Apps"), None);
     }
 }

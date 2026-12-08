@@ -10,6 +10,23 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
+/// One `[Desktop Action X]` group of a desktop entry, listed in the main
+/// entry's `Actions=` key (e.g. Firefox "New Private Window").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopAction {
+    /// The `X` in `[Desktop Action X]`.
+    pub id: String,
+    pub name: String,
+    /// Raw `Exec=` line of the action group, if any.
+    #[serde(default)]
+    pub exec: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// `Terminal=true` in the action group.
+    #[serde(default)]
+    pub terminal: bool,
+}
+
 /// Indexed XDG desktop application entry for the GPUI App Launcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppEntry {
@@ -25,6 +42,10 @@ pub struct AppEntry {
     /// `Terminal=true`: the command must run inside a terminal emulator.
     #[serde(default)]
     pub terminal: bool,
+    /// Actions declared by `Actions=` and defined in `[Desktop Action X]`
+    /// groups, in declared order.
+    #[serde(default)]
+    pub actions: Vec<DesktopAction>,
 }
 
 impl AppEntry {
@@ -81,6 +102,58 @@ impl AppEntry {
             &self.id
         }
     }
+
+    /// Actions to surface for `query`: every action when the app name
+    /// matches strongly (score >= 65, so `firefox` shows "New Private
+    /// Window" under Firefox), otherwise only actions whose own name (or
+    /// "App action" combined) matches (`private` finds Firefox's action
+    /// even though the app itself does not match). Each entry carries the
+    /// action's match score (0 when included only via the app).
+    pub fn matching_actions(&self, query: &str) -> Vec<(u32, &DesktopAction)> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let app_strong = self.match_score(query).is_some_and(|score| score >= 65);
+        self.actions
+            .iter()
+            .filter_map(|action| {
+                let combined = format!("{} {}", self.name, action.name);
+                let score = name_score(&action.name, &q)
+                    .max(name_score(&combined, &q))
+                    .or(Some(0));
+                match score {
+                    Some(score) if app_strong || score > 0 => Some((score, action)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Score a single name against an already-lowercased query, using the same
+/// tiers as [`AppEntry::match_score`]; `None` means no match.
+fn name_score(text: &str, q: &str) -> Option<u32> {
+    let name = text.trim().to_ascii_lowercase();
+    if name == q {
+        return Some(100);
+    }
+    if name.starts_with(q) {
+        return Some(85);
+    }
+    if name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(q))
+    {
+        return Some(75);
+    }
+    if q.len() >= 2 && initials(&name).starts_with(q) {
+        return Some(70);
+    }
+    if name.contains(q) {
+        return Some(65);
+    }
+    None
 }
 
 /// Sample desktop apps for `--demo` / `--preview` mode.
@@ -95,6 +168,7 @@ pub fn sample_apps() -> Vec<AppEntry> {
             keywords: vec!["shell".into(), "console".into(), "tty".into()],
             exec: Some("ghostty".into()),
             terminal: false,
+            actions: Vec::new(),
         },
         AppEntry {
             id: "dev.zed.Zed.desktop".into(),
@@ -105,6 +179,7 @@ pub fn sample_apps() -> Vec<AppEntry> {
             keywords: vec!["ide".into(), "rust".into(), "code".into()],
             exec: Some("zed".into()),
             terminal: false,
+            actions: Vec::new(),
         },
         AppEntry {
             id: "org.mozilla.firefox.desktop".into(),
@@ -115,6 +190,22 @@ pub fn sample_apps() -> Vec<AppEntry> {
             keywords: vec!["internet".into(), "web".into()],
             exec: Some("firefox".into()),
             terminal: false,
+            actions: vec![
+                DesktopAction {
+                    id: "new-window".into(),
+                    name: "New Window".into(),
+                    exec: Some("firefox --new-window %u".into()),
+                    icon: None,
+                    terminal: false,
+                },
+                DesktopAction {
+                    id: "new-private-window".into(),
+                    name: "New Private Window".into(),
+                    exec: Some("firefox --private-window %u".into()),
+                    icon: None,
+                    terminal: false,
+                },
+            ],
         },
         AppEntry {
             id: "org.gnome.Nautilus.desktop".into(),
@@ -125,6 +216,7 @@ pub fn sample_apps() -> Vec<AppEntry> {
             keywords: vec!["folder".into(), "explorer".into()],
             exec: Some("nautilus".into()),
             terminal: false,
+            actions: Vec::new(),
         },
     ]
 }
@@ -191,6 +283,9 @@ pub fn parse_desktop_entry(id: &str, raw: &str) -> Option<AppEntry> {
     let mut terminal = false;
     let mut no_display = false;
     let mut hidden = false;
+    let mut declared_actions: Vec<String> = Vec::new();
+    let mut parsed_actions: Vec<DesktopAction> = Vec::new();
+    let mut current_action: Option<DesktopAction> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -198,15 +293,54 @@ pub fn parse_desktop_entry(id: &str, raw: &str) -> Option<AppEntry> {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_desktop_entry = trimmed == "[Desktop Entry]";
+            if let Some(action) = current_action.take() {
+                if !action.name.is_empty() {
+                    parsed_actions.push(action);
+                }
+            }
+            if let Some(action_id) = trimmed
+                .strip_prefix("[Desktop Action ")
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                current_action = Some(DesktopAction {
+                    id: action_id.trim().to_owned(),
+                    name: String::new(),
+                    exec: None,
+                    icon: None,
+                    terminal: false,
+                });
+                in_desktop_entry = false;
+            } else {
+                in_desktop_entry = trimmed == "[Desktop Entry]";
+            }
             continue;
         }
-        if !in_desktop_entry {
+        if !in_desktop_entry && current_action.is_none() {
             continue;
         }
         let Some((key, value)) = trimmed.split_once('=') else {
             continue;
         };
+        if let Some(action) = &mut current_action {
+            match key.trim() {
+                "Name" => action.name = value.trim().to_owned(),
+                "Exec" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        action.exec = Some(v.to_owned());
+                    }
+                }
+                "Icon" => {
+                    let v = value.trim();
+                    if !v.is_empty() {
+                        action.icon = Some(v.to_owned());
+                    }
+                }
+                "Terminal" => action.terminal = value.trim().eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+            continue;
+        }
         match key.trim() {
             "Type" => entry_type = value.trim().to_owned(),
             "Name" => name = value.trim().to_owned(),
@@ -235,13 +369,34 @@ pub fn parse_desktop_entry(id: &str, raw: &str) -> Option<AppEntry> {
                 }
             }
             "Terminal" => terminal = value.trim().eq_ignore_ascii_case("true"),
+            "Actions" => {
+                declared_actions = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+            }
             _ => {}
+        }
+    }
+
+    if let Some(action) = current_action.take() {
+        if !action.name.is_empty() {
+            parsed_actions.push(action);
         }
     }
 
     if entry_type != "Application" || name.is_empty() || no_display || hidden {
         return None;
     }
+
+    // Only actions listed in `Actions=` are offered, in declared order;
+    // groups that are not listed (or listed but undefined) are dropped.
+    let actions = declared_actions
+        .iter()
+        .filter_map(|id| parsed_actions.iter().find(|a| &a.id == id).cloned())
+        .collect();
 
     Some(AppEntry {
         id: id.to_owned(),
@@ -252,6 +407,7 @@ pub fn parse_desktop_entry(id: &str, raw: &str) -> Option<AppEntry> {
         keywords,
         exec,
         terminal,
+        actions,
     })
 }
 
@@ -447,8 +603,6 @@ pub fn desktop_app_argv(app: &AppEntry) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-/// Launch `app` fully detached: no shell, null stdin/stdout/stderr and no
-/// waiting, so closing the shell never kills the launched application.
 /// First letter of every word: "visual studio code" -> "vsc".
 fn initials(name: &str) -> String {
     name.split(|c: char| !c.is_alphanumeric())
@@ -456,8 +610,38 @@ fn initials(name: &str) -> String {
         .collect()
 }
 
+/// Launch `app` fully detached: no shell, null stdin/stdout/stderr and no
+/// waiting, so closing the shell never kills the launched application.
 pub fn spawn_desktop_app(app: &AppEntry) -> Result<(), String> {
     spawn_detached(&desktop_app_argv(app)?)
+}
+
+/// Resolve the argv a desktop action runs: its `Exec` with field codes
+/// stripped (like the main entry), wrapped in a terminal when the action
+/// group sets `Terminal=true`.
+pub fn desktop_action_argv(action: &DesktopAction) -> Result<Vec<String>, String> {
+    let exec = action
+        .exec
+        .as_deref()
+        .filter(|exec| !exec.trim().is_empty())
+        .ok_or_else(|| format!("{}: action has no Exec", action.id))?;
+    let argv = split_exec_argv(&strip_field_codes(exec));
+    if argv.is_empty() {
+        return Err(format!(
+            "{}: Exec command is empty after removing field codes",
+            action.id
+        ));
+    }
+    if action.terminal {
+        let terminal = std::env::var("TERMINAL").ok();
+        return Ok(terminal_argv(terminal.as_deref(), &argv));
+    }
+    Ok(argv)
+}
+
+/// Launch a desktop action fully detached, like [`spawn_desktop_app`].
+pub fn spawn_desktop_action(action: &DesktopAction) -> Result<(), String> {
+    spawn_detached(&desktop_action_argv(action)?)
 }
 
 fn spawn_detached(argv: &[String]) -> Result<(), String> {
@@ -504,6 +688,7 @@ mod tests {
             keywords: Vec::new(),
             exec: exec.map(Into::into),
             terminal,
+            actions: Vec::new(),
         }
     }
 
@@ -677,5 +862,126 @@ Icon=htop
         assert!(err.contains("hyprlume-definitely-missing"), "{err}");
         let err = spawn_desktop_app(&app("../bad.desktop", None, false)).unwrap_err();
         assert!(err.contains("Invalid desktop application id"), "{err}");
+    }
+
+    fn firefox_entry() -> AppEntry {
+        let raw = r#"
+[Desktop Entry]
+Type=Application
+Name=Firefox
+GenericName=Web Browser
+Exec=firefox %u
+Actions=new-window;new-private-window;missing-action;
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=firefox --private-window %u
+Icon=system-private
+
+[Desktop Action new-window]
+Name=New Window
+Exec=firefox --new-window %u
+Terminal=true
+
+[Desktop Action secret]
+Name=Secret Action
+Exec=secret-app --hidden
+"#;
+        parse_desktop_entry("firefox.desktop", raw).unwrap()
+    }
+
+    #[test]
+    fn parses_desktop_actions_in_declared_order_only() {
+        let entry = firefox_entry();
+        // Declared order wins over file order; undeclared groups and
+        // declared-but-undefined ids are dropped.
+        let ids: Vec<&str> = entry.actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["new-window", "new-private-window"]);
+        let private = &entry.actions[1];
+        assert_eq!(private.name, "New Private Window");
+        assert_eq!(private.exec.as_deref(), Some("firefox --private-window %u"));
+        assert_eq!(private.icon.as_deref(), Some("system-private"));
+        assert!(!private.terminal);
+        assert!(entry.actions[0].terminal);
+
+        // No Actions= key at all: action groups alone are not offered.
+        let raw = "[Desktop Entry]\nType=Application\nName=Solo\nExec=solo\n\n\
+                   [Desktop Action go]\nName=Go\nExec=solo --go\n";
+        let entry = parse_desktop_entry("solo.desktop", raw).unwrap();
+        assert!(entry.actions.is_empty());
+    }
+
+    #[test]
+    fn action_matching_covers_strong_app_and_action_name_queries() {
+        let entry = firefox_entry();
+        let names = |query: &str| -> Vec<&str> {
+            entry
+                .matching_actions(query)
+                .into_iter()
+                .map(|(_, action)| action.name.as_str())
+                .collect()
+        };
+        // Strong app match surfaces every action under the app.
+        assert_eq!(names("firefox"), ["New Window", "New Private Window"]);
+        assert_eq!(names("fire"), ["New Window", "New Private Window"]);
+        // Action-name match surfaces just that action, app unmatched.
+        assert_eq!(names("private"), ["New Private Window"]);
+        assert_eq!(names("priv"), ["New Private Window"]);
+        // Weak app match (generic name, score 45) does not surface actions.
+        assert!(names("browser").is_empty());
+        assert!(names("").is_empty());
+        assert!(names("zzz").is_empty());
+    }
+
+    #[test]
+    fn desktop_action_argv_strips_field_codes_and_requires_exec() {
+        let entry = firefox_entry();
+        let private = &entry.actions[1];
+        assert_eq!(
+            desktop_action_argv(private).unwrap(),
+            ["firefox", "--private-window"]
+        );
+        let quotes = DesktopAction {
+            id: "q".into(),
+            name: "Q".into(),
+            exec: Some(r#""my app" --open "%f""#.into()),
+            icon: None,
+            terminal: false,
+        };
+        assert_eq!(desktop_action_argv(&quotes).unwrap(), ["my app", "--open"]);
+        let no_exec = DesktopAction {
+            id: "nope".into(),
+            name: "Nope".into(),
+            exec: None,
+            icon: None,
+            terminal: false,
+        };
+        assert!(desktop_action_argv(&no_exec)
+            .unwrap_err()
+            .contains("no Exec"));
+        let empty = DesktopAction {
+            exec: Some("  %f %U  ".into()),
+            ..no_exec.clone()
+        };
+        assert!(desktop_action_argv(&empty).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawns_desktop_actions_detached() {
+        let action = DesktopAction {
+            id: "ok".into(),
+            name: "Ok".into(),
+            exec: Some("/usr/bin/true".into()),
+            icon: None,
+            terminal: false,
+        };
+        assert!(spawn_desktop_action(&action).is_ok());
+        let missing = DesktopAction {
+            exec: Some("hyprlume-definitely-missing --flag".into()),
+            ..action
+        };
+        let err = spawn_desktop_action(&missing).unwrap_err();
+        assert!(err.contains("hyprlume-definitely-missing"), "{err}");
     }
 }

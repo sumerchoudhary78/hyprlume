@@ -78,7 +78,7 @@ pub fn socket_path() -> Result<PathBuf> {
 }
 
 /// Workspace snapshot reported by `hyprlume-comp`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: u64,
     pub idx: u8,
@@ -119,7 +119,7 @@ pub struct WindowLayout {
 }
 
 /// Open toplevel window reported by `hyprlume-comp`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub id: u64,
     #[serde(default)]
@@ -189,6 +189,26 @@ impl KeyboardLayouts {
     }
 }
 
+/// A screencast the compositor is running (screen sharing or recording).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cast {
+    pub stream_id: u64,
+    /// `PipeWire`, `WlrScreencopy` or `ImageCopyCapture`. The compositor
+    /// reports only continuous captures here, never one-off screenshots.
+    pub kind: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub pid: Option<i32>,
+}
+
+impl Cast {
+    /// A live screen share or recording by a process other than `own_pid`.
+    pub fn is_sharing(&self, own_pid: u32) -> bool {
+        self.is_active && self.pid.and_then(|p| u32::try_from(p).ok()) != Some(own_pid)
+    }
+}
+
 /// Live compositor state aggregated for `hyprlume-shell`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompState {
@@ -197,9 +217,17 @@ pub struct CompState {
     pub outputs: Vec<Output>,
     pub keyboard_layouts: KeyboardLayouts,
     pub overview_open: bool,
+    #[serde(default)]
+    pub casts: Vec<Cast>,
 }
 
 impl CompState {
+    /// Whether another process is sharing or recording the screen (or a
+    /// window). `own_pid` excludes the caller's own captures.
+    pub fn screen_shared(&self, own_pid: u32) -> bool {
+        self.casts.iter().any(|cast| cast.is_sharing(own_pid))
+    }
+
     pub fn focused_workspace(&self) -> Option<&Workspace> {
         self.workspaces
             .iter()
@@ -266,6 +294,22 @@ impl CompState {
             }
             CompEvent::OverviewOpenedOrClosed { is_open } => {
                 self.overview_open = is_open;
+            }
+            CompEvent::CastsChanged { casts } => {
+                self.casts = casts;
+            }
+            CompEvent::CastStartedOrChanged { cast } => {
+                match self
+                    .casts
+                    .iter_mut()
+                    .find(|c| c.stream_id == cast.stream_id)
+                {
+                    Some(existing) => *existing = cast,
+                    None => self.casts.push(cast),
+                }
+            }
+            CompEvent::CastStopped { stream_id } => {
+                self.casts.retain(|c| c.stream_id != stream_id);
             }
             CompEvent::Other(_) => {}
         }
@@ -370,6 +414,7 @@ impl CompState {
                 current_idx: 0,
             },
             overview_open: false,
+            casts: Vec::new(),
         }
     }
 }
@@ -396,10 +441,37 @@ pub enum CompAction {
     CloseWindow {
         id: Option<u64>,
     },
+    /// Fullscreen the given window (`id: None` = the focused window).
+    FullscreenWindow {
+        id: Option<u64>,
+    },
+    /// Toggle the given window between floating and tiled (`id: None` = focused).
+    ToggleWindowFloating {
+        id: Option<u64>,
+    },
+    /// Struct variant: niri's IPC expects `{"MaximizeColumn":{}}`.
+    MaximizeColumn {},
+    /// Struct variant: niri's IPC expects `{"CenterColumn":{}}`.
+    CenterColumn {},
+    /// Move a window (`window_id: None` = focused) to a workspace reference.
+    MoveWindowToWorkspace {
+        window_id: Option<u64>,
+        reference: WorkspaceReference,
+        focus: bool,
+    },
     /// Struct variant: niri's IPC expects `{"ToggleOverview":{}}`, not a bare string.
     ToggleOverview {},
     SwitchLayout {
         layout: LayoutSwitchTarget,
+    },
+    /// Name a workspace (`workspace: None` = the focused workspace).
+    SetWorkspaceName {
+        name: String,
+        workspace: Option<WorkspaceReference>,
+    },
+    /// Clear a workspace's name (`reference: None` = the focused workspace).
+    UnsetWorkspaceName {
+        reference: Option<WorkspaceReference>,
     },
 }
 
@@ -447,6 +519,15 @@ pub enum CompEvent {
     },
     OverviewOpenedOrClosed {
         is_open: bool,
+    },
+    CastsChanged {
+        casts: Vec<Cast>,
+    },
+    CastStartedOrChanged {
+        cast: Cast,
+    },
+    CastStopped {
+        stream_id: u64,
     },
     #[serde(untagged)]
     Other(serde_json::Value),
@@ -531,6 +612,25 @@ impl CompClient {
         self.action(CompAction::FocusWindow { id }).await
     }
 
+    /// Name a workspace by reference (`None` = the focused workspace).
+    pub async fn set_workspace_name(
+        &self,
+        name: impl Into<String>,
+        workspace: Option<WorkspaceReference>,
+    ) -> Result<()> {
+        self.action(CompAction::SetWorkspaceName {
+            name: name.into(),
+            workspace,
+        })
+        .await
+    }
+
+    /// Clear a workspace's name (`None` = the focused workspace).
+    pub async fn unset_workspace_name(&self, reference: Option<WorkspaceReference>) -> Result<()> {
+        self.action(CompAction::UnsetWorkspaceName { reference })
+            .await
+    }
+
     /// Subscribe to the live `EventStream` from `hyprlume-comp`.
     pub async fn subscribe(&self) -> Result<mpsc::Receiver<CompEvent>> {
         let stream = connect_socket(&self.socket).await?;
@@ -584,6 +684,33 @@ impl CompClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screencast_events_track_active_shares() {
+        let mut state = CompState::default();
+        let event: CompEvent = serde_json::from_str(
+            r#"{"CastStartedOrChanged":{"cast":{"stream_id":4,"session_id":1,"kind":"PipeWire","target":{"Output":{"name":"eDP-1"}},"is_dynamic_target":false,"is_active":true,"pid":77,"pw_node_id":52}}}"#,
+        )
+        .expect("cast event");
+        state.apply_event(event);
+        assert!(state.screen_shared(1));
+        // Our own capture does not count.
+        assert!(!state.screen_shared(77));
+
+        // A recorder (wf-recorder) is sharing too; a paused cast is not.
+        state.apply_event(
+            serde_json::from_str(
+                r#"{"CastsChanged":{"casts":[{"stream_id":9,"session_id":2,"kind":"WlrScreencopy","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":true,"pid":null,"pw_node_id":null},{"stream_id":10,"session_id":3,"kind":"PipeWire","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":false,"pid":5,"pw_node_id":null}]}}"#,
+            )
+            .expect("casts event"),
+        );
+        assert!(state.screen_shared(1));
+        state.apply_event(CompEvent::CastStopped { stream_id: 9 });
+        assert!(!state.screen_shared(1));
+
+        state.apply_event(CompEvent::CastStopped { stream_id: 10 });
+        assert!(state.casts.is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -731,5 +858,87 @@ mod tests {
         let json = serde_json::to_string(&CompRequest::Action(CompAction::ToggleOverview {}))
             .expect("serialize");
         assert_eq!(json, r#"{"Action":{"ToggleOverview":{}}}"#);
+    }
+
+    #[test]
+    fn workspace_name_actions_serialize_like_niri_ipc() {
+        let cases = [
+            (
+                CompAction::SetWorkspaceName {
+                    name: "dev".into(),
+                    workspace: None,
+                },
+                r#"{"Action":{"SetWorkspaceName":{"name":"dev","workspace":null}}}"#,
+            ),
+            (
+                CompAction::SetWorkspaceName {
+                    name: "research".into(),
+                    workspace: Some(WorkspaceReference::Index(2)),
+                },
+                r#"{"Action":{"SetWorkspaceName":{"name":"research","workspace":{"Index":2}}}}"#,
+            ),
+            (
+                CompAction::UnsetWorkspaceName { reference: None },
+                r#"{"Action":{"UnsetWorkspaceName":{"reference":null}}}"#,
+            ),
+            (
+                CompAction::UnsetWorkspaceName {
+                    reference: Some(WorkspaceReference::Name("dev".into())),
+                },
+                r#"{"Action":{"UnsetWorkspaceName":{"reference":{"Name":"dev"}}}}"#,
+            ),
+        ];
+        for (action, expected) in cases {
+            let json =
+                serde_json::to_string(&CompRequest::Action(action)).expect("serialize action");
+            assert_eq!(json, expected);
+        }
+    }
+
+    #[test]
+    fn window_menu_actions_serialize_like_niri_ipc() {
+        let cases = [
+            (
+                CompAction::FullscreenWindow { id: None },
+                r#"{"Action":{"FullscreenWindow":{"id":null}}}"#,
+            ),
+            (
+                CompAction::FullscreenWindow { id: Some(7) },
+                r#"{"Action":{"FullscreenWindow":{"id":7}}}"#,
+            ),
+            (
+                CompAction::ToggleWindowFloating { id: None },
+                r#"{"Action":{"ToggleWindowFloating":{"id":null}}}"#,
+            ),
+            (
+                CompAction::MaximizeColumn {},
+                r#"{"Action":{"MaximizeColumn":{}}}"#,
+            ),
+            (
+                CompAction::CenterColumn {},
+                r#"{"Action":{"CenterColumn":{}}}"#,
+            ),
+            (
+                CompAction::MoveWindowToWorkspace {
+                    window_id: None,
+                    reference: WorkspaceReference::Index(2),
+                    focus: true,
+                },
+                r#"{"Action":{"MoveWindowToWorkspace":{"window_id":null,"reference":{"Index":2},"focus":true}}}"#,
+            ),
+            (
+                CompAction::MoveWindowToWorkspace {
+                    window_id: Some(9),
+                    reference: WorkspaceReference::Index(3),
+                    focus: false,
+                },
+                r#"{"Action":{"MoveWindowToWorkspace":{"window_id":9,"reference":{"Index":3},"focus":false}}}"#,
+            ),
+        ];
+        for (action, expected) in cases {
+            let json =
+                serde_json::to_string(&CompRequest::Action(action)).expect("serialize action");
+            assert_eq!(json, expected);
+        }
     }
 }

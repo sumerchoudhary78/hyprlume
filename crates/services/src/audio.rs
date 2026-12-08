@@ -12,6 +12,18 @@ pub struct AudioDevice {
     pub muted: bool,
 }
 
+/// One playing application's PipeWire output stream (`Stream/Output/Audio`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppStream {
+    /// PipeWire node id, as shown by `pw-dump` / `wpctl status`.
+    pub id: u32,
+    /// `application.name` when known, else the media/node name.
+    pub name: String,
+    /// Per-app volume, 0.0..=1.0.
+    pub volume: f32,
+    pub muted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaPlayer {
     pub bus_name: String,
@@ -41,6 +53,9 @@ pub struct AudioState {
     pub available: bool,
     pub outputs: Vec<AudioDevice>,
     pub inputs: Vec<AudioDevice>,
+    /// Per-application output streams for the mixer in the Sound sheet.
+    #[serde(default)]
+    pub streams: Vec<AppStream>,
     pub active_player: Option<MediaPlayer>,
 }
 
@@ -101,6 +116,22 @@ impl AudioState {
         dev.muted = false;
         dev.volume = (dev.volume + delta).clamp(0.0, 1.0);
         Some((dev.volume * 100.0).round() as u8)
+    }
+
+    /// Set one app stream's volume (0.0..=1.0) and unmute it, returning the
+    /// whole-percent value applied. `None` when the stream is gone.
+    pub fn set_stream_volume(&mut self, id: u32, fraction: f32) -> Option<u8> {
+        let stream = self.streams.iter_mut().find(|s| s.id == id)?;
+        stream.muted = false;
+        stream.volume = fraction.clamp(0.0, 1.0);
+        Some((stream.volume * 100.0).round() as u8)
+    }
+
+    /// Toggle mute on one app stream; `None` when the stream is gone.
+    pub fn toggle_stream_mute(&mut self, id: u32) -> Option<bool> {
+        let stream = self.streams.iter_mut().find(|s| s.id == id)?;
+        stream.muted = !stream.muted;
+        Some(stream.muted)
     }
 
     pub fn toggle_playback(&mut self) -> Option<bool> {
@@ -182,6 +213,20 @@ impl AudioState {
                     muted: false,
                 },
             ],
+            streams: vec![
+                AppStream {
+                    id: 60,
+                    name: "Firefox".into(),
+                    volume: 0.64,
+                    muted: false,
+                },
+                AppStream {
+                    id: 61,
+                    name: "Spotify".into(),
+                    volume: 0.32,
+                    muted: false,
+                },
+            ],
             active_player: Some(MediaPlayer {
                 bus_name: "org.mpris.MediaPlayer2.sample".into(),
                 identity: "Music".into(),
@@ -210,6 +255,25 @@ pub fn apply_pipewire_mute(muted: bool) {
     let _ = crate::process::spawn_reaped(Command::new("wpctl").args([
         "set-mute",
         "@DEFAULT_AUDIO_SINK@",
+        if muted { "1" } else { "0" },
+    ]));
+}
+
+/// Apply a volume to one app stream node via `wpctl set-volume <id>`.
+pub fn apply_pipewire_stream_volume(id: u32, fraction: f32) {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let _ = crate::process::spawn_reaped(Command::new("wpctl").args([
+        "set-volume",
+        &id.to_string(),
+        &format!("{clamped:.2}"),
+    ]));
+}
+
+/// Toggle mute on one app stream node via `wpctl set-mute <id>`.
+pub fn apply_pipewire_stream_mute(id: u32, muted: bool) {
+    let _ = crate::process::spawn_reaped(Command::new("wpctl").args([
+        "set-mute",
+        &id.to_string(),
         if muted { "1" } else { "0" },
     ]));
 }
@@ -281,6 +345,15 @@ mod tests {
         assert_eq!(state.outputs[0].volume, 0.50);
         assert_eq!(state.toggle_output_mute(), Some(true));
         assert!(state.outputs[0].muted);
+
+        let mut sampled = AudioState::sample();
+        assert_eq!(sampled.streams.len(), 2);
+        assert_eq!(sampled.set_stream_volume(60, 0.5), Some(50));
+        assert_eq!(sampled.set_stream_volume(999, 0.5), None);
+        assert_eq!(sampled.toggle_stream_mute(61), Some(true));
+        assert_eq!(sampled.toggle_stream_mute(999), None);
+        assert_eq!(sampled.set_stream_volume(61, 2.0), Some(100));
+        assert!(!sampled.streams.iter().find(|s| s.id == 61).unwrap().muted);
 
         // Truly no output: callers must be told to skip wpctl instead of muting.
         let mut empty = AudioState::default();

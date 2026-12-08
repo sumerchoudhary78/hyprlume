@@ -10,14 +10,17 @@
 //! - Settings (Appearance, accent, Liquid Glass, high contrast, scale)
 
 use crate::gpui_app::{SheetHostView, ShellModel};
-use crate::overlays::{ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind};
-use crate::state::OsdFeedback;
+use crate::overlays::{
+    workspace_chips, ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind,
+    WindowMenuChoice,
+};
+use crate::state::{OsdFeedback, ShellState};
 use gpui::{
-    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
-    ParentElement, Styled,
+    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, StatefulInteractiveElement, Styled,
 };
 use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
-use hyprlume_services::config::Accent;
+use hyprlume_services::config::{Accent, ClipboardRetention};
 use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
@@ -81,6 +84,124 @@ fn persist_appearance(
         },
     );
 }
+
+/// Show or hide one top-bar module, then save the layout.
+fn toggle_bar_module(
+    model: &Entity<ShellModel>,
+    module: hyprlume_services::config::BarModule,
+    cx: &mut gpui::App,
+) {
+    let (demo, bar) = model.update(cx, |m, cx| {
+        let on = !m.state.bar.shows(module);
+        m.state.set_bar_module(module, on);
+        m.bar_wants.send_replace(m.state.bar_wants());
+        cx.notify();
+        (m.state.demo, m.state.bar.clone())
+    });
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_bar(bar),
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "Settings failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
+/// Show/hide or reorder one Control Center tile, then save the layout.
+fn mutate_cc_tiles(
+    model: &Entity<ShellModel>,
+    mutate: impl FnOnce(&mut ShellState),
+    cx: &mut gpui::App,
+) {
+    let (demo, tiles) = model.update(cx, |m, cx| {
+        mutate(&mut m.state);
+        cx.notify();
+        (m.state.demo, m.state.cc_tiles.clone())
+    });
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_control_center(tiles),
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "Settings failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
+/// Toggle the app-theme export opt-in; when switching on, regenerate the
+/// GTK/foot/kitty files for the current palette right away.
+fn toggle_app_theme_export(model: &Entity<ShellModel>, cx: &mut gpui::App) {
+    let (demo, enabled, theme) = model.update(cx, |m, cx| {
+        m.state.export_app_theme = !m.state.export_app_theme;
+        cx.notify();
+        (
+            m.state.demo,
+            m.state.export_app_theme,
+            m.state.theme.clone(),
+        )
+    });
+    ShellModel::show_osd(
+        model,
+        OsdFeedback::show(
+            "App theme",
+            if enabled {
+                "Exporting palette to GTK, foot and kitty"
+            } else {
+                "App theme export off (files kept, no longer updated)"
+            },
+            "settings",
+            None,
+        ),
+        cx,
+    );
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || {
+            crate::backends::persist_app_theme_export(enabled)?;
+            if enabled {
+                crate::theme_export::export_all(&theme).map(|_| ())
+            } else {
+                Ok(())
+            }
+        },
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "App theme failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
+/// Tallest the Settings body gets before it scrolls (fits a 1080p screen
+/// under the bar with the header).
+pub(crate) const SETTINGS_BODY_MAX_HEIGHT: f32 = 820.0;
 
 /// Width shared by every side sheet, so drawers line up as they swap.
 const SHEET_WIDTH: f32 = 460.0;
@@ -378,7 +499,7 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
-    card.child(
+    card = card.child(
         div()
             .flex()
             .flex_col()
@@ -391,7 +512,137 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                     .child("OUTPUT DEVICES"),
             )
             .child(out_list),
-    )
+    );
+
+    // Per-application mixer (#19): one pill per playing app. Pill ids must be
+    // 'static, so rows draw from a small fixed pool and the list is capped.
+    const STREAM_PILL_IDS: [&str; 12] = [
+        "stream-0",
+        "stream-1",
+        "stream-2",
+        "stream-3",
+        "stream-4",
+        "stream-5",
+        "stream-6",
+        "stream-7",
+        "stream-8",
+        "stream-9",
+        "stream-10",
+        "stream-11",
+    ];
+    let streams = state.audio.streams.clone();
+    if !streams.is_empty() {
+        let mut stream_list = div().flex().flex_col().gap(px(10.0)).w_full();
+        for (index, stream) in streams.iter().take(STREAM_PILL_IDS.len()).enumerate() {
+            let shown = if stream.muted {
+                0.0
+            } else {
+                stream.volume.clamp(0.0, 1.0)
+            };
+            let pct = (shown * 100.0).round() as u8;
+            let stream_id = stream.id;
+            let model_mute = model.clone();
+            let model_pill = model.clone();
+            stream_list = stream_list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme.typography.body))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(color(theme.ink))
+                                    .child(stream.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(color(if stream.muted {
+                                        theme.accent_tint
+                                    } else {
+                                        theme.control
+                                    }))
+                                    .hover(|s| s.bg(color(theme.control_hover)))
+                                    .text_color(color(if stream.muted {
+                                        theme.on_accent_container
+                                    } else {
+                                        theme.ink
+                                    }))
+                                    .child(icon(
+                                        theme,
+                                        if stream.muted {
+                                            icons::VOLUME_MUTED
+                                        } else {
+                                            icons::VOLUME
+                                        },
+                                        13.0,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::controls::toggle_stream_mute(
+                                            &model_mute,
+                                            stream_id,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+                    .child(crate::controls::pill_slider(
+                        theme,
+                        crate::controls::PillSlider {
+                            id: STREAM_PILL_IDS[index],
+                            value: shown,
+                            glyph: if stream.muted || pct == 0 {
+                                icons::VOLUME_MUTED
+                            } else {
+                                icons::VOLUME
+                            },
+                            readout: if stream.muted {
+                                "Muted".into()
+                            } else {
+                                format!("{pct}%")
+                            },
+                            dimmed: stream.muted,
+                            enabled: true,
+                        },
+                        move |f, cx| {
+                            crate::controls::set_stream_volume(&model_pill, stream_id, f, cx)
+                        },
+                    )),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("APPLICATIONS"),
+                )
+                .child(stream_list),
+        );
+    }
+
+    card
 }
 
 /// Connections overlay (Wi-Fi networks + Bluetooth devices + radio toggles).
@@ -406,6 +657,8 @@ pub fn render_connections(
     let bt_on = conn.bluetooth_enabled;
     let networks = conn.networks.clone();
     let bt_devices = conn.bluetooth_devices.clone();
+    let vpn_connections = conn.vpn_connections.clone();
+    let vpn_active = conn.active_vpn_name().map(str::to_owned);
 
     let model_wifi = model.clone();
     let model_bt = model.clone();
@@ -496,6 +749,7 @@ pub fn render_connections(
 
     let mut bt_list = div().flex().flex_col().gap(px(6.0)).w_full();
     for dev in bt_devices {
+        let status = conn.bluetooth_status_label(&dev);
         let addr = dev.address.clone();
         let name = dev.name.clone();
         let model_dev = model.clone();
@@ -613,16 +867,12 @@ pub fn render_connections(
                         } else {
                             theme.ink_dim
                         }))
-                        .child(match (dev.connected && bt_on, dev.battery) {
-                            (true, Some(b)) => format!("Connected · {b}%"),
-                            (true, None) => "Connected".into(),
-                            (false, _) => "Paired".into(),
-                        }),
+                        .child(status),
                 ),
         );
     }
 
-    glass_surface(theme)
+    let mut sheet = glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
@@ -792,7 +1042,282 @@ pub fn render_connections(
                         .child("BLUETOOTH DEVICES"),
                 )
                 .child(bt_list),
+        );
+
+    // VPN (#28): only when NetworkManager has VPN connections configured.
+    if !vpn_connections.is_empty() {
+        let mut vpn_list = div().flex().flex_col().gap(px(6.0)).w_full();
+        for vpn in vpn_connections {
+            let name = vpn.name.clone();
+            let model_vpn = model.clone();
+            vpn_list = vpn_list.child(
+                caldera_card(theme, vpn.active)
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let demo = model_vpn.read(cx).state.demo;
+                        if demo {
+                            let active = model_vpn.update(cx, |m, cx| {
+                                let active = m
+                                    .state
+                                    .overlays
+                                    .connections
+                                    .toggle_vpn(&name)
+                                    .unwrap_or(false);
+                                cx.notify();
+                                active
+                            });
+                            ShellModel::show_osd(
+                                &model_vpn,
+                                OsdFeedback::show(
+                                    "VPN",
+                                    format!(
+                                        "{} {}",
+                                        name,
+                                        if active { "connected" } else { "disconnected" }
+                                    ),
+                                    "wifi",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let connect = !model_vpn
+                            .read(cx)
+                            .state
+                            .overlays
+                            .connections
+                            .vpn_connections
+                            .iter()
+                            .find(|v| v.name == name)
+                            .map(|v| v.active)
+                            .unwrap_or(false);
+                        let target_name = name.clone();
+                        let label = name.clone();
+                        spawn_backend(
+                            model_vpn.clone(),
+                            cx,
+                            move || {
+                                let result =
+                                    crate::backends::set_vpn_connection(&target_name, connect);
+                                let vpns = crate::backends::read_vpn_connections();
+                                (result, vpns)
+                            },
+                            move |m, (result, vpns)| match result {
+                                Ok(()) => {
+                                    if vpns.is_empty() {
+                                        let _ = m.state.overlays.connections.toggle_vpn(&label);
+                                    } else {
+                                        m.state.overlays.connections.apply_vpn_connections(vpns);
+                                    }
+                                    Some(OsdFeedback::show(
+                                        "VPN",
+                                        format!(
+                                            "{} {}",
+                                            label,
+                                            if connect { "connected" } else { "disconnected" }
+                                        ),
+                                        "wifi",
+                                        None,
+                                    ))
+                                }
+                                Err(error) => {
+                                    Some(OsdFeedback::show("VPN failed", error, "wifi", None))
+                                }
+                            },
+                        );
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(div().text_size(px(theme.typography.body)).child(vpn.name))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typography.micro))
+                                    .text_color(color(theme.ink_faint))
+                                    .child(vpn.kind),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.typography.mono)
+                            .text_size(px(theme.typography.caption))
+                            .text_color(color(if vpn.active {
+                                theme.accent
+                            } else {
+                                theme.ink_dim
+                            }))
+                            .child(if vpn.active {
+                                "Connected"
+                            } else {
+                                "Disconnected"
+                            }),
+                    ),
+            );
+        }
+        sheet = sheet.child(section_divider(theme)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(match &vpn_active {
+                            Some(name) => format!("VPN · {name}"),
+                            None => "VPN".into(),
+                        }),
+                )
+                .child(vpn_list),
+        );
+    }
+
+    sheet
+}
+
+/// One notification card. `extra_count` is set for the newest entry of a
+/// collapsed stack: the footer row then expands the whole app group.
+fn notification_card(
+    theme: &CalderaTheme,
+    model: &Entity<ShellModel>,
+    item: &crate::overlays::NotificationItem,
+    extra_count: usize,
+) -> gpui::Div {
+    let (id, revision) = (item.id, item.revision);
+    let model_dismiss = model.clone();
+    let mut card = caldera_card(theme, false)
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.accent))
+                                .child(item.app.to_uppercase()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(item.time_label.clone()),
+                        ),
+                )
+                .child(icon_button(theme, "×").on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        model_dismiss.update(cx, |m, cx| {
+                            m.state.overlays.notifications.dismiss(id);
+                            m.state.unread_notifications =
+                                m.state.overlays.notifications.items.len();
+                            cx.notify();
+                        });
+                        crate::gpui_app::notify_request(
+                            &model_dismiss,
+                            NotifyRequest::Remove { id, revision },
+                            cx,
+                        );
+                    },
+                )),
         )
+        .child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .when_some(
+                    crate::gpui_app::notification_thumbnail(item, 40.0),
+                    |row, thumb| row.child(thumb),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .text_color(color(theme.ink))
+                                .child(item.title.clone()),
+                        )
+                        .when(!item.body.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(theme.typography.caption))
+                                    .text_color(color(theme.ink_dim))
+                                    .child(crate::gpui_app::styled_notification_body(theme, item)),
+                            )
+                        }),
+                ),
+        );
+    if extra_count > 0 {
+        card = card.child(group_toggle_row(
+            theme,
+            model,
+            &item.app,
+            extra_count,
+            false,
+        ));
+    }
+    card
+}
+
+/// "N more from App" / "Show less" row that expands or collapses a stack.
+fn group_toggle_row(
+    theme: &CalderaTheme,
+    model: &Entity<ShellModel>,
+    app: &str,
+    extra_count: usize,
+    expanded: bool,
+) -> gpui::Div {
+    let app_key = app.to_owned();
+    let model_toggle = model.clone();
+    div()
+        .mt(px(4.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .text_size(px(theme.typography.micro))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(color(theme.ink_dim))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            model_toggle.update(cx, |m, cx| {
+                m.state.overlays.notifications.toggle_group(&app_key);
+                cx.notify();
+            });
+        })
+        .child(icon(
+            theme,
+            if expanded { icons::MINUS } else { icons::PLUS },
+            12.0,
+        ))
+        .child(if expanded {
+            "Show less".to_owned()
+        } else {
+            format!("{extra_count} more from {app}")
+        })
 }
 
 /// Notifications centre overlay with dismiss, Clear All, and DND toggle.
@@ -813,69 +1338,30 @@ pub fn render_notifications(
     if items.is_empty() {
         list = list.child(empty_state(theme, icons::BELL, "You're all caught up."));
     } else {
-        for item in items {
-            let (id, revision) = (item.id, item.revision);
-            let model_dismiss = model.clone();
-            list = list.child(
-                caldera_card(theme, false)
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .font_family(theme.typography.mono)
-                                            .text_size(px(theme.typography.micro))
-                                            .text_color(color(theme.accent))
-                                            .child(item.app.to_uppercase()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typography.micro))
-                                            .text_color(color(theme.ink_faint))
-                                            .child(item.time_label),
-                                    ),
-                            )
-                            .child(icon_button(theme, "×").on_mouse_down(
-                                MouseButton::Left,
-                                move |_, _, cx| {
-                                    model_dismiss.update(cx, |m, cx| {
-                                        m.state.overlays.notifications.dismiss(id);
-                                        m.state.unread_notifications =
-                                            m.state.overlays.notifications.items.len();
-                                        cx.notify();
-                                    });
-                                    crate::gpui_app::notify_request(
-                                        &model_dismiss,
-                                        NotifyRequest::Remove { id, revision },
-                                        cx,
-                                    );
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typography.body))
-                            .text_color(color(theme.ink))
-                            .child(item.title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typography.caption))
-                            .text_color(color(theme.ink_dim))
-                            .child(item.body),
-                    ),
-            );
+        let groups_state = state.overlays.notifications.clone();
+        for group in groups_state.groups() {
+            let expanded = groups_state.is_expanded(&group.app);
+            if !group.is_stacked() || expanded {
+                for item in &group.items {
+                    list = list.child(notification_card(theme, model, item, 0));
+                }
+                if expanded {
+                    list = list.child(div().px(px(4.0)).child(group_toggle_row(
+                        theme,
+                        model,
+                        &group.app,
+                        group.items.len().saturating_sub(1),
+                        true,
+                    )));
+                }
+            } else if let Some(newest) = group.newest() {
+                list = list.child(notification_card(
+                    theme,
+                    model,
+                    newest,
+                    group.items.len() - 1,
+                ));
+            }
         }
     }
 
@@ -1013,6 +1499,96 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
             );
     }
 
+    // Battery charge limit (#43): shown only when the battery exposes a
+    // threshold; chips only when writable without root, else read-only status.
+    let charge_section = if power.charge_limit_supported {
+        let current = power.charge_limit;
+        let mut limits = div().flex().gap(px(8.0));
+        if power.charge_limit_writable {
+            for limit in [80_u8, 100] {
+                let model_l = model.clone();
+                limits = limits.child(
+                    chip(
+                        theme,
+                        if limit == 100 { "Full" } else { "80%" },
+                        current == Some(limit),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let (demo, previous) = model_l.update(cx, |m, cx| {
+                            let previous = m.state.overlays.power.begin_charge_limit_change(limit);
+                            cx.notify();
+                            (m.state.demo, previous)
+                        });
+                        if demo {
+                            return;
+                        }
+                        spawn_backend(
+                            model_l.clone(),
+                            cx,
+                            move || crate::backends::set_charge_limit(limit),
+                            move |m, result| match result {
+                                Ok(()) => Some(OsdFeedback::show(
+                                    "Charge limit",
+                                    crate::overlays::charge_limit_label(Some(limit)),
+                                    "power",
+                                    None,
+                                )),
+                                Err(error) => {
+                                    m.state
+                                        .overlays
+                                        .power
+                                        .revert_charge_limit_change(limit, previous);
+                                    Some(OsdFeedback::show(
+                                        "Charge limit failed",
+                                        error,
+                                        "power",
+                                        None,
+                                    ))
+                                }
+                            },
+                        );
+                    }),
+                );
+            }
+        }
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(theme.typography.mono)
+                    .text_size(px(theme.typography.micro))
+                    .text_color(color(theme.ink_faint))
+                    .child("BATTERY CHARGE LIMIT"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.body))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(color(theme.ink))
+                            .child(crate::overlays::charge_limit_label(current)),
+                    )
+                    .when(power.charge_limit_writable, |el| el.child(limits)),
+            );
+        if !power.charge_limit_writable {
+            section = section.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_dim))
+                    .child("Read-only on this machine — changing it needs root."),
+            );
+        }
+        Some(section)
+    } else {
+        None
+    };
+
     let mut sheet = glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -1075,6 +1651,9 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                 )
                 .child(profiles),
         )
+        .when_some(charge_section, |el, section| {
+            el.child(section_divider(theme)).child(section)
+        })
         .child(section_divider(theme))
         .child(
             div()
@@ -1185,24 +1764,271 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     sheet
 }
 
+/// Width of the focused-window menu sheet.
+pub(crate) const WINDOW_MENU_WIDTH: f32 = 340.0;
+
+/// Activate one focused-window menu choice: close the menu, then dispatch it
+/// to the compositor (or open the Windows launcher for `AllWindows`).
+fn activate_window_menu_choice(
+    model: &Entity<ShellModel>,
+    choice: WindowMenuChoice,
+    cx: &mut gpui::App,
+) {
+    if choice == WindowMenuChoice::AllWindows {
+        model.update(cx, |m, cx| {
+            m.state
+                .open_sheet(ActiveSheet::Launcher(crate::state::LauncherMode::Windows));
+            cx.notify();
+        });
+        ShellModel::sync_sheet_window(model, cx);
+        return;
+    }
+    let demo = model.update(cx, |m, cx| {
+        m.state.close_all_sheets();
+        cx.notify();
+        m.state.demo
+    });
+    ShellModel::sync_sheet_window(model, cx);
+    if !demo {
+        if let Some(action) = choice.comp_action() {
+            crate::gpui_app::send_compositor_action(action);
+        }
+    }
+}
+
+/// One icon + label row of the focused-window menu.
+fn window_menu_row(
+    model: &Entity<ShellModel>,
+    theme: &CalderaTheme,
+    glyph: &'static str,
+    choice: WindowMenuChoice,
+    is_floating: bool,
+) -> gpui::Div {
+    let rose = choice == WindowMenuChoice::CloseWindow;
+    let hover_bg = color(theme.control);
+    let model_row = model.clone();
+    div()
+        .h(px(36.0))
+        .px(px(10.0))
+        .rounded(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(theme.typography.body))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(color(if rose { theme.rose } else { theme.ink }))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            activate_window_menu_choice(&model_row, choice, cx);
+        })
+        .child(icon(theme, glyph, 16.0))
+        .child(div().truncate().child(choice.label(is_floating).to_owned()))
+}
+
+/// Focused-window actions menu from the bar's app-name pill: fullscreen,
+/// float/tile, column placement, workspace moves, close, and the full list.
+pub fn render_window_menu(
+    model: &Entity<ShellModel>,
+    cx: &mut Context<SheetHostView>,
+) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let Some(window) = state.comp.windows.iter().find(|w| w.is_focused) else {
+        return glass_surface(theme)
+            .w(px(WINDOW_MENU_WIDTH))
+            .p(px(18.0))
+            .child(
+                div()
+                    .text_color(color(theme.ink_dim))
+                    .child("No focused window"),
+            );
+    };
+    let is_floating = window.is_floating;
+    let current_idx = window
+        .workspace_id
+        .and_then(|id| state.comp.workspaces.iter().find(|ws| ws.id == id))
+        .map(|ws| ws.idx);
+    let existing: Vec<u8> = state.comp.workspaces.iter().map(|ws| ws.idx).collect();
+    let title = window
+        .app_id
+        .as_deref()
+        .map(|id| state.launcher.app_display_name(id))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| window.display_title().to_owned());
+
+    let mut chips = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, is_new) in workspace_chips(&existing) {
+        let is_current = current_idx == Some(idx);
+        let label = if is_new {
+            "New".to_owned()
+        } else {
+            idx.to_string()
+        };
+        let model_chip = model.clone();
+        chips = chips.child(chip(theme, label, is_current).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                if is_current {
+                    model_chip.update(cx, |m, cx| {
+                        m.state.close_all_sheets();
+                        cx.notify();
+                    });
+                    ShellModel::sync_sheet_window(&model_chip, cx);
+                } else {
+                    activate_window_menu_choice(
+                        &model_chip,
+                        WindowMenuChoice::MoveToWorkspace(idx),
+                        cx,
+                    );
+                }
+            },
+        ));
+    }
+
+    glass_surface(theme)
+        .w(px(WINDOW_MENU_WIDTH))
+        .p(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(sheet_header(model, cx, &title, String::new(), false))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::FULLSCREEN,
+            WindowMenuChoice::Fullscreen,
+            is_floating,
+        ))
+        .child(window_menu_row(
+            model,
+            theme,
+            if is_floating {
+                icons::GRID
+            } else {
+                icons::FLOAT
+            },
+            WindowMenuChoice::ToggleFloating,
+            is_floating,
+        ))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::COLUMNS,
+            WindowMenuChoice::MaximizeColumn,
+            is_floating,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .pt(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_size(px(theme.typography.body))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(color(theme.ink_dim))
+                        .child(icon(theme, icons::ARROW_RIGHT_TO_LINE, 16.0))
+                        .child(WindowMenuChoice::MoveToWorkspace(0).label(is_floating)),
+                )
+                .child(div().px(px(26.0)).child(chips)),
+        )
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::ALIGN_CENTER_HORIZONTAL,
+            WindowMenuChoice::CenterColumn,
+            is_floating,
+        ))
+        .child(div().py(px(6.0)).child(section_divider(theme)))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::APP_WINDOW,
+            WindowMenuChoice::AllWindows,
+            is_floating,
+        ))
+        .child(div().py(px(6.0)).child(section_divider(theme)))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::X,
+            WindowMenuChoice::CloseWindow,
+            is_floating,
+        ))
+}
+
 /// Tools & Storage overlay (Capture controls, clipboard history, removable UDisks2 drives).
 pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
-    let clip_items = state.overlays.tools.clipboard_history.clone();
+    let clip_items = state.overlays.tools.clipboard.clone();
     let drives = state.overlays.tools.drives.clone();
+    let ocr_available = state.overlays.tools.ocr_available;
     let empty_hint = |glyph: &'static str, text: &'static str| empty_state(theme, glyph, text);
     let clip_empty = clip_items.is_empty();
     let drives_empty = drives.is_empty();
 
     let model_shot = model.clone();
     let model_rec = model.clone();
+    let model_ocr = model.clone();
 
     let mut clip_list = div().flex().flex_col().gap(px(6.0));
-    for entry in clip_items.into_iter().take(4) {
+    for entry in clip_items.into_iter().take(6) {
         let model_copy = model.clone();
-        let preview = entry.clone();
+        let preview = entry.preview();
+        let is_image = entry.is_image();
         let entry_copy = entry;
+        let body = if is_image {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(32.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(theme.control))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(theme.ink))
+                        .child(icon(theme, icons::IMAGE, 15.0)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(theme.ink))
+                                .child(preview.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child("Click to copy the image back"),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .font_family(theme.typography.mono)
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_dim))
+                .child(preview)
+                .into_any_element()
+        };
         clip_list = clip_list.child(
             caldera_card(theme, false)
                 .px(px(12.0))
@@ -1218,11 +2044,14 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         );
                         return;
                     }
-                    let text = entry_copy.clone();
+                    let entry = entry_copy.clone();
                     spawn_backend(
                         model_copy.clone(),
                         cx,
-                        move || crate::backends::write_clipboard(&text),
+                        move || match &entry.text {
+                            Some(text) => crate::backends::write_clipboard(text),
+                            None => crate::backends::write_clipboard_image(&entry.image_bytes),
+                        },
                         |_model, result| match result {
                             Ok(()) => Some(OsdFeedback::show(
                                 "Clipboard",
@@ -1236,21 +2065,22 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         },
                     );
                 })
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink_dim))
-                        .child(preview),
-                ),
+                .child(body),
         );
     }
 
     if clip_empty {
         clip_list = clip_list.child(empty_hint(
             icons::CLIPBOARD,
-            "Nothing copied yet. Text you copy shows up here.",
+            "Nothing copied yet. Enable history in Settings → Clipboard, then copied text and images show up here.",
         ));
+    } else {
+        clip_list = clip_list.child(
+            div()
+                .text_size(px(theme.typography.micro))
+                .text_color(color(theme.ink_faint))
+                .child("Search everything with >clip in the launcher."),
+        );
     }
 
     let mut drive_list = div().flex().flex_col().gap(px(6.0));
@@ -1375,6 +2205,57 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
+    // Recording options for the *next* recording: microphone capture and
+    // GIF export. The GIF chip only appears when ffmpeg can do the export.
+    let show_rec_toggles = state.overlays.tools.recording_available
+        || state.overlays.tools.ffmpeg_available
+        || state.overlays.tools.editor_available;
+    let mut rec_toggles = div().flex().flex_wrap().gap(px(8.0));
+    if state.overlays.tools.recording_available {
+        let model_mic = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(theme, "Microphone", state.overlays.tools.record_mic).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_mic.update(cx, |m, cx| {
+                        m.state.overlays.tools.toggle_record_mic();
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+    }
+    if state.overlays.tools.ffmpeg_available {
+        let model_gif = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(theme, "GIF output", state.overlays.tools.record_as_gif).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_gif.update(cx, |m, cx| {
+                        m.state.overlays.tools.toggle_record_as_gif();
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+    }
+    if state.overlays.tools.editor_available {
+        let model_annotate = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(
+                theme,
+                "Annotate",
+                state.overlays.tools.annotate_after_capture,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_annotate.update(cx, |m, cx| {
+                    m.state.overlays.tools.toggle_annotate();
+                    cx.notify();
+                });
+            }),
+        );
+    }
+
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -1418,12 +2299,32 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                             .file_name()
                                             .map(|name| name.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| path.display().to_string());
-                                        OsdFeedback::show(
-                                            "Capture",
-                                            format!("Saved {name}"),
-                                            "capture",
-                                            None,
-                                        )
+                                        // Optional annotate step: hand the PNG
+                                        // to satty/swappy when toggled on.
+                                        let detail = if model_task
+                                            .read(cx)
+                                            .state
+                                            .overlays
+                                            .tools
+                                            .annotate_after_capture
+                                        {
+                                            match crate::live::screenshot_editor() {
+                                                Some(editor) => {
+                                                    match crate::live::launch_editor(editor, path) {
+                                                        Ok(()) => {
+                                                            format!(
+                                                                "Saved {name} \u{00b7} {editor}"
+                                                            )
+                                                        }
+                                                        Err(_) => format!("Saved {name}"),
+                                                    }
+                                                }
+                                                None => format!("Saved {name}"),
+                                            }
+                                        } else {
+                                            format!("Saved {name}")
+                                        };
+                                        OsdFeedback::show("Capture", detail, "capture", None)
                                     }
                                     Err(error) => {
                                         tracing::warn!(%error, "screenshot failed");
@@ -1441,27 +2342,164 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         .detach();
                     },
                 ))
-                .child(caldera_button(theme, "Record screen", false).on_mouse_down(
+                .child(
+                    caldera_button(
+                        theme,
+                        if state.overlays.tools.recorder_pid.is_some() || state.recording {
+                            "Stop recording"
+                        } else {
+                            "Record screen"
+                        },
+                        state.overlays.tools.recorder_pid.is_some() || state.recording,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let (demo, pid, path, mic, gif) = {
+                            let tools = &model_rec.read(cx).state.overlays.tools;
+                            (
+                                model_rec.read(cx).state.demo,
+                                tools.recorder_pid,
+                                tools.recording_path.clone(),
+                                tools.record_mic,
+                                tools.record_as_gif,
+                            )
+                        };
+                        if demo {
+                            let rec = model_rec.update(cx, |m, cx| {
+                                m.state.recording = !m.state.recording;
+                                cx.notify();
+                                m.state.recording
+                            });
+                            ShellModel::show_osd(
+                                &model_rec,
+                                OsdFeedback::show(
+                                    "Recorder",
+                                    if rec { "Recording active" } else { "Stopped" },
+                                    "capture",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        if let (Some(pid), Some(path)) = (pid, path) {
+                            // SIGINT finalizes the file; the GIF export (if
+                            // toggled) runs right after, still off-thread.
+                            spawn_backend(
+                                model_rec.clone(),
+                                cx,
+                                move || crate::live::finish_recording(pid, &path, gif),
+                                |m, result| {
+                                    m.state.overlays.tools.recorder_pid = None;
+                                    m.state.overlays.tools.recording_path = None;
+                                    m.state.recording = false;
+                                    match result {
+                                        Ok(final_path) => {
+                                            let name = final_path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| {
+                                                    final_path.display().to_string()
+                                                });
+                                            Some(OsdFeedback::show(
+                                                "Recording saved",
+                                                name,
+                                                "capture",
+                                                None,
+                                            ))
+                                        }
+                                        Err(error) => Some(OsdFeedback::show(
+                                            "Recording issue",
+                                            error,
+                                            "capture",
+                                            None,
+                                        )),
+                                    }
+                                },
+                            );
+                            return;
+                        }
+                        // Dismiss the sheet so it is not recorded, then start
+                        // the recorder with the toggled options.
+                        model_rec.update(cx, |m, cx| {
+                            m.state.close_all_sheets();
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_rec, cx);
+                        spawn_backend(
+                            model_rec.clone(),
+                            cx,
+                            move || crate::live::start_recording(mic),
+                            move |m, result| match result {
+                                Ok((pid, path)) => {
+                                    m.state.overlays.tools.recorder_pid = Some(pid);
+                                    m.state.overlays.tools.recording_path = Some(path);
+                                    m.state.recording = true;
+                                    let detail = match (mic, gif) {
+                                        (true, true) => "With microphone \u{00b7} GIF on stop",
+                                        (true, false) => "With microphone",
+                                        (false, true) => "GIF on stop",
+                                        (false, false) => "Screen only",
+                                    };
+                                    Some(OsdFeedback::show("Recording", detail, "capture", None))
+                                }
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Recording failed",
+                                    error,
+                                    "capture",
+                                    None,
+                                )),
+                            },
+                        );
+                    }),
+                ),
+        )
+        .when(show_rec_toggles, |el| el.child(rec_toggles))
+        .when(ocr_available, |el| {
+            el.child(div().flex().gap(px(8.0)).child(
+                caldera_button(theme, "Text from screenshot", false).on_mouse_down(
                     MouseButton::Left,
                     move |_, _, cx| {
-                        let rec = model_rec.update(cx, |m, cx| {
-                            m.state.recording = !m.state.recording;
+                        if model_ocr.read(cx).state.demo {
+                            ShellModel::show_osd(
+                                &model_ocr,
+                                OsdFeedback::show(
+                                    "Text copied",
+                                    "Recognized text is on the clipboard (demo)",
+                                    "clipboard",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        // Dismiss the sheet first so the region selector
+                        // and capture never include it.
+                        model_ocr.update(cx, |m, cx| {
+                            m.state.close_all_sheets();
                             cx.notify();
-                            m.state.recording
                         });
-                        ShellModel::show_osd(
-                            &model_rec,
-                            OsdFeedback::show(
-                                "Recorder",
-                                if rec { "Recording active" } else { "Stopped" },
-                                "capture",
-                                None,
-                            ),
+                        ShellModel::sync_sheet_window(&model_ocr, cx);
+                        spawn_backend(
+                            model_ocr.clone(),
                             cx,
+                            crate::live::capture_region_ocr,
+                            |_model, result| match result {
+                                Ok(text) => Some(OsdFeedback::show(
+                                    "Text copied",
+                                    crate::live::ocr_preview(&text, 64),
+                                    "clipboard",
+                                    None,
+                                )),
+                                Err(error) if error.contains("cancelled") => None,
+                                Err(error) => {
+                                    Some(OsdFeedback::show("OCR failed", error, "clipboard", None))
+                                }
+                            },
                         );
                     },
-                )),
-        )
+                ),
+            ))
+        })
         .child(
             div()
                 .flex()
@@ -1563,6 +2601,386 @@ pub fn render_tray(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
         .child(list)
 }
 
+/// Wallpaper picker: thumbnail grid over the configured folders, plus the
+/// automatic-rotation interval. Candidates and previews are scanned and
+/// decoded off the UI thread (see `ShellModel::sync_sheet_window`).
+pub fn render_wallpaper(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+    let (current, candidates, thumbs, loading, rotation) = {
+        let m = model.read(cx);
+        (
+            m.wallpaper.clone(),
+            m.wallpaper_candidates.clone(),
+            m.wallpaper_thumbs.clone(),
+            m.wallpaper_loading,
+            m.state.wallpaper_rotation_minutes,
+        )
+    };
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+
+    let mut grid = div().flex().flex_wrap().gap(px(10.0));
+    for candidate in &candidates {
+        let selected = current == candidate.to_string_lossy();
+        let name = candidate
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let model_tile = model.clone();
+        let path_string = candidate.to_string_lossy().into_owned();
+        let tile = caldera_card(theme, selected)
+            .w(px(144.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if model_tile.read(cx).state.demo {
+                    model_tile.update(cx, |m, cx| {
+                        m.wallpaper = path_string.clone();
+                        m.wallpaper_rotated_at = Some(std::time::Instant::now());
+                        m.state.refresh_theme();
+                        cx.notify();
+                    });
+                    return;
+                }
+                crate::gpui_app::set_wallpaper(&model_tile, path_string.clone(), true, cx);
+            })
+            .child(match thumbs.get(candidate) {
+                Some(thumb) => gpui::img(thumb.clone())
+                    .w(px(132.0))
+                    .h(px(84.0))
+                    .flex_none()
+                    .into_any_element(),
+                None => div()
+                    .w(px(132.0))
+                    .h(px(84.0))
+                    .flex_none()
+                    .rounded(px(8.0))
+                    .bg(color(theme.control))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(color(theme.ink_faint))
+                    .child(icon(theme, icons::IMAGE, 22.0))
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .text_size(px(theme.typography.micro))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(if selected {
+                        theme.on_accent_container
+                    } else {
+                        theme.ink_dim
+                    }))
+                    .truncate()
+                    .child(name),
+            );
+        grid = grid.child(tile);
+    }
+
+    let mut rotation_row = div().flex().flex_wrap().gap(px(8.0));
+    for (minutes, label) in [
+        (0_u32, "Off"),
+        (30, "30 min"),
+        (60, "Hourly"),
+        (360, "6 hours"),
+        (720, "12 hours"),
+        (1440, "Daily"),
+    ] {
+        let model_rot = model.clone();
+        rotation_row = rotation_row.child(chip(theme, label, rotation == minutes).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, minutes) = model_rot.update(cx, |m, cx| {
+                    m.state.wallpaper_rotation_minutes = minutes;
+                    cx.notify();
+                    (m.state.demo, m.state.wallpaper_rotation_minutes)
+                });
+                ShellModel::show_osd(
+                    &model_rot,
+                    OsdFeedback::show(
+                        "Rotation",
+                        if minutes == 0 {
+                            "Off".into()
+                        } else {
+                            format!("Every {minutes} minutes")
+                        },
+                        "settings",
+                        None,
+                    ),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        model_rot.clone(),
+                        cx,
+                        move || crate::backends::persist_wallpaper_rotation(minutes),
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => Some(OsdFeedback::show(
+                                "Rotation failed",
+                                error,
+                                "settings",
+                                None,
+                            )),
+                        },
+                    );
+                }
+            },
+        ));
+    }
+
+    let body = if candidates.is_empty() {
+        div().flex().flex_col().gap(px(6.0)).child(empty_state(
+            theme,
+            icons::IMAGE,
+            if loading {
+                "Loading wallpapers…"
+            } else {
+                "No wallpapers found. Add images to ~/Pictures/Wallpapers or list folders in [preferences.desktop]."
+            },
+        ))
+    } else {
+        grid
+    };
+
+    glass_surface(theme)
+        .w(px(500.0))
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(sheet_header(
+            model,
+            cx,
+            "Wallpapers",
+            "PREVIEWS · ROTATION".into(),
+            true,
+        ))
+        .child(body)
+        .child(section_divider(theme))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("ROTATE AUTOMATICALLY"),
+                )
+                .child(rotation_row),
+        )
+}
+
+/// First-login setup: wallpaper, accent, touchpad natural scroll and a
+/// keyboard-layout hint. Every choice persists immediately; Finish writes
+/// the config once more so the sheet never appears again.
+pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+    let (current_wallpaper, candidates, loading) = {
+        let m = model.read(cx);
+        (
+            m.wallpaper.clone(),
+            m.wallpaper_candidates.clone(),
+            m.wallpaper_loading,
+        )
+    };
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let accent = theme.accent_kind;
+    let layouts = state.input.layouts.clone();
+
+    let mut walls = div().flex().flex_wrap().gap(px(8.0));
+    for candidate in candidates.iter().take(6) {
+        let model_w = model.clone();
+        let path_string = candidate.to_string_lossy().into_owned();
+        let label = candidate
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        walls = walls.child(
+            chip(
+                theme,
+                label,
+                current_wallpaper == candidate.to_string_lossy(),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if model_w.read(cx).state.demo {
+                    model_w.update(cx, |m, cx| {
+                        m.wallpaper = path_string.clone();
+                        m.state.refresh_theme();
+                        cx.notify();
+                    });
+                    return;
+                }
+                crate::gpui_app::set_wallpaper(&model_w, path_string.clone(), true, cx);
+            }),
+        );
+    }
+    if candidates.is_empty() {
+        walls = walls.child(
+            div()
+                .text_size(px(theme.typography.micro))
+                .text_color(color(theme.ink_faint))
+                .child(if loading {
+                    "Loading wallpapers…"
+                } else {
+                    "Using the shipped Caldera wallpaper."
+                }),
+        );
+    }
+    let model_more = model.clone();
+    walls = walls.child(chip(theme, "More wallpapers…", false).on_mouse_down(
+        MouseButton::Left,
+        move |_, _, cx| {
+            model_more.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Wallpaper);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(&model_more, cx);
+        },
+    ));
+
+    let mut accents = div().flex().gap(px(8.0));
+    for (kind, label) in [
+        (Accent::Dynamic, "Wallpaper"),
+        (Accent::Blue, "Blue"),
+        (Accent::Cyan, "Cyan"),
+        (Accent::Violet, "Violet"),
+        (Accent::Mint, "Mint"),
+    ] {
+        let model_a = model.clone();
+        accents = accents.child(chip(theme, label, accent == kind).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, accent, reduced, high_contrast, scale) = model_a.update(cx, |m, cx| {
+                    m.state.set_accent(kind);
+                    cx.notify();
+                    (
+                        m.state.demo,
+                        m.state.theme.accent_kind,
+                        m.state.theme.reduced_effects,
+                        m.state.theme.high_contrast,
+                        m.state.theme.scale,
+                    )
+                });
+                if !demo {
+                    persist_appearance(model_a.clone(), accent, reduced, high_contrast, scale, cx);
+                }
+            },
+        ));
+    }
+
+    let model_finish = model.clone();
+    let section = |title: &'static str| {
+        div()
+            .font_family(theme.typography.mono)
+            .text_size(px(theme.typography.micro))
+            .text_color(color(theme.ink_faint))
+            .child(title)
+    };
+
+    glass_surface(theme)
+        .w(px(SHEET_WIDTH))
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(sheet_header(
+            model,
+            cx,
+            "Welcome to Hyprlume",
+            "FIRST LOGIN SETUP".into(),
+            true,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section("WALLPAPER"))
+                .child(walls),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section("ACCENT"))
+                .child(accents),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(section("KEYBOARD"))
+                .child(
+                    div()
+                        .text_size(px(theme.typography.body))
+                        .child(format!("Keyboard layout: {layouts}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(
+                            "Layouts come from your compositor config; switch them from the bar.",
+                        ),
+                ),
+        )
+        .child(caldera_button(theme, "Finish setup", true).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, accent, reduced, high_contrast, scale, input) =
+                    model_finish.update(cx, |m, cx| {
+                        let values = (
+                            m.state.demo,
+                            m.state.theme.accent_kind,
+                            m.state.theme.reduced_effects,
+                            m.state.theme.high_contrast,
+                            m.state.theme.scale,
+                            m.state.input.clone(),
+                        );
+                        m.state.close_all_sheets();
+                        cx.notify();
+                        values
+                    });
+                ShellModel::sync_sheet_window(&model_finish, cx);
+                ShellModel::show_osd(
+                    &model_finish,
+                    OsdFeedback::show("Welcome", "Hyprlume is set up", "settings", None),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        model_finish.clone(),
+                        cx,
+                        move || {
+                            crate::backends::persist_appearance(
+                                accent,
+                                reduced,
+                                high_contrast,
+                                scale,
+                            )?;
+                            crate::backends::persist_input(input)
+                        },
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => {
+                                Some(OsdFeedback::show("Setup failed", error, "settings", None))
+                            }
+                        },
+                    );
+                }
+            },
+        ))
+}
+
 /// Settings overlay (Caldera Prism accent, Liquid Glass / Reduced Effects, High Contrast, UI Scale).
 pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
@@ -1608,7 +3026,12 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     }
 
     let mut scales = div().flex().gap(px(8.0));
-    for (val, label) in [(0.90_f32, "90%"), (1.00, "100%"), (1.10, "110%")] {
+    for (val, label) in [
+        (0.90_f32, "90%"),
+        (1.00, "100%"),
+        (1.10, "110%"),
+        (1.20, "120%"),
+    ] {
         let model_s = model.clone();
         let active = (scale - val).abs() < 0.03;
         scales = scales.child(chip(theme, label, active).on_mouse_down(
@@ -1637,8 +3060,169 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
         ));
     }
 
+    // Top-bar modules: on/off chips. Order and sections are set in
+    // `[preferences.bar]` of config.toml.
+    let mut bar_modules = div().flex().flex_wrap().gap(px(8.0));
+    for module in hyprlume_services::config::BarModule::ALL {
+        let model_b = model.clone();
+        bar_modules = bar_modules.child(
+            chip(theme, module.label(), state.bar.shows(module))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    toggle_bar_module(&model_b, module, cx)
+                }),
+        );
+    }
+
+    // Control Center tiles (#18): toggle chips plus reorder arrows; the
+    // visible order is the order rows render here.
+    let mut cc_rows = div().flex().flex_col().gap(px(6.0));
+    for tile in hyprlume_services::config::CcTile::ALL {
+        let visible = state.cc_tile_visible(tile);
+        let model_t = model.clone();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .child(chip(theme, tile.label(), visible).on_mouse_down(
+                        MouseButton::Left,
+                        move |_, _, cx| {
+                            mutate_cc_tiles(
+                                &model_t,
+                                |s| {
+                                    let on = !s.cc_tile_visible(tile);
+                                    s.set_cc_tile(tile, on);
+                                },
+                                cx,
+                            );
+                        },
+                    )),
+            );
+        if visible {
+            let model_l = model.clone();
+            let model_r = model.clone();
+            row = row
+                .child(
+                    icon_button(theme, "‹").on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        mutate_cc_tiles(&model_l, |s| s.move_cc_tile(tile, -1), cx);
+                    }),
+                )
+                .child(icon_button(theme, "›").on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        mutate_cc_tiles(&model_r, |s| s.move_cc_tile(tile, 1), cx);
+                    },
+                ));
+        }
+        cc_rows = cc_rows.child(row);
+    }
+
     let model_fx = model.clone();
     let model_hc = model.clone();
+    let model_wall = model.clone();
+    let model_theme = model.clone();
+    let model_text = model.clone();
+    let (clip_enabled, clip_retention) = {
+        let s = &model.read(cx).state;
+        (s.clipboard_enabled, s.clipboard_retention)
+    };
+    let mut clip_row = div().flex().flex_wrap().gap(px(8.0));
+    {
+        let m = model.clone();
+        clip_row = clip_row.child(
+            chip(
+                theme,
+                if clip_enabled {
+                    "History · On"
+                } else {
+                    "History · Off"
+                },
+                clip_enabled,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let (demo, enabled, retention) = m.update(cx, |m, cx| {
+                    m.state.clipboard_enabled = !m.state.clipboard_enabled;
+                    cx.notify();
+                    (
+                        m.state.demo,
+                        m.state.clipboard_enabled,
+                        m.state.clipboard_retention,
+                    )
+                });
+                ShellModel::show_osd(
+                    &m,
+                    OsdFeedback::show(
+                        "Clipboard history",
+                        if enabled { "On" } else { "Off" },
+                        "settings",
+                        None,
+                    ),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        m.clone(),
+                        cx,
+                        move || crate::backends::persist_clipboard_history(enabled, retention),
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => Some(OsdFeedback::show(
+                                "Clipboard failed",
+                                error,
+                                "settings",
+                                None,
+                            )),
+                        },
+                    );
+                }
+            }),
+        );
+    }
+    for retention in ClipboardRetention::ALL {
+        let m = model.clone();
+        clip_row = clip_row.child(
+            chip(theme, retention.label(), clip_retention == retention).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    let (demo, enabled, retention, entries) = m.update(cx, |m, cx| {
+                        m.state.clipboard_retention = retention;
+                        let changed = m.state.prune_clipboard(crate::launch_history::now_secs());
+                        if changed {
+                            m.state.launcher.clipboard = m.state.overlays.tools.clipboard.clone();
+                        }
+                        cx.notify();
+                        (
+                            m.state.demo,
+                            m.state.clipboard_enabled,
+                            m.state.clipboard_retention,
+                            m.state.overlays.tools.clipboard.clone(),
+                        )
+                    });
+                    if !demo {
+                        spawn_backend(
+                            m.clone(),
+                            cx,
+                            move || {
+                                crate::backends::persist_clipboard_history(enabled, retention)?;
+                                crate::clipboard_store::save(&entries)
+                            },
+                            |_model, result| match result {
+                                Ok(()) => None,
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Clipboard failed",
+                                    error,
+                                    "settings",
+                                    None,
+                                )),
+                            },
+                        );
+                    }
+                },
+            ),
+        );
+    }
 
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
@@ -1653,6 +3237,15 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
             "CALDERA PRISM".into(),
             true,
         ))
+        // Settings outgrew the screen: everything under the header scrolls.
+        .child(
+            div()
+                .id("settings-body")
+                .overflow_y_scroll()
+                .max_h(px(SETTINGS_BODY_MAX_HEIGHT))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
         .child(
             div()
                 .flex()
@@ -1666,6 +3259,98 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("ACCENT"),
                 )
                 .child(accents),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("WALLPAPER"),
+                )
+                .child(chip(theme, "Choose wallpaper…", false).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        model_wall.update(cx, |m, cx| {
+                            m.state.open_sheet(ActiveSheet::Wallpaper);
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_wall, cx);
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("APP THEME"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if state.export_app_theme {
+                                    "Export palette to apps · On"
+                                } else {
+                                    "Export palette to apps · Off"
+                                },
+                                state.export_app_theme,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                toggle_app_theme_export(&model_theme, cx)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Writes Hyprlume-owned GTK, foot and kitty files; your own configs are never overwritten.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("TOP BAR"),
+                )
+                .child(bar_modules),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("CONTROL CENTER"),
+                )
+                .child(cc_rows),
         )
         .child(
             div()
@@ -1775,6 +3460,232 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                 )
                 .child(scales),
         )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("ACCESSIBILITY"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if scale >= 1.18 {
+                                    "Larger text · On (120%)"
+                                } else {
+                                    "Larger text · Off"
+                                },
+                                scale >= 1.18,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let model_t = model_text.clone();
+                                let (demo, accent, reduced, high_contrast, scale) =
+                                    model_t.update(cx, |m, cx| {
+                                        let next = if m.state.theme.scale >= 1.18 {
+                                            1.0
+                                        } else {
+                                            1.20
+                                        };
+                                        m.state.set_scale(next);
+                                        cx.notify();
+                                        (
+                                            m.state.demo,
+                                            m.state.theme.accent_kind,
+                                            m.state.theme.reduced_effects,
+                                            m.state.theme.high_contrast,
+                                            m.state.theme.scale,
+                                        )
+                                    });
+                                ShellModel::show_osd(
+                                    &model_t,
+                                    OsdFeedback::show(
+                                        "Text size",
+                                        if scale >= 1.18 {
+                                            "Larger text on (120%)"
+                                        } else {
+                                            "Text size 100%"
+                                        },
+                                        "settings",
+                                        None,
+                                    ),
+                                    cx,
+                                );
+                                if !demo {
+                                    persist_appearance(
+                                        model_t.clone(),
+                                        accent,
+                                        reduced,
+                                        high_contrast,
+                                        scale,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Grayscale and colour-blind filters need compositor support; hyprlume-comp does not expose them yet. High contrast is under Motion & Contrast.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("SETTINGS BACKUP"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child({
+                                    let model_exp = model.clone();
+                                    chip(theme, "Export settings…", false).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            if model_exp.read(cx).state.demo {
+                                                ShellModel::show_osd(
+                                                    &model_exp,
+                                                    OsdFeedback::show(
+                                                        "Settings backup",
+                                                        "Unavailable in demo",
+                                                        "settings",
+                                                        None,
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            spawn_backend(
+                                                model_exp.clone(),
+                                                cx,
+                                                crate::backends::export_settings,
+                                                |_model, result| match result {
+                                                    Ok(path) => Some(OsdFeedback::show(
+                                                        "Settings backup",
+                                                        format!("Saved {}", path.display()),
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                    Err(error) => Some(OsdFeedback::show(
+                                                        "Export failed",
+                                                        error,
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                },
+                                            );
+                                        },
+                                    )
+                                })
+                                .child({
+                                    let model_imp = model.clone();
+                                    chip(theme, "Import settings…", false).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            if model_imp.read(cx).state.demo {
+                                                ShellModel::show_osd(
+                                                    &model_imp,
+                                                    OsdFeedback::show(
+                                                        "Settings backup",
+                                                        "Unavailable in demo",
+                                                        "settings",
+                                                        None,
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            spawn_backend(
+                                                model_imp.clone(),
+                                                cx,
+                                                crate::backends::import_settings,
+                                                |_model, result| match result {
+                                                    Ok(backup) => Some(OsdFeedback::show(
+                                                        "Settings imported",
+                                                        format!(
+                                                            "Previous settings backed up at {}",
+                                                            backup.display()
+                                                        ),
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                    Err(error) => Some(OsdFeedback::show(
+                                                        "Import failed",
+                                                        error,
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                },
+                                            );
+                                        },
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "~/Downloads/hyprlume-settings.tar.gz · import backs up current settings first and rejects unsafe archives.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("CLIPBOARD"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(clip_row)
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Opt-in history for copied text and images. Turning it off stops collection; existing entries stay until they age out.",
+                                ),
+                        ),
+                ),
+        )
+        )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1831,8 +3742,9 @@ fn empty_state(theme: &CalderaTheme, glyph: &'static str, text: &'static str) ->
         .bg(color(theme.card))
         .text_size(px(theme.typography.caption))
         .text_color(color(theme.ink_faint))
-        .child(icon(theme, glyph, 14.0))
-        .child(text)
+        .child(div().flex_none().child(icon(theme, glyph, 14.0)))
+        // Wraps instead of running past the card edge.
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// Monospace micro caption used for every eyebrow label in the drawer.
@@ -2025,28 +3937,104 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
         weeks = weeks.child(row);
     }
 
-    card.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
+    let mut card = card
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(theme.typography.editorial)
+                        .text_size(px(theme.typography.title))
+                        .text_color(color(theme.ink))
+                        .child(format!("{} {}", calendar.month_name, calendar.year)),
+                )
+                .child(micro_label(
+                    &theme,
+                    calendar
+                        .today
+                        .map(|day| format!("TODAY {day}"))
+                        .unwrap_or_else(|| format!("{:02}", calendar.month)),
+                )),
+        )
+        .child(weekdays)
+        .child(weeks);
+
+    // Events under the grid: today's list when the month knows its today,
+    // otherwise the next few upcoming. Only shown when sources are
+    // configured (or demo data is seeded), so unconfigured shells stay clean.
+    let state = &model.read(cx).state;
+    let show_events =
+        state.demo || !state.calendar_sources.is_empty() || !state.calendar_events.is_empty();
+    if show_events {
+        let (label, day_events): (&str, Vec<&crate::calendar::CalendarEvent>) = match calendar.today
+        {
+            Some(day) => (
+                "TODAY",
+                crate::calendar::events_on(
+                    &state.calendar_events,
+                    (calendar.year, calendar.month, day),
+                ),
+            ),
+            None => (
+                "UPCOMING",
+                crate::calendar::upcoming(
+                    &state.calendar_events,
+                    (calendar.year, calendar.month, 1),
+                    3,
+                ),
+            ),
+        };
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        if day_events.is_empty() {
+            list = list.child(
                 div()
-                    .font_family(theme.typography.editorial)
-                    .text_size(px(theme.typography.title))
-                    .text_color(color(theme.ink))
-                    .child(format!("{} {}", calendar.month_name, calendar.year)),
-            )
-            .child(micro_label(
-                &theme,
-                calendar
-                    .today
-                    .map(|day| format!("TODAY {day}"))
-                    .unwrap_or_else(|| format!("{:02}", calendar.month)),
-            )),
-    )
-    .child(weekdays)
-    .child(weeks)
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_faint))
+                    .child("No events"),
+            );
+        } else {
+            for event in day_events.into_iter().take(4) {
+                let mut title = event.title.clone();
+                if let Some(location) = &event.location {
+                    title.push_str(" \u{00b7} ");
+                    title.push_str(location);
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .flex_none()
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.micro))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.accent))
+                                .child(event.when_label().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(theme.typography.caption))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(theme.ink_dim))
+                                .child(title),
+                        ),
+                );
+            }
+        }
+        card = card
+            .child(div().py(px(2.0)).child(section_divider(&theme)))
+            .child(micro_label(&theme, format!("EVENTS \u{00b7} {label}")))
+            .child(list);
+    }
+
+    card
 }
 
 /// Now Playing card: MPRIS identity, title/artist, transport controls and
@@ -2300,6 +4288,154 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         )
 }
 
+/// Debounce window for scratchpad saves: a save only lands when no newer
+/// keystroke has bumped the generation in the meantime. 600 ms feels
+/// instant but collapses a typing burst into one file write.
+const NOTES_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Schedule a debounced notes save on the background executor. Called after
+/// every edit keystroke; superseded timers no-op via the generation check,
+/// so the file is written once, shortly after typing pauses.
+pub(crate) fn schedule_notes_save(model: &Entity<ShellModel>, cx: &mut gpui::App) {
+    let (generation, text, path, demo) = {
+        let state = &model.read(cx).state;
+        (
+            state.notes.generation,
+            state.notes.text.clone(),
+            crate::notes::notes_path(),
+            state.demo,
+        )
+    };
+    if demo {
+        return;
+    }
+    let model_task = model.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(NOTES_SAVE_DEBOUNCE).await;
+        let still_current = cx.update(|cx| {
+            model_task.update(cx, |m, _| {
+                m.state.notes.generation == generation && !m.state.demo
+            })
+        });
+        if !still_current {
+            return;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async move { crate::notes::save_notes(&path, &text) })
+            .await;
+        if let Err(error) = result {
+            cx.update(|cx| {
+                ShellModel::show_osd(
+                    &model_task,
+                    OsdFeedback::show("Notes failed", error, "notes", None),
+                    cx,
+                );
+            });
+        }
+    })
+    .detach();
+}
+
+/// Quick-notes scratchpad card: persisted plain text, click Edit to type
+/// (the sheet key handler routes keys here while editing; Esc finishes).
+fn notes_card(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = state.theme.clone();
+    let editing = state.notes.editing;
+    let model_edit = model.clone();
+    let model_card = model.clone();
+
+    let (lines, more) = crate::notes::preview_lines(&state.notes.text);
+    let mut body = div().flex().flex_col().gap(px(1.0));
+    if state.notes.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_faint))
+                .child(if editing {
+                    "Type your note\u{2026} Esc to finish."
+                } else {
+                    "Nothing here yet. Click Edit and start typing."
+                }),
+        );
+    } else {
+        for line in lines {
+            body = body.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(theme.ink_dim))
+                    .child(if line.is_empty() {
+                        "\u{00a0}".to_owned()
+                    } else {
+                        line
+                    }),
+            );
+        }
+        if more {
+            body = body.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_faint))
+                    .child("\u{2026}"),
+            );
+        }
+    }
+
+    let mut panel = frosted_panel(&theme)
+        .p(px(14.0))
+        .border_color(color(theme.divider));
+    if editing {
+        panel = panel.border_color(color(theme.accent));
+    }
+    panel
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            if !model_card.read(cx).state.notes.editing {
+                model_card.update(cx, |m, cx| {
+                    m.state.notes.set_editing(true);
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_color(color(theme.accent)).child(icon(
+                    &theme,
+                    icons::STICKY_NOTE,
+                    16.0,
+                )))
+                .child(micro_label(&theme, "QUICK NOTES"))
+                .child(div().flex_1())
+                .child(
+                    chip(&theme, if editing { "Done" } else { "Edit" }, editing).on_mouse_down(
+                        MouseButton::Left,
+                        move |event, _, cx| {
+                            cx.stop_propagation();
+                            let _ = event;
+                            let now_editing = model_edit.update(cx, |m, cx| {
+                                let next = !m.state.notes.editing;
+                                m.state.notes.set_editing(next);
+                                cx.notify();
+                                next
+                            });
+                            if !now_editing && !model_edit.read(cx).state.demo {
+                                schedule_notes_save(&model_edit, cx);
+                            }
+                        },
+                    ),
+                ),
+        )
+        .child(body)
+}
+
 /// Volume and brightness pill sliders.
 fn dashboard_sliders(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
     div()
@@ -2342,6 +4478,7 @@ fn render_dashboard_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
                 )
                 .child(dashboard_calendar_card(model, cx)),
         )
+        .child(notes_card(model, cx))
         .child(dashboard_toggles(model, cx))
         .child(dashboard_sliders(model, cx))
 }
@@ -2883,7 +5020,12 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
     }
 
     let mut scales = div().flex().gap(px(8.0));
-    for (value, label) in [(0.90_f32, "90%"), (1.00, "100%"), (1.10, "110%")] {
+    for (value, label) in [
+        (0.90_f32, "90%"),
+        (1.00, "100%"),
+        (1.10, "110%"),
+        (1.20, "120%"),
+    ] {
         let model_scale = model.clone();
         let active = (scale - value).abs() < 0.03;
         scales = scales.child(chip(&theme, label, active).on_mouse_down(
@@ -3081,12 +5223,184 @@ fn render_system_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         .child(appearance_panel(model, cx))
 }
 
+/// Rounded whole degrees for a temperature readout.
+fn whole_degrees(celsius: f64) -> i32 {
+    celsius.round() as i32
+}
+
+/// Weather segment: current conditions card over a 7-day strip (Open-Meteo).
+fn render_weather_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = state.theme.clone();
+    let snapshot = state.weather.clone();
+
+    let Some(snapshot) = snapshot else {
+        let detail = if state.weather_config.is_configured() {
+            "Weather unavailable. Check your connection; it retries every 30 minutes."
+        } else {
+            "Set a city or latitude/longitude under [preferences.weather] in config.toml."
+        };
+        return div().flex().flex_col().gap(px(12.0)).w_full().child(
+            frosted_panel(&theme)
+                .p(px(14.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(icon(&theme, icons::CLOUD, 22.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.title))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.ink))
+                                .child("No weather yet"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.caption))
+                                .text_color(color(theme.ink_dim))
+                                .child(detail),
+                        ),
+                ),
+        );
+    };
+
+    let mut week = div().flex().gap(px(8.0)).w_full();
+    for day in &snapshot.daily {
+        week = week.child(
+            frosted_panel(&theme)
+                .flex_1()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(format!(
+                            "{} {}",
+                            crate::weather::weekday_label(&day.date),
+                            crate::weather::day_of_month(&day.date)
+                        )),
+                )
+                .child(div().text_color(color(theme.accent)).child(icon(
+                    &theme,
+                    crate::weather::condition_icon(day.weather_code, true),
+                    18.0,
+                )))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.caption))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color(theme.ink))
+                        .child(format!(
+                            "{}\u{00b0} / {}\u{00b0}",
+                            whole_degrees(day.temp_max_c),
+                            whole_degrees(day.temp_min_c)
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(crate::weather::condition_label(day.weather_code, true)),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .w_full()
+        .child(
+            frosted_panel(&theme)
+                .p(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .size(px(64.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(theme.accent_tint))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(theme.accent))
+                        .child(icon(&theme, snapshot.condition_icon(), 30.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.headline * 2.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .line_height(px(theme.typography.headline * 2.2))
+                                .text_color(color(theme.ink))
+                                .child(format!("{}\u{00b0}C", whole_degrees(snapshot.temp_c))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.label))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.ink_dim))
+                                .child(snapshot.condition_label()),
+                        )
+                        .child(micro_label(&theme, snapshot.location.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(chip(
+                            &theme,
+                            format!(
+                                "Feels like {}\u{00b0}",
+                                whole_degrees(snapshot.feels_like_c)
+                            ),
+                            false,
+                        ))
+                        .child(chip(
+                            &theme,
+                            format!("Humidity {}%", snapshot.humidity_percent),
+                            false,
+                        ))
+                        .child(chip(
+                            &theme,
+                            format!("Wind {} km/h", whole_degrees(snapshot.wind_kph)),
+                            false,
+                        )),
+                ),
+        )
+        .child(micro_label(&theme, "7-DAY FORECAST"))
+        .child(week)
+        .child(micro_label(
+            &theme,
+            "Open-Meteo \u{00b7} updates every 30 minutes",
+        ))
+}
+
 /// Top-Center Morphing Liquid Glass Dashboard Drawer.
 ///
-/// One drawer surface, four segments: the hero Dashboard (clock, calendar,
-/// media, jewel toggles, luminous sliders), Media, Performance telemetry and
-/// the System hub. Every segment shares the segmented glass header and morphs
-/// the existing sheet window in place.
+/// One drawer surface, five segments: the hero Dashboard (clock, calendar,
+/// media, jewel toggles, luminous sliders), Media, Performance telemetry,
+/// the System hub and Weather. Every segment shares the segmented glass
+/// header and morphs the existing sheet window in place.
 pub fn render_dashboard(
     model: &Entity<ShellModel>,
     tab: DashboardTab,
@@ -3097,6 +5411,7 @@ pub fn render_dashboard(
         DashboardTab::Media => render_media_tab(model, cx),
         DashboardTab::Performance => render_performance_tab(model, cx),
         DashboardTab::System => render_system_tab(model, cx),
+        DashboardTab::Weather => render_weather_tab(model, cx),
     };
     let theme = model.read(cx).state.theme.clone();
 
@@ -3140,5 +5455,14 @@ mod tests {
             Some("0:30".to_owned())
         );
         assert_eq!(track_position_note(None, Some(120_000_000)), None);
+    }
+
+    #[test]
+    fn temperatures_round_to_whole_degrees() {
+        assert_eq!(whole_degrees(6.4), 6);
+        assert_eq!(whole_degrees(6.6), 7);
+        assert_eq!(whole_degrees(-3.5), -4);
+        assert_eq!(whole_degrees(-3.6), -4);
+        assert_eq!(whole_degrees(0.0), 0);
     }
 }

@@ -27,6 +27,15 @@ pub struct LaunchHistory {
     apps: HashMap<String, Usage>,
 }
 
+/// `$XDG_STATE_HOME/hyprlume/<name>` (or `~/.local/state/...`).
+pub(crate) fn state_file(name: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("hyprlume").join(name))
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -64,11 +73,7 @@ impl LaunchHistory {
     }
 
     fn path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-        Some(base.join("hyprlume/launch-history.json"))
+        state_file("launch-history.json")
     }
 
     /// Load the saved history; a missing or unreadable file means no history.

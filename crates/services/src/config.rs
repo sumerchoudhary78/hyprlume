@@ -3,7 +3,11 @@ pub use desktop::{AppColor, DesktopPreferences, QtStyle};
 mod input;
 mod preferences;
 pub use input::Input;
-pub use preferences::{Accent, Appearance, Idle, Preferences, Services, Shortcuts};
+pub use preferences::{
+    parse_hhmm, validate_quick_keys, Accent, Appearance, Bar, BarModule, Calendar, CcTile,
+    ClipboardRetention, ControlCenter, FocusWindow, Idle, NightLight, Notifications, Preferences,
+    Services, Shortcuts, Weather,
+};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,7 +38,7 @@ pub fn data_dir() -> PathBuf {
         .join("hyprlume")
 }
 
-pub(crate) fn config_dir() -> PathBuf {
+pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".config"))
