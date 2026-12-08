@@ -2188,9 +2188,9 @@ fn maybe_refresh_file_search(model: &Entity<ShellModel>, cx: &mut App) {
         }
         let launcher = &mut m.state.launcher;
         let query = launcher.query.clone();
-        let Some(rest) = query.strip_prefix('/').map(str::to_owned) else {
-            return None;
-        };
+        let stripped = query.strip_prefix('/');
+        stripped?;
+        let rest = stripped.unwrap().to_owned();
         if launcher.file_search_for == query {
             return None;
         }
