@@ -9,8 +9,7 @@
 //! - `hyprlume-osd`: optional standalone OSD pill
 
 use crate::gpui_overlays;
-use crate::overlays::{ActiveSheet, DashboardTab, PendingPowerAction};
-use crate::quick_settings::QuickTileId;
+use crate::overlays::{ActiveSheet, DashboardTab};
 use crate::state::{
     LauncherCommand, LauncherItem, LauncherMode, LauncherState, OsdFeedback, ShellState,
 };
@@ -26,8 +25,7 @@ use hyprlume_services::services::notifications::{
 };
 use hyprlume_ui::frame::{self, DrawerEdge};
 use hyprlume_ui::gpui_components::{
-    caldera_button, color, editorial_heading, glass_surface, icon, icon_button, progress_bar,
-    quick_tile, section_divider, segmented_glass_tabs, tactile_slider,
+    color, glass_surface, icon, icon_button, progress_bar, section_divider, segmented_glass_tabs,
 };
 use hyprlume_ui::icons;
 use hyprlume_ui::motion;
@@ -85,7 +83,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
     match sheet {
         ActiveSheet::Atlas => gpui::size(px(888.0), px(264.0)),
         ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
-        ActiveSheet::QuickSettings => gpui::size(px(440.0), px(440.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(440.0)),
         ActiveSheet::Dashboard(tab) => match tab {
             DashboardTab::Dashboard => gpui::size(px(760.0), px(520.0)),
             DashboardTab::Media => gpui::size(px(700.0), px(500.0)),
@@ -332,12 +330,15 @@ impl Render for BarView {
         let dnd = state.dnd;
         let sheet = state.active_sheet;
         let launcher_open = state.launcher.open;
-        let focused_title = state
+        // Like the macOS menu bar: the focused app's name, not its window title.
+        let focused_app = state
             .comp
             .windows
             .iter()
             .find(|w| w.is_focused)
-            .and_then(|w| w.title.clone().or_else(|| w.app_id.clone()));
+            .and_then(|w| w.app_id.as_deref())
+            .map(|id| state.launcher.app_display_name(id))
+            .filter(|name| !name.is_empty());
         let workspaces: Vec<(u8, bool, usize)> = state
             .comp
             .workspaces
@@ -430,16 +431,30 @@ impl Render for BarView {
             .min_w_0()
             .child(launcher)
             .child(workspace_row);
-        if let Some(title) = focused_title {
+        if let Some(name) = focused_app {
+            let model_windows = self.model.clone();
             left = left.child(
                 div()
-                    .max_w(px(360.0))
-                    .pl(px(6.0))
-                    .text_size(px(theme.typography.caption))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(color(theme.ink_dim))
-                    .truncate()
-                    .child(title),
+                    .max_w(px(280.0))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(theme.typography.body))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(color(theme.ink))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(theme.control)))
+                    // Click the app name to switch between open windows.
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        model_windows.update(cx, |m, cx| {
+                            m.state.toggle_launcher(LauncherMode::Windows);
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_windows, cx);
+                    })
+                    .child(div().truncate().child(name)),
             );
         }
 
@@ -1303,7 +1318,7 @@ impl Render for SheetHostView {
         let content = match sheet {
             ActiveSheet::Atlas => div(),
             ActiveSheet::Launcher(_) => render_launcher(&self.model, cx),
-            ActiveSheet::QuickSettings => render_quick_settings(&self.model, cx),
+            ActiveSheet::QuickSettings => crate::control_center::render(&self.model, cx),
             ActiveSheet::Dashboard(tab) => gpui_overlays::render_dashboard(&self.model, tab, cx),
             ActiveSheet::Sound => gpui_overlays::render_sound(&self.model, cx),
             ActiveSheet::Connections => gpui_overlays::render_connections(&self.model, cx),
@@ -1385,228 +1400,6 @@ impl Render for SheetHostView {
     }
 }
 
-/// Bento Quick Settings Deck with concentric Liquid Glass framing & tactile hardware sliders.
-fn render_quick_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
-    let state = &model.read(cx).state;
-    let theme = &state.theme;
-    let volume = state
-        .audio
-        .default_output()
-        .map(|d| if d.muted { 0.0 } else { d.volume })
-        .unwrap_or(0.0);
-    let volume_pct = (volume * 100.0).round() as u8;
-    let brightness_pct = state.quick_settings.brightness_percent;
-    let brightness = brightness_pct as f32 / 100.0;
-    let tiles = state
-        .quick_settings
-        .tiles(&state.audio, state.dnd, theme.reduced_effects, 0);
-
-    let mut grid = div().flex().flex_wrap().gap(px(10.0)).w_full();
-    for tile in tiles {
-        let model_tile = model.clone();
-        let tile_id = tile.id;
-        grid = grid.child(
-            quick_tile(theme, tile.badge, tile.title, tile.detail, tile.highlighted)
-                .w(px(196.0))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    handle_quick_tile_click(&model_tile, tile_id, cx);
-                }),
-        );
-    }
-
-    let model_close = model.clone();
-    let model_vol_dn = model.clone();
-    let model_vol_up = model.clone();
-    let model_br_dn = model.clone();
-    let model_br_up = model.clone();
-
-    glass_surface(theme)
-        .w(px(436.0))
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(editorial_heading(theme, "Quick settings")),
-                )
-                .child(icon_button(theme, "×").on_mouse_down(
-                    MouseButton::Left,
-                    move |_, _, cx| {
-                        model_close.update(cx, |m, cx| {
-                            m.state.close_all_sheets();
-                            cx.notify();
-                        });
-                        ShellModel::sync_sheet_window(&model_close, cx);
-                    },
-                )),
-        )
-        // Tactile hardware slider deck
-        .child(
-            div()
-                .p(px(14.0))
-                .rounded(px(theme.metrics.radius_card))
-                .bg(color(theme.glass_deep))
-                .border_1()
-                .border_color(color(theme.rim))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                // Output volume row
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typography.caption))
-                                        .text_color(color(theme.ink_dim))
-                                        .child("Output volume"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(icon_button(theme, "−").on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, _, cx| {
-                                                adjust_volume(&model_vol_dn, -0.10, cx);
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .w(px(36.0))
-                                                .flex()
-                                                .justify_center()
-                                                .font_family(theme.typography.mono)
-                                                .text_size(px(theme.typography.caption))
-                                                .text_color(color(theme.accent))
-                                                .child(format!("{volume_pct}%")),
-                                        )
-                                        .child(icon_button(theme, "+").on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, _, cx| {
-                                                adjust_volume(&model_vol_up, 0.10, cx);
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(tactile_slider(theme, volume, false)),
-                )
-                // Display brightness row
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(theme.typography.caption))
-                                        .text_color(color(theme.ink_dim))
-                                        .child("Display brightness"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(icon_button(theme, "−").on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, _, cx| {
-                                                adjust_brightness(&model_br_dn, -10, cx);
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .w(px(36.0))
-                                                .flex()
-                                                .justify_center()
-                                                .font_family(theme.typography.mono)
-                                                .text_size(px(theme.typography.caption))
-                                                .text_color(color(theme.accent))
-                                                .child(format!("{brightness_pct}%")),
-                                        )
-                                        .child(icon_button(theme, "+").on_mouse_down(
-                                            MouseButton::Left,
-                                            move |_, _, cx| {
-                                                adjust_brightness(&model_br_up, 10, cx);
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(tactile_slider(theme, brightness, true)),
-                ),
-        )
-        .child(grid)
-        .child(section_divider(theme))
-        .child({
-            let model_settings = model.clone();
-            let model_lock = model.clone();
-            let model_power = model.clone();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(caldera_button(theme, "Settings", false).on_mouse_down(
-                    MouseButton::Left,
-                    move |_, _, cx| {
-                        model_settings.update(cx, |m, cx| {
-                            m.state.open_sheet(ActiveSheet::Settings);
-                            cx.notify();
-                        });
-                        ShellModel::sync_sheet_window(&model_settings, cx);
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(caldera_button(theme, "Lock", false).on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_lock.update(cx, |m, cx| {
-                                    m.state.open_sheet(ActiveSheet::Power);
-                                    m.state.overlays.power.pending_confirm =
-                                        Some(PendingPowerAction::Lock);
-                                    cx.notify();
-                                });
-                                ShellModel::sync_sheet_window(&model_lock, cx);
-                            },
-                        ))
-                        .child(caldera_button(theme, "Power", true).on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                model_power.update(cx, |m, cx| {
-                                    m.state.open_sheet(ActiveSheet::Power);
-                                    cx.notify();
-                                });
-                                ShellModel::sync_sheet_window(&model_power, cx);
-                            },
-                        )),
-                )
-        })
-}
-
 pub(crate) fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App) {
     let (demo, pct) = model.update(cx, |m, cx| {
         let pct = m.state.audio.adjust_output_volume(delta);
@@ -1629,118 +1422,6 @@ pub(crate) fn adjust_volume(model: &Entity<ShellModel>, delta: f32, cx: &mut App
         OsdFeedback::show("Volume", format!("{pct}%"), "audio", Some(pct)),
         cx,
     );
-}
-
-pub(crate) fn adjust_brightness(model: &Entity<ShellModel>, delta: i16, cx: &mut App) {
-    let (demo, next) = model.update(cx, |m, cx| {
-        let cur = m.state.quick_settings.brightness_percent as i16;
-        let updated = (cur + delta).clamp(5, 100) as u8;
-        m.state.quick_settings.set_brightness(updated);
-        cx.notify();
-        (m.state.demo, updated)
-    });
-    if !demo {
-        crate::live::apply_brightness_percent(next);
-    }
-    ShellModel::show_osd(
-        model,
-        OsdFeedback::show("Brightness", format!("{next}%"), "brightness", Some(next)),
-        cx,
-    );
-}
-
-fn handle_quick_tile_click(model: &Entity<ShellModel>, id: QuickTileId, cx: &mut App) {
-    match id {
-        QuickTileId::GlassEffects => {
-            let (reduced, demo, accent, hc, scale) = model.update(cx, |m, cx| {
-                m.state.toggle_reduced_effects();
-                cx.notify();
-                (
-                    m.state.theme.reduced_effects,
-                    m.state.demo,
-                    m.state.theme.accent_kind,
-                    m.state.theme.high_contrast,
-                    m.state.theme.scale,
-                )
-            });
-            if !demo {
-                let task_model = model.clone();
-                cx.spawn(async move |cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::backends::persist_appearance(accent, reduced, hc, scale)
-                        })
-                        .await;
-                    if let Err(error) = result {
-                        cx.update(|cx| {
-                            ShellModel::show_osd(
-                                &task_model,
-                                OsdFeedback::show("Settings not saved", error, "settings", None),
-                                cx,
-                            );
-                        });
-                    }
-                })
-                .detach();
-            }
-            ShellModel::show_osd(
-                model,
-                OsdFeedback::show(
-                    "Animations",
-                    if reduced { "Reduced" } else { "Full" },
-                    "effects",
-                    None,
-                ),
-                cx,
-            );
-        }
-        QuickTileId::DoNotDisturb => {
-            let dnd = model.update(cx, |m, cx| {
-                m.state.dnd = !m.state.dnd;
-                cx.notify();
-                m.state.dnd
-            });
-            ShellModel::show_osd(
-                model,
-                OsdFeedback::show(
-                    "Do not disturb",
-                    if dnd { "Silenced" } else { "Allowing alerts" },
-                    "dnd",
-                    None,
-                ),
-                cx,
-            );
-        }
-        QuickTileId::Sound => {
-            model.update(cx, |m, cx| {
-                m.state.open_sheet(ActiveSheet::Sound);
-                cx.notify();
-            });
-            ShellModel::sync_sheet_window(model, cx);
-        }
-        QuickTileId::Connections => {
-            model.update(cx, |m, cx| {
-                m.state.open_sheet(ActiveSheet::Connections);
-                cx.notify();
-            });
-            ShellModel::sync_sheet_window(model, cx);
-        }
-        QuickTileId::DesktopTools => {
-            model.update(cx, |m, cx| {
-                m.state.open_sheet(ActiveSheet::Tools);
-                cx.notify();
-            });
-            ShellModel::sync_sheet_window(model, cx);
-        }
-        QuickTileId::AppTray => {
-            model.update(cx, |m, cx| {
-                m.state.open_sheet(ActiveSheet::Tray);
-                cx.notify();
-            });
-            ShellModel::sync_sheet_window(model, cx);
-        }
-    }
 }
 
 /// Spotlight-grade Floating Command Lens for Apps & live Windows.
@@ -2097,7 +1778,10 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                 LauncherItem::Window { id, .. } => {
                     send_compositor_action(CompAction::FocusWindow { id });
                 }
-                LauncherItem::App { id, .. } => launch_app_by_id(model, &id, cx),
+                LauncherItem::App { id, .. } => {
+                    launch_app_by_id(model, &id, cx);
+                    record_launch(model, &id, cx);
+                }
                 LauncherItem::Command {
                     command: LauncherCommand::Copy(text),
                     ..
@@ -2169,6 +1853,26 @@ fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: bool, cx: &m
 
 /// Launch an indexed app through its parsed `.desktop` Exec line, falling back
 /// to `gtk-launch` when the entry vanished from the index.
+/// Remember the launch for ranking and persist it off the UI thread.
+fn record_launch(model: &Entity<ShellModel>, id: &str, cx: &mut App) {
+    let snapshot = model.update(cx, |m, _| {
+        m.state
+            .launcher
+            .history
+            .record(id, crate::launch_history::now_secs());
+        (!m.state.demo).then(|| m.state.launcher.history.clone())
+    });
+    if let Some(history) = snapshot {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = history.save() {
+                    tracing::warn!(%error, "could not save launch history");
+                }
+            })
+            .detach();
+    }
+}
+
 fn launch_app_by_id(model: &Entity<ShellModel>, id: &str, cx: &App) {
     let app = model
         .read(cx)
@@ -2185,7 +1889,9 @@ fn launch_app_by_id(model: &Entity<ShellModel>, id: &str, cx: &App) {
             }
         }
         None => {
-            let _ = std::process::Command::new("gtk-launch").arg(id).spawn();
+            let _ = hyprlume_services::process::spawn_reaped(
+                std::process::Command::new("gtk-launch").arg(id),
+            );
         }
     }
 }

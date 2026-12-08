@@ -198,24 +198,20 @@ impl AudioState {
 /// Apply volume to `@DEFAULT_AUDIO_SINK@` via `wpctl` on live Linux sessions.
 pub fn apply_pipewire_volume(fraction: f32) {
     let clamped = fraction.clamp(0.0, 1.0);
-    let _ = Command::new("wpctl")
-        .args([
-            "set-volume",
-            "@DEFAULT_AUDIO_SINK@",
-            &format!("{clamped:.2}"),
-        ])
-        .spawn();
+    let _ = crate::process::spawn_reaped(Command::new("wpctl").args([
+        "set-volume",
+        "@DEFAULT_AUDIO_SINK@",
+        &format!("{clamped:.2}"),
+    ]));
 }
 
 /// Toggle `@DEFAULT_AUDIO_SINK@` mute via `wpctl` on live Linux sessions.
 pub fn apply_pipewire_mute(muted: bool) {
-    let _ = Command::new("wpctl")
-        .args([
-            "set-mute",
-            "@DEFAULT_AUDIO_SINK@",
-            if muted { "1" } else { "0" },
-        ])
-        .spawn();
+    let _ = crate::process::spawn_reaped(Command::new("wpctl").args([
+        "set-mute",
+        "@DEFAULT_AUDIO_SINK@",
+        if muted { "1" } else { "0" },
+    ]));
 }
 
 /// Dispatch an MPRIS transport action (`PlayPause`, `Next`, `Previous`) via `playerctl` or `busctl`.
@@ -226,7 +222,7 @@ pub fn dispatch_mpris_action(action: &str) {
         "Previous" => "previous",
         _ => return,
     };
-    let _ = Command::new("playerctl").arg(playerctl_arg).spawn();
+    let _ = crate::process::spawn_reaped(Command::new("playerctl").arg(playerctl_arg));
 }
 
 /// Parse `wpctl get-volume` stdout such as `"Volume: 0.64"` or `"Volume: 0.40 [MUTED]"`.

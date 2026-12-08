@@ -16,7 +16,7 @@ use gpui::{
     div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
     ParentElement, Styled,
 };
-use hyprlume_services::audio::{apply_pipewire_mute, apply_pipewire_volume, dispatch_mpris_action};
+use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
 use hyprlume_services::config::Accent;
 use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
@@ -85,147 +85,19 @@ fn persist_appearance(
 
 /// Width shared by every side sheet, so drawers line up as they swap.
 const SHEET_WIDTH: f32 = 460.0;
-/// Height of the volume pill and its mute button.
-const VOLUME_BAR_HEIGHT: f32 = 40.0;
+/// Size of the mute button beside the volume pill.
+const VOLUME_BAR_HEIGHT: f32 = crate::controls::PILL_HEIGHT;
 
-/// Set the default output to `fraction` (0..=1); pushes to PipeWire only
-/// when the whole-percent value changes, so a drag spawns few `wpctl` calls.
-fn set_output_volume(model: &Entity<ShellModel>, fraction: f32, cx: &mut gpui::App) {
-    let target = (fraction.clamp(0.0, 1.0) * 100.0).round() / 100.0;
-    let applied = model.update(cx, |m, cx| {
-        let current = m
-            .state
-            .audio
-            .default_output()
-            .map(|d| (d.volume, d.muted))?;
-        if (current.0 - target).abs() < 0.005 && !current.1 {
-            return None;
-        }
-        let pct = m.state.audio.adjust_output_volume(target - current.0)?;
-        cx.notify();
-        Some((m.state.demo, pct))
-    });
-    if let Some((false, pct)) = applied {
-        apply_pipewire_volume(pct as f32 / 100.0);
-    }
-}
-
-/// Sound sheet volume control: one pill you click or drag to set the level,
-/// with the speaker glyph riding the fill and a round mute button beside it.
+/// Sound sheet volume control: the shared pill slider with a round mute
+/// button beside it.
 fn volume_bar(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
-    use gpui::{Bounds, MouseDownEvent, MouseMoveEvent, Pixels};
-    use std::{cell::Cell, rc::Rc};
-
     let state = &model.read(cx).state;
     let theme = &state.theme;
-    let output = state.audio.default_output();
-    let (volume, muted) = output.map_or((0.0, false), |d| (d.volume, d.muted));
-    let available = output.is_some();
-    let shown = if muted { 0.0 } else { volume.clamp(0.0, 1.0) };
-    let pct = (shown * 100.0).round() as u8;
+    let muted = state.audio.default_output().is_some_and(|d| d.muted);
     let h = VOLUME_BAR_HEIGHT;
-
-    // Track bounds, captured during paint for the mouse handlers.
-    let track: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-    let probe_track = track.clone();
-    let probe = gpui::canvas(
-        move |bounds, _, _| probe_track.set(Some(bounds)),
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
-    let fraction_at = move |track: &Rc<Cell<Option<Bounds<Pixels>>>>, x: Pixels| {
-        track.get().map(|b| {
-            let w = f32::from(b.size.width).max(1.0);
-            (f32::from(x - b.origin.x) / w).clamp(0.0, 1.0)
-        })
-    };
-
-    let (down_model, down_track) = (model.clone(), track.clone());
-    let (move_model, move_track) = (model.clone(), track);
-    // The fill never gets narrower than the glyph well, so the icon stays on it.
-    let over_fill = shown > 0.86;
-    let glyph = if muted || pct == 0 {
-        icons::VOLUME_MUTED
-    } else {
-        icons::VOLUME
-    };
-
     let pill = div()
-        .id("sound-volume")
-        .relative()
         .flex_1()
-        .h(px(h))
-        .rounded_full()
-        .overflow_hidden()
-        .bg(color(theme.field))
-        .when(available, |el| el.cursor_pointer())
-        .child(probe)
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .h_full()
-                .w(gpui::relative(shown))
-                .min_w(px(h))
-                .rounded_full()
-                .bg(color(if muted { theme.control } else { theme.accent })),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size(px(h))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(color(if muted {
-                    theme.ink_dim
-                } else {
-                    theme.on_accent
-                }))
-                .child(icon(theme, glyph, 16.0)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .right(px(16.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .font_family(theme.typography.mono)
-                .text_size(px(theme.typography.caption))
-                .text_color(color(if over_fill {
-                    theme.on_accent
-                } else {
-                    theme.ink_dim
-                }))
-                .child(if !available {
-                    "No output".to_owned()
-                } else if muted {
-                    "Muted".to_owned()
-                } else {
-                    format!("{pct}%")
-                }),
-        )
-        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
-            if let Some(f) = fraction_at(&down_track, e.position.x) {
-                set_output_volume(&down_model, f, cx);
-            }
-        })
-        .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
-            if e.pressed_button != Some(MouseButton::Left) {
-                return;
-            }
-            if let Some(f) = fraction_at(&move_track, e.position.x) {
-                set_output_volume(&move_model, f, cx);
-            }
-        });
+        .child(crate::controls::volume_pill(model, "sound-volume", cx));
 
     let mute_model = model.clone();
     let mute = div()
@@ -2019,9 +1891,6 @@ fn dashboard_clock_tile(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
     let theme = state.theme.clone();
     let (time, date) = split_clock_label(&state.clock_label);
     let workspace = state.active_workspace_label();
-    let workspaces = state.comp.workspaces.len();
-    let windows = state.comp.windows.len();
-    let comp_live = workspaces > 0 || windows > 0;
     let wifi_connected = state.quick_settings.wifi_connected;
     let battery = state.overlays.power.battery_percent;
     let charging = state.overlays.power.charging;
@@ -2032,27 +1901,6 @@ fn dashboard_clock_tile(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
         .flex()
         .flex_col()
         .gap(px(5.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(micro_label(&theme, "LOCAL TIME"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(color(if comp_live { theme.mint } else { theme.amber })),
-                        )
-                        .child(micro_label(&theme, if comp_live { "LIVE" } else { "IDLE" })),
-                ),
-        )
         .child(
             div()
                 .font_family(theme.typography.mono)
@@ -2068,34 +1916,9 @@ fn dashboard_clock_tile(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
         )
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(micro_label(&theme, "WORKSPACE"))
-                .child(
-                    div()
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink))
-                        .child(workspace),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(micro_label(
-                    &theme,
-                    format!("{workspaces} WS · {windows} WIN"),
-                ))
-                .child(micro_label(
-                    &theme,
-                    if comp_live {
-                        "hyprlume-comp · live"
-                    } else {
-                        "awaiting compositor"
-                    },
-                )),
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_faint))
+                .child(workspace),
         )
         .child(
             div()
@@ -2105,9 +1928,9 @@ fn dashboard_clock_tile(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
                 .child(chip(
                     &theme,
                     if wifi_connected {
-                        "Wi-Fi · linked"
+                        "Wi-Fi connected"
                     } else {
-                        "Wi-Fi · off"
+                        "Wi-Fi off"
                     },
                     wifi_connected,
                 ))
@@ -2257,10 +2080,7 @@ fn now_playing_card(
                             .text_color(color(theme.ink_dim))
                             .child("Nothing playing"),
                     )
-                    .child(micro_label(
-                        &theme,
-                        "MPRIS idle · start a player to populate this card",
-                    )),
+                    .child(micro_label(&theme, "Play something to control it here")),
             );
     };
 
@@ -2408,136 +2228,22 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         || state.overlays.power.pending_confirm.is_some();
 
     let model_wifi = model.clone();
-    let wifi = spherical_glass_toggle(&theme, "⌁", "Wi-Fi", wifi_on, theme.mint).on_mouse_down(
-        MouseButton::Left,
-        move |_, _, cx| {
-            let demo = model_wifi.read(cx).state.demo;
-            if demo {
-                model_wifi.update(cx, |m, cx| {
-                    m.state.overlays.connections.wifi_enabled =
-                        !m.state.overlays.connections.wifi_enabled;
-                    m.state.quick_settings.wifi_connected =
-                        m.state.overlays.connections.active_ssid().is_some();
-                    cx.notify();
-                });
-                return;
-            }
-            let target = !model_wifi.read(cx).state.overlays.connections.wifi_enabled;
-            spawn_backend(
-                model_wifi.clone(),
-                cx,
-                move || {
-                    let result = crate::backends::set_wifi_radio(target);
-                    let networks = crate::live::read_nmcli_wifi();
-                    let radio = crate::live::read_nmcli_radio_wifi();
-                    (result, networks, radio)
-                },
-                move |m, (result, networks, radio)| match result {
-                    Ok(()) => {
-                        let active = m
-                            .state
-                            .overlays
-                            .connections
-                            .apply_scan(networks, radio.or(Some(target)));
-                        if let Some(ssid) = active {
-                            m.state.quick_settings.wifi_label = ssid;
-                            m.state.quick_settings.wifi_connected = true;
-                        } else {
-                            m.state.quick_settings.wifi_label = if target {
-                                "Disconnected".into()
-                            } else {
-                                "Wi-Fi off".into()
-                            };
-                            m.state.quick_settings.wifi_connected = false;
-                        }
-                        Some(OsdFeedback::show(
-                            "Wi-Fi",
-                            if target { "Radio on" } else { "Radio off" },
-                            "wifi",
-                            None,
-                        ))
-                    }
-                    Err(error) => Some(OsdFeedback::show("Wi-Fi failed", error, "wifi", None)),
-                },
-            );
-        },
-    );
+    let wifi = spherical_glass_toggle(&theme, icons::WIFI, "Wi-Fi", wifi_on, theme.mint)
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            crate::controls::toggle_wifi(&model_wifi, cx)
+        });
 
     let model_bt = model.clone();
-    let bt = spherical_glass_toggle(&theme, "ᛒ", "Bluetooth", bt_on, theme.accent).on_mouse_down(
-        MouseButton::Left,
-        move |_, _, cx| {
-            let demo = model_bt.read(cx).state.demo;
-            if demo {
-                model_bt.update(cx, |m, cx| {
-                    m.state.overlays.connections.bluetooth_enabled =
-                        !m.state.overlays.connections.bluetooth_enabled;
-                    cx.notify();
-                });
-                return;
-            }
-            let target = !model_bt
-                .read(cx)
-                .state
-                .overlays
-                .connections
-                .bluetooth_enabled;
-            spawn_backend(
-                model_bt.clone(),
-                cx,
-                move || {
-                    let result = crate::backends::set_bluetooth_power(target);
-                    let snapshot = crate::backends::read_bluetooth();
-                    (result, snapshot)
-                },
-                move |m, (result, snapshot)| match result {
-                    Ok(()) => {
-                        m.state.overlays.connections.bluetooth_enabled = if snapshot.available {
-                            snapshot.powered
-                        } else {
-                            target
-                        };
-                        if snapshot.available {
-                            m.state.overlays.connections.bluetooth_devices = snapshot.devices;
-                        }
-                        Some(OsdFeedback::show(
-                            "Bluetooth",
-                            if target { "Radio on" } else { "Radio off" },
-                            "bt",
-                            None,
-                        ))
-                    }
-                    Err(error) => Some(OsdFeedback::show("Bluetooth failed", error, "bt", None)),
-                },
-            );
-        },
-    );
+    let bt = spherical_glass_toggle(&theme, icons::BLUETOOTH, "Bluetooth", bt_on, theme.accent)
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            crate::controls::toggle_bluetooth(&model_bt, cx)
+        });
 
     let model_focus = model.clone();
-    let focus = spherical_glass_toggle(&theme, "◉", "Focus", focus_on, theme.amber).on_mouse_down(
-        MouseButton::Left,
-        move |_, _, cx| {
-            let dnd = model_focus.update(cx, |m, cx| {
-                m.state.dnd = !m.state.dnd;
-                cx.notify();
-                m.state.dnd
-            });
-            ShellModel::show_osd(
-                &model_focus,
-                OsdFeedback::show(
-                    "Focus",
-                    if dnd {
-                        "Notifications silenced"
-                    } else {
-                        "Notifications on"
-                    },
-                    "dnd",
-                    None,
-                ),
-                cx,
-            );
-        },
-    );
+    let focus = spherical_glass_toggle(&theme, icons::MOON, "Focus", focus_on, theme.amber)
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            crate::controls::toggle_focus(&model_focus, cx)
+        });
 
     let model_power = model.clone();
     let power = spherical_glass_toggle(&theme, "⏻", "Power", power_on, theme.accent).on_mouse_down(
@@ -2562,103 +2268,21 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         .child(power)
 }
 
-/// One luminous slider row: label, −/+, mono percentage and the glass track.
-fn dashboard_slider_row<F, G>(
-    theme: &CalderaTheme,
-    label: &'static str,
-    percent: u8,
-    accent: RgbaHex,
-    is_cyan: bool,
-    on_down: F,
-    on_up: G,
-) -> gpui::Div
-where
-    F: Fn(&mut gpui::App) + 'static,
-    G: Fn(&mut gpui::App) + 'static,
-{
+/// Volume and brightness pill sliders.
+fn dashboard_sliders(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
     div()
         .flex()
-        .flex_col()
-        .gap(px(4.0))
+        .gap(px(12.0))
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink_dim))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            icon_button(theme, "−")
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| on_down(cx)),
-                        )
-                        .child(
-                            div()
-                                .w(px(38.0))
-                                .flex()
-                                .justify_center()
-                                .font_family(theme.typography.mono)
-                                .text_size(px(theme.typography.caption))
-                                .text_color(color(accent))
-                                .child(format!("{percent}%")),
-                        )
-                        .child(
-                            icon_button(theme, "+")
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| on_up(cx)),
-                        ),
-                ),
+                .flex_1()
+                .child(crate::controls::volume_pill(model, "dash-volume", cx)),
         )
-        .child(luminous_slider(theme, percent as f32 / 100.0, is_cyan))
-}
-
-/// Volume (warm copper) and brightness (glacial cyan) luminous slider panel.
-fn dashboard_sliders(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
-    let state = &model.read(cx).state;
-    let theme = state.theme.clone();
-    let volume = state
-        .audio
-        .default_output()
-        .map(|device| if device.muted { 0.0 } else { device.volume })
-        .unwrap_or(0.0);
-    let volume_pct = (volume * 100.0).round() as u8;
-    let brightness_pct = state.quick_settings.brightness_percent;
-
-    let model_vol_dn = model.clone();
-    let model_vol_up = model.clone();
-    let model_br_dn = model.clone();
-    let model_br_up = model.clone();
-
-    frosted_panel(&theme)
-        .p(px(10.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(dashboard_slider_row(
-            &theme,
-            "Volume",
-            volume_pct,
-            theme.accent,
-            false,
-            move |cx| crate::gpui_app::adjust_volume(&model_vol_dn, -0.10, cx),
-            move |cx| crate::gpui_app::adjust_volume(&model_vol_up, 0.10, cx),
-        ))
-        .child(dashboard_slider_row(
-            &theme,
-            "Brightness",
-            brightness_pct,
-            theme.accent,
-            true,
-            move |cx| crate::gpui_app::adjust_brightness(&model_br_dn, -10, cx),
-            move |cx| crate::gpui_app::adjust_brightness(&model_br_up, 10, cx),
-        ))
+        .child(div().flex_1().child(crate::controls::brightness_pill(
+            model,
+            "dash-brightness",
+            cx,
+        )))
 }
 
 /// Dashboard segment: clock + calendar bento, Now Playing, jewel toggles, sliders.

@@ -5,18 +5,20 @@
 #   scripts/arch-dev.sh comp       # sync, build hyprlume-comp (devfast), install to ~/.local/bin
 #   scripts/arch-dev.sh sync       # rsync sources only
 #   scripts/arch-dev.sh restart    # restart the installed dev shell without rebuilding
+#   scripts/arch-dev.sh reset      # remove dev binaries/config; back to the packaged shell
 #   scripts/arch-dev.sh log        # tail the dev shell log
 #   scripts/arch-dev.sh shot NAME  # grim screenshot into ./output/NAME.png
 #   scripts/arch-dev.sh sheets     # screenshot every sheet into ./output/s-*.png
 #
 # Env: HYPRLUME_FRAME_STATS=1 logs per-frame sheet render intervals into the shell log.
 #      HL_HOST (required, e.g. user@192.168.1.20), HL_DIR (default ~/hyprlume-phase2-test),
-#      HL_PROFILE (default devfast; use `release` for packaging-identical builds),
-#      HL_SUDO_PASS (optional; enables the system install described at install_shell).
+#      HL_PROFILE (default devfast; use `release` for packaging-identical builds).
 #
-# Binaries land in ~/.local/bin on the box (no sudo needed). The compositor is
-# pointed at them by ~/.config/hyprlume/hyprlume-comp.kdl, generated from the
-# repo's config with absolute paths; `hyprlume-session` prefers that file.
+# The dev shell lands in ~/.local/bin on the box only (no sudo). Nothing is
+# written to /usr/local/bin or ~/.config: those silently outlive the dev loop
+# and shadow the packaged binaries and config after an upgrade. Hotkeys keep
+# using the packaged `hyprlume-shell` as an IPC client, which talks to whichever
+# shell is running. Run `reset` when done.
 set -euo pipefail
 
 HOST="${HL_HOST:?set HL_HOST=user@host for the Arch test machine}"
@@ -33,26 +35,21 @@ sync_src() {
         "$ROOT/" "$HOST:$DIR/"
 }
 
-# Install the built shell + compositor config on the box.
-# With HL_SUDO_PASS set: shell -> /usr/local/bin (ahead of /usr/bin in PATH, so
-# hotkeys and autostart use it) and the repo's KDL -> /usr/share/hyprlume, which
-# the running compositor watches and live-reloads. Without it: ~/.local/bin plus
-# a user config that takes effect at next login.
+# Install the built shell on the box, in ~/.local/bin only.
 install_shell() {
-    ssh "$HOST" "DIR=$DIR PROFILE=$PROFILE bash -s" <<REMOTE
+    ssh "$HOST" "DIR=$DIR PROFILE=$PROFILE bash -s" <<'REMOTE'
 set -euo pipefail
-cd "\$HOME/\$DIR"
-if [ -n "${HL_SUDO_PASS:-}" ]; then
-    printf '%s\n' "${HL_SUDO_PASS:-}" | sudo -S -p '' install -m755 "target/\$PROFILE/hyprlume-shell" /usr/local/bin/hyprlume-shell
-    printf '%s\n' "${HL_SUDO_PASS:-}" | sudo -S -p '' install -m644 hyprlume-comp/resources/hyprlume-comp.kdl /usr/share/hyprlume/hyprlume-comp.kdl
-    rm -f ~/.config/hyprlume/hyprlume-comp.kdl ~/.local/bin/hyprlume-shell
-else
-    mkdir -p ~/.config/hyprlume ~/.local/bin
-    install -m755 "target/\$PROFILE/hyprlume-shell" ~/.local/bin/hyprlume-shell
-    sed -e "s#\"hyprlume-shell\"#\"\$HOME/.local/bin/hyprlume-shell\"#g" \
-        hyprlume-comp/resources/hyprlume-comp.kdl > ~/.config/hyprlume/hyprlume-comp.kdl
-fi
+cd "$HOME/$DIR"
+mkdir -p ~/.local/bin
+install -m755 "target/$PROFILE/hyprlume-shell" ~/.local/bin/hyprlume-shell
 REMOTE
+}
+
+# Undo the dev loop: drop the dev shell and any stale overrides left by older
+# versions of this script, then restart the packaged shell.
+reset_dev() {
+    ssh "$HOST" 'rm -fv ~/.local/bin/hyprlume-shell ~/.local/bin/hyprlume-comp ~/.config/hyprlume/hyprlume-comp.kdl
+        [ -e /usr/local/bin/hyprlume-shell ] && echo "WARNING: /usr/local/bin/hyprlume-shell shadows the packaged shell; remove it with sudo." || true'
 }
 
 restart_shell() {
@@ -68,7 +65,7 @@ pkill -u "$USER" -x hyprlume-shell || true
 for _ in $(seq 20); do pgrep -u "$USER" -x hyprlume-shell >/dev/null || break; sleep 0.1; done
 rm -f "$XDG_RUNTIME_DIR/hyprlume-shell.sock"
 log=~/.local/state/hyprlume/shell-dev.log
-HYPRLUME_FRAME_STATS="${HYPRLUME_FRAME_STATS:-}" bin=/usr/local/bin/hyprlume-shell
+bin=/usr/bin/hyprlume-shell
 [ -x ~/.local/bin/hyprlume-shell ] && bin=~/.local/bin/hyprlume-shell
 mkdir -p ~/.local/state/hyprlume
 RUST_LOG="${RUST_LOG:-hyprlume_shell=info}" setsid -f "$bin" >"$log" 2>&1 </dev/null
@@ -92,6 +89,7 @@ case "${1:-shell}" in
     shell) sync_src; build_shell; install_shell; restart_shell ;;
     comp) sync_src; build_comp ;;
     restart) restart_shell ;;
+    reset) reset_dev; restart_shell ;;
     log) ssh "$HOST" 'tail -n 80 -f ~/.local/state/hyprlume/shell-dev.log' ;;
     shot)
         mkdir -p "$ROOT/output"

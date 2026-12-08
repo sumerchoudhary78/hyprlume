@@ -42,6 +42,17 @@ impl AppEntry {
         if name.starts_with(&q) {
             return Some(85);
         }
+        // "code" finds "Visual Studio Code", "studio" finds "Android Studio".
+        if name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.starts_with(&q))
+        {
+            return Some(75);
+        }
+        // Initials, like Spotlight: "vsc" finds "Visual Studio Code".
+        if q.len() >= 2 && initials(&name).starts_with(&q) {
+            return Some(70);
+        }
         if name.contains(&q) {
             return Some(65);
         }
@@ -438,6 +449,13 @@ pub fn desktop_app_argv(app: &AppEntry) -> Result<Vec<String>, String> {
 
 /// Launch `app` fully detached: no shell, null stdin/stdout/stderr and no
 /// waiting, so closing the shell never kills the launched application.
+/// First letter of every word: "visual studio code" -> "vsc".
+fn initials(name: &str) -> String {
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|word| word.chars().next())
+        .collect()
+}
+
 pub fn spawn_desktop_app(app: &AppEntry) -> Result<(), String> {
     spawn_detached(&desktop_app_argv(app)?)
 }
@@ -446,14 +464,8 @@ fn spawn_detached(argv: &[String]) -> Result<(), String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("empty launch command".to_owned());
     };
-    // Dropping the Child handle does not terminate the process.
-    std::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(drop)
+    // Reaped on exit so closed apps don't linger as zombies of the shell.
+    crate::process::spawn_reaped(std::process::Command::new(program).args(args))
         .map_err(|err| format!("{program}: {err}"))
 }
 
@@ -512,6 +524,15 @@ Keywords=shell;console;
         assert_eq!(entry.match_score("gho"), Some(85));
         assert_eq!(entry.match_score("shell"), Some(30));
         assert_eq!(entry.match_score("firefox"), None);
+
+        let mut code = app("code", None, false);
+        code.name = "Visual Studio Code".into();
+        assert_eq!(code.match_score("visual"), Some(85));
+        assert_eq!(code.match_score("code"), Some(75));
+        assert_eq!(code.match_score("vsc"), Some(70));
+        assert_eq!(code.match_score("udio"), Some(65));
+        assert_eq!(code.match_score("v"), Some(85));
+        assert_eq!(code.match_score("x"), None);
         assert_eq!(entry.exec, None);
         assert!(!entry.terminal);
 
