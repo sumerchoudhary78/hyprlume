@@ -782,11 +782,16 @@ impl ShellState {
         } else {
             crate::quick_settings::QuickSettingsState::default()
         };
-        let overlays = if demo {
+        let mut overlays = if demo {
             crate::overlays::OverlayStates::sample()
         } else {
             crate::overlays::OverlayStates::default()
         };
+        if !demo {
+            // Metadata only (PATH stat scan): hides OCR where its tools are
+            // missing. Never shells out, so construction stays cheap.
+            overlays.tools.ocr_available = crate::live::ocr_available();
+        }
         let unread_notifications = overlays.notifications.items.len();
         // Demo seeds a fixed December 2026 grid; live computes the current
         // month from the system clock without shelling out (the telemetry

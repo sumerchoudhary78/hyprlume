@@ -1425,12 +1425,14 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let theme = &state.theme;
     let clip_items = state.overlays.tools.clipboard_history.clone();
     let drives = state.overlays.tools.drives.clone();
+    let ocr_available = state.overlays.tools.ocr_available;
     let empty_hint = |glyph: &'static str, text: &'static str| empty_state(theme, glyph, text);
     let clip_empty = clip_items.is_empty();
     let drives_empty = drives.is_empty();
 
     let model_shot = model.clone();
     let model_rec = model.clone();
+    let model_ocr = model.clone();
 
     let mut clip_list = div().flex().flex_col().gap(px(6.0));
     for entry in clip_items.into_iter().take(4) {
@@ -1696,6 +1698,52 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                     },
                 )),
         )
+        .when(ocr_available, |el| {
+            el.child(div().flex().gap(px(8.0)).child(
+                caldera_button(theme, "Text from screenshot", false).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        if model_ocr.read(cx).state.demo {
+                            ShellModel::show_osd(
+                                &model_ocr,
+                                OsdFeedback::show(
+                                    "Text copied",
+                                    "Recognized text is on the clipboard (demo)",
+                                    "clipboard",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        // Dismiss the sheet first so the region selector
+                        // and capture never include it.
+                        model_ocr.update(cx, |m, cx| {
+                            m.state.close_all_sheets();
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_ocr, cx);
+                        spawn_backend(
+                            model_ocr.clone(),
+                            cx,
+                            crate::live::capture_region_ocr,
+                            |_model, result| match result {
+                                Ok(text) => Some(OsdFeedback::show(
+                                    "Text copied",
+                                    crate::live::ocr_preview(&text, 64),
+                                    "clipboard",
+                                    None,
+                                )),
+                                Err(error) if error.contains("cancelled") => None,
+                                Err(error) => {
+                                    Some(OsdFeedback::show("OCR failed", error, "clipboard", None))
+                                }
+                            },
+                        );
+                    },
+                ),
+            ))
+        })
         .child(
             div()
                 .flex()

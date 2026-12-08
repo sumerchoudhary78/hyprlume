@@ -246,6 +246,123 @@ pub fn capture_screenshot() -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
+/// Whether `program` resolves to an executable file in any of `paths`.
+/// Metadata only — never spawns a process. Kept separate from [`available`]
+/// so tests can pass a fixture directory instead of mutating `PATH`.
+pub fn available_in(program: &str, paths: &[std::path::PathBuf]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    paths.iter().any(|dir| {
+        std::fs::metadata(dir.join(program))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+/// Whether `program` is on `PATH` (capability check for capture tools).
+pub fn available(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        available_in(program, &std::env::split_paths(&paths).collect::<Vec<_>>())
+    })
+}
+
+/// OCR needs the full chain: select (`slurp`), capture (`grim`), read
+/// (`tesseract`) and copy (`wl-copy`). The Tools action hides unless all
+/// four are installed.
+pub fn ocr_available() -> bool {
+    ["grim", "slurp", "tesseract", "wl-copy"]
+        .into_iter()
+        .all(available)
+}
+
+/// Validate a `slurp` geometry string (`"x,y wxh"`) before it is handed to
+/// `grim -g` as a single argument. Coordinates may be negative (multi-output
+/// layouts); width/height must be positive.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn validate_geometry(geometry: &str) -> Result<(), String> {
+    let invalid = || format!("invalid region: {geometry:?}");
+    let (origin, size) = geometry.trim().split_once(' ').ok_or_else(invalid)?;
+    let (x, y) = origin.split_once(',').ok_or_else(invalid)?;
+    let (w, h) = size.trim().split_once('x').ok_or_else(invalid)?;
+    let parse = |value: &str| value.trim().parse::<i32>().map_err(|_| invalid());
+    let (x, y, w, h) = (parse(x)?, parse(y)?, parse(w)?, parse(h)?);
+    let _ = (x, y);
+    if w <= 0 || h <= 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Clean raw `tesseract` stdout for the clipboard: drop the form feed it
+/// appends per page and surrounding blank lines.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn trim_ocr_text(raw: &str) -> String {
+    raw.replace('\u{c}', "").trim().to_owned()
+}
+
+/// One-line OSD preview of recognized text: first non-empty line, clipped.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn ocr_preview(text: &str, max_chars: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut preview: String = line.chars().take(max_chars).collect();
+    if line.chars().count() > max_chars {
+        preview.push('\u{2026}');
+    }
+    preview
+}
+
+/// Select a region, screenshot it, OCR it and copy the text. Blocking (the
+/// selector waits for the user): run off the UI thread. The caller closes
+/// the sheet first; the short sleep lets its surface unmap before `slurp`.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn capture_region_ocr() -> Result<String, String> {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let selection = Command::new("slurp")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("Launch slurp: {error}"))?;
+    if !selection.status.success() {
+        return Err("Region selection cancelled".into());
+    }
+    let geometry = String::from_utf8_lossy(&selection.stdout).trim().to_owned();
+    validate_geometry(&geometry)?;
+
+    let path = std::env::temp_dir().join(format!("hyprlume-ocr-{}.png", std::process::id()));
+    let result = (|| -> Result<String, String> {
+        let shot = Command::new("grim")
+            .args(["-g", &geometry, "-t", "png"])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|error| format!("Launch grim: {error}"))?;
+        if !shot.success() {
+            return Err(format!("grim exited with {shot}"));
+        }
+        let read = Command::new("tesseract")
+            .args([&path.to_string_lossy(), "stdout"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("Launch tesseract: {error}"))?;
+        if !read.status.success() {
+            return Err(format!("tesseract exited with {}", read.status));
+        }
+        let text = trim_ocr_text(&String::from_utf8_lossy(&read.stdout));
+        if text.is_empty() {
+            return Err("No text found in the selected region".into());
+        }
+        crate::backends::write_clipboard(&text)?;
+        Ok(text)
+    })();
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Rust calendar (Howard Hinnant's days-from-civil / civil-from-days).
 // ---------------------------------------------------------------------------
@@ -575,6 +692,56 @@ no:Plain Network:48:--
         assert_ne!(
             path,
             screenshot_path(Path::new("/tmp/shots"), 1_700_000_001)
+        );
+    }
+
+    #[test]
+    fn region_geometry_is_validated_before_grim_sees_it() {
+        for valid in ["0,0 1920x1080", "-1920,-300 200x600", "10,20 1x1"] {
+            assert!(validate_geometry(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "0,0",
+            "0,0 0x10",
+            "0,0 10x0",
+            "0 10x10",
+            "0,0 10x10 --file bad",
+            "0;sh,0 10x10",
+            "x,y wxh",
+        ] {
+            assert!(validate_geometry(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn ocr_text_is_trimmed_and_previewed_on_one_line() {
+        assert_eq!(trim_ocr_text("  hello world\n\u{c}\n"), "hello world");
+        assert_eq!(trim_ocr_text("\n\n  multi\nline \n"), "multi\nline");
+
+        assert_eq!(ocr_preview("first line\nsecond", 64), "first line");
+        assert_eq!(ocr_preview("\n\n  later line  \nrest", 64), "later line");
+        assert_eq!(ocr_preview("", 64), "");
+        assert_eq!(ocr_preview("abcdef", 3), "abc\u{2026}");
+        assert_eq!(ocr_preview("abc", 3), "abc");
+    }
+
+    #[test]
+    fn tool_availability_requires_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tesseract");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        // Freshly written files are not executable until chmodded.
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = vec![dir.path().to_path_buf()];
+        assert!(available_in("tesseract", &paths));
+        assert!(!available_in("grim", &paths));
+
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !available_in("tesseract", &paths),
+            "non-executable files do not count"
         );
     }
 

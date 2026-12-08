@@ -155,6 +155,8 @@ pub const WIND: &str = "\u{e1b0}";
 pub const DROPLETS: &str = "\u{e0b5}";
 /// Lucide `sticky-note`.
 pub const STICKY_NOTE: &str = "\u{e303}";
+/// Lucide `scan-text`.
+pub const SCAN_TEXT: &str = "\u{e538}";
 
 #[cfg(test)]
 mod tests {

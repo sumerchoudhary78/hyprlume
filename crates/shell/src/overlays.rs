@@ -521,11 +521,15 @@ pub struct RemovableDriveItem {
 pub struct ToolsOverlayState {
     pub clipboard_history: Vec<String>,
     pub drives: Vec<RemovableDriveItem>,
+    /// `grim` + `slurp` + `tesseract` + `wl-copy` all present: the
+    /// "Text from screenshot" (OCR) action only shows then.
+    pub ocr_available: bool,
 }
 
 impl ToolsOverlayState {
     pub fn sample() -> Self {
         Self {
+            ocr_available: true,
             clipboard_history: vec![
                 "cargo build --release -p hyprlume-shell --features gpui-backend".into(),
                 "hyprlume-shell --demo --open quick-settings".into(),
