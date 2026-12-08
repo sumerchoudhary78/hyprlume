@@ -12,6 +12,36 @@ pub struct Preferences {
     pub desktop: super::DesktopPreferences,
     pub bar: Bar,
     pub weather: Weather,
+    pub calendar: Calendar,
+}
+
+/// Calendar event sources shown under the Dashboard calendar.
+///
+/// Each entry is a local `.ics` path (`~` expands to `$HOME`; Evolution Data
+/// Server keeps calendars as plain `.ics` files, so listing one of those
+/// works too) or an `http(s)://` URL fetched in the background.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Calendar {
+    pub sources: Vec<String>,
+}
+
+impl Calendar {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.sources.len() <= 32,
+            "At most 32 calendar sources can be listed"
+        );
+        for source in &self.sources {
+            ensure!(
+                !source.trim().is_empty()
+                    && source.len() <= 512
+                    && !source.chars().any(|c| c.is_control() || c == '\0'),
+                "Calendar sources must be short, non-empty paths or URLs"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Where the Dashboard weather tab gets its forecast (Open-Meteo, no API key).
@@ -284,6 +314,7 @@ impl Preferences {
         self.desktop.validate()?;
         self.bar.validate()?;
         self.weather.validate()?;
+        self.calendar.validate()?;
         ensure!(
             self.appearance.scale.is_finite() && (0.85..=1.2).contains(&self.appearance.scale),
             "UI scale must be between 0.85 and 1.2"
@@ -411,5 +442,34 @@ mod bar_tests {
             assert!(prefs.validate().is_err(), "{bad}");
         }
         assert_eq!(Weather::default(), Weather::default());
+    }
+
+    #[test]
+    fn calendar_sources_parse_and_validate() {
+        let prefs: Preferences = toml::from_str(
+            "[calendar]\nsources = [\"~/work.ics\", \"https://example.com/cal.ics\"]\n",
+        )
+        .expect("calendar prefs");
+        assert_eq!(prefs.calendar.sources.len(), 2);
+        assert!(prefs.validate().is_ok());
+
+        let prefs: Preferences = toml::from_str("").expect("empty prefs");
+        assert!(prefs.calendar.sources.is_empty());
+        assert!(prefs.validate().is_ok());
+
+        for bad in [
+            "[calendar]\nsources = [\"\"]\n",
+            "[calendar]\nsources = [\"  \"]\n",
+        ] {
+            let prefs: Preferences = toml::from_str(bad).expect("calendar prefs");
+            assert!(prefs.validate().is_err(), "{bad}");
+        }
+        let many = Preferences {
+            calendar: super::super::Calendar {
+                sources: (0..33).map(|i| format!("cal{i}.ics")).collect(),
+            },
+            ..Default::default()
+        };
+        assert!(many.validate().is_err());
     }
 }

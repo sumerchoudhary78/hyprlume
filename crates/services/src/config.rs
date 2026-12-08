@@ -4,7 +4,7 @@ mod input;
 mod preferences;
 pub use input::Input;
 pub use preferences::{
-    Accent, Appearance, Bar, BarModule, Idle, Preferences, Services, Shortcuts, Weather,
+    Accent, Appearance, Bar, BarModule, Calendar, Idle, Preferences, Services, Shortcuts, Weather,
 };
 
 use anyhow::{bail, Context, Result};

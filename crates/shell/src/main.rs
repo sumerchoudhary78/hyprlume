@@ -7,6 +7,8 @@ mod backends;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod bar_status;
 mod calc;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod calendar;
 mod emoji;
 #[cfg(all(feature = "gpui-backend", target_os = "linux"))]
 mod gpu_select;
@@ -250,6 +252,7 @@ async fn main() -> Result<()> {
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
     shell_state.weather_config = config.preferences.weather.clone();
+    shell_state.calendar_sources = config.preferences.calendar.sources.clone();
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {

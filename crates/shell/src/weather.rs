@@ -301,7 +301,8 @@ pub fn forecast_url(latitude: f64, longitude: f64) -> String {
 }
 
 /// GET a URL with `curl` as a fixed-argument subprocess. Blocking.
-fn http_get(url: &str) -> Result<String, String> {
+/// Shared by the calendar-source loader.
+pub(crate) fn http_get(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
         .args([
             "-fsSL",

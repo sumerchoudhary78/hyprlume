@@ -2286,28 +2286,104 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
         weeks = weeks.child(row);
     }
 
-    card.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
+    let mut card = card
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(theme.typography.editorial)
+                        .text_size(px(theme.typography.title))
+                        .text_color(color(theme.ink))
+                        .child(format!("{} {}", calendar.month_name, calendar.year)),
+                )
+                .child(micro_label(
+                    &theme,
+                    calendar
+                        .today
+                        .map(|day| format!("TODAY {day}"))
+                        .unwrap_or_else(|| format!("{:02}", calendar.month)),
+                )),
+        )
+        .child(weekdays)
+        .child(weeks);
+
+    // Events under the grid: today's list when the month knows its today,
+    // otherwise the next few upcoming. Only shown when sources are
+    // configured (or demo data is seeded), so unconfigured shells stay clean.
+    let state = &model.read(cx).state;
+    let show_events =
+        state.demo || !state.calendar_sources.is_empty() || !state.calendar_events.is_empty();
+    if show_events {
+        let (label, day_events): (&str, Vec<&crate::calendar::CalendarEvent>) = match calendar.today
+        {
+            Some(day) => (
+                "TODAY",
+                crate::calendar::events_on(
+                    &state.calendar_events,
+                    (calendar.year, calendar.month, day),
+                ),
+            ),
+            None => (
+                "UPCOMING",
+                crate::calendar::upcoming(
+                    &state.calendar_events,
+                    (calendar.year, calendar.month, 1),
+                    3,
+                ),
+            ),
+        };
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        if day_events.is_empty() {
+            list = list.child(
                 div()
-                    .font_family(theme.typography.editorial)
-                    .text_size(px(theme.typography.title))
-                    .text_color(color(theme.ink))
-                    .child(format!("{} {}", calendar.month_name, calendar.year)),
-            )
-            .child(micro_label(
-                &theme,
-                calendar
-                    .today
-                    .map(|day| format!("TODAY {day}"))
-                    .unwrap_or_else(|| format!("{:02}", calendar.month)),
-            )),
-    )
-    .child(weekdays)
-    .child(weeks)
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_faint))
+                    .child("No events"),
+            );
+        } else {
+            for event in day_events.into_iter().take(4) {
+                let mut title = event.title.clone();
+                if let Some(location) = &event.location {
+                    title.push_str(" \u{00b7} ");
+                    title.push_str(location);
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .flex_none()
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.micro))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.accent))
+                                .child(event.when_label().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(theme.typography.caption))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(theme.ink_dim))
+                                .child(title),
+                        ),
+                );
+            }
+        }
+        card = card
+            .child(div().py(px(2.0)).child(section_divider(&theme)))
+            .child(micro_label(&theme, format!("EVENTS \u{00b7} {label}")))
+            .child(list);
+    }
+
+    card
 }
 
 /// Now Playing card: MPRIS identity, title/artist, transport controls and

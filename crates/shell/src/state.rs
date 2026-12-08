@@ -608,6 +608,10 @@ pub struct ShellState {
     pub weather_config: hyprlume_services::config::Weather,
     /// Dashboard scratchpad (`~/.local/share/hyprlume/notes.txt`).
     pub notes: crate::notes::NotesState,
+    /// Events parsed from `[preferences.calendar]` sources, under the calendar.
+    pub calendar_events: Vec<crate::calendar::CalendarEvent>,
+    /// Configured calendar sources, set at startup.
+    pub calendar_sources: Vec<String>,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -846,6 +850,12 @@ impl ShellState {
             } else {
                 crate::notes::NotesState::new(crate::notes::load_notes(&crate::notes::notes_path()))
             },
+            calendar_events: if demo {
+                crate::calendar::sample_events()
+            } else {
+                Vec::new()
+            },
+            calendar_sources: Vec::new(),
         }
     }
 

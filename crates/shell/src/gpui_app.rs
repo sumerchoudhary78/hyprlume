@@ -2525,6 +2525,7 @@ pub fn run(
 
         let osd_active = Arc::new(AtomicBool::new(state.osd.is_some()));
         let weather_config = state.weather_config.clone();
+        let calendar_sources = state.calendar_sources.clone();
         let (bar_wants, bar_wants_rx) = tokio::sync::watch::channel(state.bar_wants());
         let model = cx.new(|_| ShellModel {
             state,
@@ -2580,6 +2581,24 @@ pub fn run(
                         cx.update(|cx| {
                             weather_model.update(cx, |m, cx| {
                                 m.state.weather = Some(snapshot);
+                                cx.notify();
+                            })
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            // Calendar events under the Dashboard calendar: reload the
+            // configured .ics files/URLs every 30 minutes, wake only on change.
+            if !calendar_sources.is_empty() {
+                let mut loads = crate::calendar::spawn_worker(calendar_sources);
+                let calendar_model = model.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(events) = unbudgeted(loads.recv()).await {
+                        cx.update(|cx| {
+                            calendar_model.update(cx, |m, cx| {
+                                m.state.calendar_events = events;
                                 cx.notify();
                             })
                         });
