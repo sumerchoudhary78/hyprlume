@@ -281,8 +281,17 @@ pub struct NotificationItem {
     pub revision: u64,
     pub app: String,
     pub title: String,
+    /// Plain body text (markup stripped); `segments` carries the styling.
     pub body: String,
     pub time_label: String,
+    /// Parsed body markup (`body-markup`); empty means render `body` plain.
+    pub segments: Vec<hyprlume_services::services::notifications::TextSegment>,
+    /// Absolute `image-path` hint path, when the sender provided one.
+    pub image_path: Option<String>,
+    /// Bounded RGBA pixels from the `image-data` hint, when provided.
+    pub image: Option<hyprlume_services::services::notifications::ImageData>,
+    /// Sender's `app_icon` (themed name or absolute path), when provided.
+    pub app_icon: Option<String>,
 }
 
 /// All notifications from one app, newest first (the order the daemon
@@ -324,6 +333,10 @@ impl NotificationsOverlayState {
                     title: "Release build finished".into(),
                     body: "hyprlume-shell 1.0.0 compiled in 3.9s with zero errors.".into(),
                     time_label: "2m ago".into(),
+                    segments: Vec::new(),
+                    image_path: None,
+                    image: None,
+                    app_icon: None,
                 },
                 NotificationItem {
                     id: 2,
@@ -332,6 +345,10 @@ impl NotificationsOverlayState {
                     title: "Wallpaper colors applied".into(),
                     body: "The shell recolored itself to match your wallpaper.".into(),
                     time_label: "9m ago".into(),
+                    segments: Vec::new(),
+                    image_path: None,
+                    image: None,
+                    app_icon: None,
                 },
             ],
             expanded: std::collections::HashSet::new(),
@@ -681,6 +698,10 @@ mod tests {
             title: title.into(),
             body: String::new(),
             time_label: "now".into(),
+            segments: Vec::new(),
+            image_path: None,
+            image: None,
+            app_icon: None,
         }
     }
 

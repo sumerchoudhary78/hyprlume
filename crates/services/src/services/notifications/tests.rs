@@ -1,6 +1,6 @@
 use super::{
     store::{Store, MAX_ITEMS},
-    types::{Incoming, Signal},
+    types::{Incoming, RawImage, Signal},
     Request,
 };
 use std::time::{Duration, Instant};
@@ -272,6 +272,117 @@ fn malformed_inputs_do_not_mutate_history_or_truncate_action_identifiers() {
         )
         .unwrap();
     assert!(store.snapshot().items[0].actions.is_empty());
+}
+
+#[test]
+fn markup_images_and_icons_are_sanitized_and_bounded() {
+    let mut store = Store::default();
+    let raw = RawImage {
+        width: 2,
+        height: 2,
+        rowstride: 8, // 2 RGBA pixels (8 bytes) per row, no padding
+        has_alpha: true,
+        bits_per_sample: 8,
+        channels: 4,
+        data: vec![
+            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 10, 20, 30, 40,
+        ],
+    };
+    let input = Incoming {
+        body: "Build <b>ok</b> <a href=\"javascript:x\">bad</a>".into(),
+        image_path: Some("/tmp/shot.png".into()),
+        app_icon: Some("cargo".into()),
+        image_data: Some(raw),
+        ..incoming(0)
+    };
+    store.receive(":1.1", input, Instant::now()).unwrap();
+    let notice = &store.snapshot().items[0];
+    assert_eq!(notice.image_path.as_deref(), Some("/tmp/shot.png"));
+    assert_eq!(notice.app_icon.as_deref(), Some("cargo"));
+    let image = notice.image.as_ref().unwrap();
+    assert_eq!((image.width, image.height), (2, 2));
+    assert_eq!(image.rgba.len(), 16);
+    assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
+    assert_eq!(notice.segments.len(), 3);
+    assert_eq!(notice.segments[1].text, "ok");
+    assert!(notice.segments[1].bold);
+    assert!(
+        notice.segments[2].link.is_none(),
+        "javascript: href dropped"
+    );
+}
+
+#[test]
+fn malformed_images_drop_only_the_image_not_the_notification() {
+    let mut store = Store::default();
+    for raw in [
+        // Oversized dimensions.
+        RawImage {
+            width: 300,
+            height: 300,
+            rowstride: 1200,
+            has_alpha: false,
+            bits_per_sample: 8,
+            channels: 3,
+            data: vec![0; 360_000],
+        },
+        // Short data buffer.
+        RawImage {
+            width: 4,
+            height: 4,
+            rowstride: 16,
+            has_alpha: true,
+            bits_per_sample: 8,
+            channels: 4,
+            data: vec![0; 8],
+        },
+        // Unsupported bits per sample.
+        RawImage {
+            width: 2,
+            height: 2,
+            rowstride: 16,
+            has_alpha: true,
+            bits_per_sample: 16,
+            channels: 4,
+            data: vec![0; 32],
+        },
+    ] {
+        let input = Incoming {
+            image_data: Some(raw),
+            image_path: Some("relative/path.png".into()),
+            app_icon: Some("../escape".into()),
+            ..incoming(0)
+        };
+        store.receive(":1.1", input, Instant::now()).unwrap();
+        let notice = &store.snapshot().items[0];
+        assert!(notice.image.is_none());
+        assert!(notice.image_path.is_none(), "relative image-path dropped");
+        assert!(notice.app_icon.is_none(), "traversal app_icon dropped");
+    }
+    // RGB rows gain an opaque alpha channel and stride padding is skipped.
+    let rgb = RawImage {
+        width: 2,
+        height: 1,
+        rowstride: 8, // 2*3 bytes + 2 padding
+        has_alpha: false,
+        bits_per_sample: 8,
+        channels: 3,
+        data: vec![1, 2, 3, 4, 5, 6, 99, 99],
+    };
+    store
+        .receive(
+            ":1.1",
+            Incoming {
+                image_data: Some(rgb),
+                ..incoming(0)
+            },
+            Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.snapshot().items[0].image.as_ref().unwrap().rgba,
+        [1, 2, 3, 255, 4, 5, 6, 255]
+    );
 }
 
 #[test]

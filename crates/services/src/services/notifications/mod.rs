@@ -1,13 +1,14 @@
 //! Session notification service and private UI topic, independent of AI plans.
 #[cfg(all(test, target_os = "linux"))]
 mod bus_tests;
+mod markup;
 #[cfg(target_os = "linux")]
 mod native;
 mod store;
 #[cfg(test)]
 mod tests;
 mod types;
-pub use types::{Action, Notice, Request, State};
+pub use types::{Action, ImageData, Notice, Request, State, TextSegment};
 
 use anyhow::Result;
 use serde_json::{json, Value};

@@ -1,11 +1,16 @@
 //! Bounded, memory-only notification lifecycle. No timers, I/O or UI code.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-use super::types::{Action, Incoming, Notice, Request, Signal, State};
+use super::markup;
+use super::types::{Action, ImageData, Incoming, Notice, RawImage, Request, Signal, State};
 use anyhow::{bail, Context, Result};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MAX_ITEMS: usize = 24;
 const MAX_POPUPS: usize = 3;
+/// Bounds for the `image-data` hint: thumbnails only, so a sender cannot
+/// bloat shell state with a full-frame buffer.
+const MAX_IMAGE_DIM: i32 = 256;
+const MAX_IMAGE_PIXELS: u32 = 65_536;
 
 struct Record {
     notice: Notice,
@@ -32,6 +37,74 @@ fn text(input: &str, max_bytes: usize) -> String {
         output.push(ch);
     }
     output
+}
+
+/// An `image-path` hint is a sender-supplied absolute path; only ever used
+/// as an image source for rendering, never executed or opened.
+fn sanitize_image_path(path: &Option<String>) -> Option<String> {
+    let path = path.as_deref()?.trim();
+    if path.is_empty()
+        || path.len() > 1024
+        || !path.starts_with('/')
+        || path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+/// `app_icon` is a themed icon name or an absolute path.
+fn sanitize_app_icon(icon: &Option<String>) -> Option<String> {
+    let icon = icon.as_deref()?.trim();
+    if icon.is_empty()
+        || icon.len() > 512
+        || icon.chars().any(char::is_control)
+        || icon.contains("..")
+    {
+        return None;
+    }
+    Some(text(icon, 512))
+}
+
+/// Validate one `image-data` hint and repack it as packed RGBA8. Returns
+/// `None` for anything out of bounds or malformed (the notification itself
+/// is still delivered, just without the image).
+fn convert_image(raw: RawImage) -> Option<ImageData> {
+    if raw.bits_per_sample != 8
+        || !(1..=MAX_IMAGE_DIM).contains(&raw.width)
+        || !(1..=MAX_IMAGE_DIM).contains(&raw.height)
+        || !(3..=4).contains(&raw.channels)
+    {
+        return None;
+    }
+    let (width, height) = (raw.width as u32, raw.height as u32);
+    if width.saturating_mul(height) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let channels = raw.channels as usize;
+    let rowstride = raw.rowstride as usize;
+    if raw.rowstride < raw.width * raw.channels {
+        return None;
+    }
+    let needed = rowstride
+        .checked_mul(height as usize - 1)?
+        .checked_add(width as usize * channels)?;
+    if raw.data.len() < needed {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height as usize {
+        let row = &raw.data[y * rowstride..y * rowstride + width as usize * channels];
+        for pixel in row.chunks_exact(channels) {
+            rgba.extend_from_slice(&pixel[..3]);
+            rgba.push(if channels == 4 { pixel[3] } else { 255 });
+        }
+    }
+    Some(ImageData {
+        width,
+        height,
+        rgba,
+    })
 }
 
 impl Store {
@@ -118,6 +191,11 @@ impl Store {
             Some(input.timeout_ms as u64)
         };
         let popup = !self.state.dnd && !self.state.panel_open;
+        let body = text(&input.body, 512);
+        let segments = markup::parse(&body);
+        let image_path = sanitize_image_path(&input.image_path);
+        let app_icon = sanitize_app_icon(&input.app_icon);
+        let image = input.image_data.and_then(convert_image);
         self.records.insert(
             0,
             Record {
@@ -126,7 +204,7 @@ impl Store {
                     revision: self.revision,
                     app_name: text(&input.app_name, 64),
                     summary: text(&input.summary, 128),
-                    body: text(&input.body, 512),
+                    body,
                     actions,
                     urgency: input.urgency.min(2),
                     created_at: SystemTime::now()
@@ -136,6 +214,10 @@ impl Store {
                     active: true,
                     popup,
                     read: self.state.panel_open,
+                    segments,
+                    image_path,
+                    image,
+                    app_icon,
                 },
                 owner: owner.into(),
                 expires: timeout_ms.map(|ms| now + Duration::from_millis(ms)),

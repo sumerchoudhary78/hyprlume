@@ -888,15 +888,34 @@ fn notification_card(
         )
         .child(
             div()
-                .text_size(px(theme.typography.body))
-                .text_color(color(theme.ink))
-                .child(item.title.clone()),
-        )
-        .child(
-            div()
-                .text_size(px(theme.typography.caption))
-                .text_color(color(theme.ink_dim))
-                .child(item.body.clone()),
+                .flex()
+                .gap(px(10.0))
+                .when_some(
+                    crate::gpui_app::notification_thumbnail(item, 40.0),
+                    |row, thumb| row.child(thumb),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .text_color(color(theme.ink))
+                                .child(item.title.clone()),
+                        )
+                        .when(!item.body.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(theme.typography.caption))
+                                    .text_color(color(theme.ink_dim))
+                                    .child(crate::gpui_app::styled_notification_body(theme, item)),
+                            )
+                        }),
+                ),
         );
     if extra_count > 0 {
         card = card.child(group_toggle_row(
