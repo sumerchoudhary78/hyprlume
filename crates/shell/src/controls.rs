@@ -436,6 +436,43 @@ pub fn toggle_night_light(model: &Entity<ShellModel>, cx: &mut App) {
     );
 }
 
+/// Toggle dark/light for the shell and synced apps. Optimistic: the theme
+/// flips at once, `app_color` + `gsettings` persist off-thread, and a failure
+/// reverts the shell scheme with an OSD.
+pub fn toggle_dark_mode(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, dark) = model.update(cx, |m, cx| {
+        let dark = m.state.toggle_dark_mode();
+        cx.notify();
+        (m.state.demo, dark)
+    });
+    let label = if dark { "Dark" } else { "Light" };
+    if demo {
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Appearance", label, "settings", None),
+            cx,
+        );
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_dark_mode(dark),
+        move |m, result| match result {
+            Ok(()) => Some(OsdFeedback::show("Appearance", label, "settings", None)),
+            Err(error) => {
+                m.state.set_dark_mode(!dark);
+                Some(OsdFeedback::show(
+                    "Appearance failed",
+                    error,
+                    "settings",
+                    None,
+                ))
+            }
+        },
+    );
+}
+
 /// Focus (do not disturb): silence notification toasts.
 pub fn toggle_focus(model: &Entity<ShellModel>, cx: &mut App) {
     model.update(cx, |m, cx| {

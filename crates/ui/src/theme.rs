@@ -149,6 +149,9 @@ impl Metrics {
 pub struct CalderaTheme {
     pub high_contrast: bool,
     pub reduced_effects: bool,
+    /// Dark (`true`, the historical default) or light tonal scheme. The seed
+    /// (wallpaper or fixed accent) is identical either way.
+    pub dark: bool,
     pub accent_kind: Accent,
     pub scale: f32,
 
@@ -214,12 +217,29 @@ impl CalderaTheme {
         high_contrast: bool,
         reduced_effects: bool,
     ) -> Self {
-        let s = Scheme::dark(fixed_seed(accent_kind), high_contrast);
+        Self::with_mode(accent_kind, scale, high_contrast, reduced_effects, true)
+    }
+
+    /// Theme in an explicit dark/light mode (see `Appearance::app_color`).
+    pub fn with_mode(
+        accent_kind: Accent,
+        scale: f32,
+        high_contrast: bool,
+        reduced_effects: bool,
+        dark: bool,
+    ) -> Self {
+        let seed = fixed_seed(accent_kind);
+        let s = if dark {
+            Scheme::dark(seed, high_contrast)
+        } else {
+            Scheme::light(seed, high_contrast)
+        };
         let c = RgbaHex::rgb;
         let none = RgbaHex::new(0);
         Self {
             high_contrast,
             reduced_effects,
+            dark,
             accent_kind,
             scale,
             ink: c(s.on_surface),
@@ -277,6 +297,28 @@ mod tests {
         assert_ne!(blue.accent, violet.accent);
         // Frame and drawers share one surface color.
         assert_eq!(blue.bar, blue.glass);
+    }
+
+    #[test]
+    fn light_mode_inverts_surfaces_but_keeps_the_seed() {
+        let dark = CalderaTheme::new(Accent::Blue, 1.0, false, false);
+        let light = CalderaTheme::with_mode(Accent::Blue, 1.0, false, false, false);
+        assert!(dark.dark && !light.dark);
+        assert_eq!(light.glass.a(), 0xff);
+        assert_eq!(light.card.a(), 0xff);
+        assert_eq!(light.bar, light.glass);
+        let sum = |c: RgbaHex| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        assert!(
+            sum(light.ink) < sum(dark.ink),
+            "light mode ink must be dark"
+        );
+        assert!(
+            sum(light.glass) > sum(dark.glass),
+            "light mode surfaces lighten"
+        );
+        // Same accent seed in both modes: hues stay related, tones differ.
+        assert_ne!(light.accent, dark.accent);
+        assert!(CalderaTheme::new(Accent::Blue, 1.0, false, false).dark);
     }
 
     #[test]

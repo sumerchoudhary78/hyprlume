@@ -877,22 +877,43 @@ impl ShellState {
 
     pub fn toggle_reduced_effects(&mut self) {
         let next = !self.theme.reduced_effects;
-        self.theme = CalderaTheme::new(
+        self.theme = CalderaTheme::with_mode(
             self.theme.accent_kind,
             self.theme.scale,
             self.theme.high_contrast,
             next,
+            self.theme.dark,
         );
     }
 
     pub fn toggle_high_contrast(&mut self) {
         let next = !self.theme.high_contrast;
-        self.theme = CalderaTheme::new(
+        self.theme = CalderaTheme::with_mode(
             self.theme.accent_kind,
             self.theme.scale,
             next,
             self.theme.reduced_effects,
+            self.theme.dark,
         );
+    }
+
+    /// Switch the shell between the dark and light tonal schemes, keeping the
+    /// wallpaper/fixed-accent seed and every other appearance knob.
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        self.theme = CalderaTheme::with_mode(
+            self.theme.accent_kind,
+            self.theme.scale,
+            self.theme.high_contrast,
+            self.theme.reduced_effects,
+            dark,
+        );
+    }
+
+    /// Flip dark/light, returning the new mode (`true` = dark).
+    pub fn toggle_dark_mode(&mut self) -> bool {
+        let next = !self.theme.dark;
+        self.set_dark_mode(next);
+        next
     }
 
     /// Rebuild the theme after the wallpaper seed changed.
@@ -901,20 +922,22 @@ impl ShellState {
     }
 
     pub fn set_accent(&mut self, accent: hyprlume_services::config::Accent) {
-        self.theme = CalderaTheme::new(
+        self.theme = CalderaTheme::with_mode(
             accent,
             self.theme.scale,
             self.theme.high_contrast,
             self.theme.reduced_effects,
+            self.theme.dark,
         );
     }
 
     pub fn set_scale(&mut self, scale: f32) {
-        self.theme = CalderaTheme::new(
+        self.theme = CalderaTheme::with_mode(
             self.theme.accent_kind,
             scale,
             self.theme.high_contrast,
             self.theme.reduced_effects,
+            self.theme.dark,
         );
     }
 
@@ -1109,6 +1132,38 @@ mod tests {
         assert!(sample.memory_percent <= 100);
         assert!(!sample.uptime_label.is_empty());
         assert!(!sample.load_1m.is_empty());
+    }
+
+    #[test]
+    fn dark_mode_toggle_preserves_seed_and_other_appearance_knobs() {
+        let mut s = ShellState::new(
+            true,
+            CalderaTheme::default(),
+            CompState::default(),
+            Vec::new(),
+        );
+        s.set_accent(hyprlume_services::config::Accent::Violet);
+        s.toggle_high_contrast();
+        assert!(s.theme.dark);
+
+        assert!(!s.toggle_dark_mode(), "first flip lands on light");
+        assert!(!s.theme.dark);
+        assert_eq!(
+            s.theme.accent_kind,
+            hyprlume_services::config::Accent::Violet
+        );
+        assert!(s.theme.high_contrast, "contrast survives the mode flip");
+        assert_eq!(s.theme.glass.a(), 0xff);
+
+        // Later appearance changes must not silently reset to dark.
+        s.set_scale(1.1);
+        assert!(!s.theme.dark);
+        s.toggle_reduced_effects();
+        assert!(!s.theme.dark);
+
+        assert!(s.toggle_dark_mode());
+        s.set_dark_mode(true);
+        assert!(s.theme.dark);
     }
 
     #[test]

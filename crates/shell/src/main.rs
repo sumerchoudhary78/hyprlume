@@ -220,11 +220,12 @@ async fn main() -> Result<()> {
         );
         hyprlume_ui::palette::set_wallpaper_seed(seed);
     }
-    let theme = CalderaTheme::new(
+    let theme = CalderaTheme::with_mode(
         appearance.accent,
         appearance.scale,
         cli.high_contrast || appearance.high_contrast,
         cli.reduced_effects || appearance.reduced_effects,
+        appearance.app_color != hyprlume_services::config::AppColor::Light,
     );
 
     let (comp, apps) = if cli.demo {

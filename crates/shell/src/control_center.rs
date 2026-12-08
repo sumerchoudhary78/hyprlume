@@ -226,28 +226,55 @@ fn side_tiles(model: &Entity<ShellModel>, cx: &App) -> gpui::Div {
         )
 }
 
-/// Row of system tiles under the top modules (Night Light for now; hidden as
-/// a whole when no tile applies, e.g. without a gamma tool installed).
+/// Row of system tiles under the top modules. Each tile is optional (Night
+/// Light needs a gamma tool); the row hides when nothing applies.
 fn system_tiles(model: &Entity<ShellModel>, cx: &App) -> Option<gpui::Div> {
     let state = &model.read(cx).state;
     let theme = &state.theme;
     let qs = &state.quick_settings;
-    if !qs.night_light_available {
-        return None;
+
+    let mut row = div().flex().gap(px(GAP));
+    let mut any = false;
+
+    if qs.night_light_available {
+        any = true;
+        let model_night = model.clone();
+        row = row.child(
+            small_tile(
+                theme,
+                icons::SUN_MOON,
+                "Night light",
+                qs.night_light_detail(&state.night_light, state.local_minutes),
+                qs.night_light,
+            )
+            .flex_1()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                controls::toggle_night_light(&model_night, cx);
+            }),
+        );
     }
-    let model_night = model.clone();
-    let tile = small_tile(
-        theme,
-        icons::SUN_MOON,
-        "Night light",
-        qs.night_light_detail(&state.night_light, state.local_minutes),
-        qs.night_light,
-    )
-    .flex_1()
-    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-        controls::toggle_night_light(&model_night, cx);
-    });
-    Some(div().flex().gap(px(GAP)).child(tile))
+
+    let model_dark = model.clone();
+    row = row.child(
+        small_tile(
+            theme,
+            icons::CONTRAST,
+            "Dark mode",
+            if state.theme.dark {
+                "Dark".into()
+            } else {
+                "Light".into()
+            },
+            state.theme.dark,
+        )
+        .flex_1()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            controls::toggle_dark_mode(&model_dark, cx);
+        }),
+    );
+    any = true;
+
+    any.then_some(row)
 }
 
 fn slider_module(

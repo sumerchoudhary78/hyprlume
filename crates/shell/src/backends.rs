@@ -11,7 +11,7 @@
 
 use crate::overlays::{BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem};
 use hyprlume_services::audio::{parse_wpctl_volume, AppStream, AudioDevice, MediaPlayer};
-use hyprlume_services::config::{Accent, Config, NightLight};
+use hyprlume_services::config::{Accent, AppColor, Config, NightLight};
 use serde::Deserialize;
 use std::{
     io::{Read, Write},
@@ -1137,6 +1137,89 @@ pub fn persist_appearance(
         .map_err(|error| format!("Save config: {error}"))
 }
 
+/// `gsettings` color-scheme value for the mode (`prefer-dark`/`default`).
+pub fn color_scheme_value(dark: bool) -> &'static str {
+    if dark {
+        "prefer-dark"
+    } else {
+        "default"
+    }
+}
+
+/// GTK theme name carrying the mode variant, when the configured theme
+/// already encodes one (`Adwaita:dark`, `Yaru-dark`). A bare name is left
+/// alone: appending `-dark` to a theme without that variant would point GTK
+/// at a missing theme, while `color-scheme` still reaches portal-aware apps.
+pub fn gtk_theme_for_mode(dark: bool, configured: &str) -> Option<String> {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let variant = if dark { "dark" } else { "light" };
+    if let Some((base, _)) = configured.split_once(':') {
+        return Some(format!("{base}:{variant}"));
+    }
+    for suffix in ["-dark", "-light"] {
+        if let Some(base) = configured.strip_suffix(suffix) {
+            return Some(
+                if suffix == "-dark" && dark || suffix == "-light" && !dark {
+                    configured.to_owned()
+                } else {
+                    format!("{base}-{variant}")
+                },
+            );
+        }
+    }
+    None
+}
+
+/// Full `gsettings set …` argv lists for syncing GTK/Qt/portal apps to the
+/// shell mode. Pure so the command shape is testable without gsettings.
+pub fn app_color_gsettings_commands(dark: bool, gtk_theme: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![vec![
+        "set".into(),
+        "org.gnome.desktop.interface".into(),
+        "color-scheme".into(),
+        color_scheme_value(dark).into(),
+    ]];
+    if let Some(theme) = gtk_theme_for_mode(dark, gtk_theme) {
+        commands.push(vec![
+            "set".into(),
+            "org.gnome.desktop.interface".into(),
+            "gtk-theme".into(),
+            theme,
+        ]);
+    }
+    commands
+}
+
+/// Persist dark/light as `appearance.app_color` (which also feeds the
+/// appearance portal), then mirror it into `gsettings` for GTK/Qt apps.
+/// The config write happens first; a `gsettings` failure is still reported
+/// so the caller can revert the optimistic shell flip honestly.
+pub fn persist_dark_mode(dark: bool) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.appearance.app_color = if dark {
+        AppColor::Dark
+    } else {
+        AppColor::Light
+    };
+    config
+        .validate()
+        .map_err(|error| format!("Invalid appearance: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))?;
+
+    let gtk_theme = config.preferences.desktop.gtk_theme.clone();
+    for argv in app_color_gsettings_commands(dark, &gtk_theme) {
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let output = run("gsettings", &args, None, QUICK_TIMEOUT)?;
+        ensure_command(&output, "gsettings set")?;
+    }
+    Ok(())
+}
+
 /// Persist the top bar's module layout.
 pub fn persist_bar(bar: hyprlume_services::config::Bar) -> Result<(), String> {
     let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
@@ -1495,6 +1578,46 @@ Audio
             ["-O", "3500", "-P", "6500"]
         );
         assert_eq!(NightLightTool::WlSunset.program(), "wlsunset");
+    }
+
+    #[test]
+    fn app_color_sync_builds_gsettings_commands_with_variant_themes() {
+        assert_eq!(color_scheme_value(true), "prefer-dark");
+        assert_eq!(color_scheme_value(false), "default");
+
+        // Variant-encoded themes flip; bare names and empty stay untouched.
+        assert_eq!(
+            gtk_theme_for_mode(true, "Adwaita:light"),
+            Some("Adwaita:dark".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(false, "Adwaita:dark"),
+            Some("Adwaita:light".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(true, "Yaru-light"),
+            Some("Yaru-dark".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(false, "Yaru-dark"),
+            Some("Yaru-light".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(true, "Yaru-dark"),
+            Some("Yaru-dark".into())
+        );
+        assert_eq!(gtk_theme_for_mode(true, "MyTheme"), None);
+        assert_eq!(gtk_theme_for_mode(false, "MyTheme"), None);
+        assert_eq!(gtk_theme_for_mode(true, ""), None);
+        assert_eq!(gtk_theme_for_mode(true, "  "), None);
+
+        let dark = app_color_gsettings_commands(true, "Adwaita:dark");
+        assert_eq!(dark.len(), 2);
+        assert_eq!(dark[0][3], "prefer-dark");
+        assert_eq!(dark[1][3], "Adwaita:dark");
+        let bare = app_color_gsettings_commands(false, "MyTheme");
+        assert_eq!(bare.len(), 1, "no gtk-theme override for a bare theme");
+        assert_eq!(bare[0][3], "default");
     }
 
     #[test]
