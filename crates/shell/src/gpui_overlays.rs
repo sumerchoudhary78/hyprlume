@@ -10,7 +10,10 @@
 //! - Settings (Appearance, accent, Liquid Glass, high contrast, scale)
 
 use crate::gpui_app::{SheetHostView, ShellModel};
-use crate::overlays::{ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind};
+use crate::overlays::{
+    workspace_chips, ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind,
+    WindowMenuChoice,
+};
 use crate::state::OsdFeedback;
 use gpui::{
     div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
@@ -1183,6 +1186,205 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     }
 
     sheet
+}
+
+/// Width of the focused-window menu sheet.
+pub(crate) const WINDOW_MENU_WIDTH: f32 = 340.0;
+
+/// Activate one focused-window menu choice: close the menu, then dispatch it
+/// to the compositor (or open the Windows launcher for `AllWindows`).
+fn activate_window_menu_choice(
+    model: &Entity<ShellModel>,
+    choice: WindowMenuChoice,
+    cx: &mut gpui::App,
+) {
+    if choice == WindowMenuChoice::AllWindows {
+        model.update(cx, |m, cx| {
+            m.state
+                .open_sheet(ActiveSheet::Launcher(crate::state::LauncherMode::Windows));
+            cx.notify();
+        });
+        ShellModel::sync_sheet_window(model, cx);
+        return;
+    }
+    let demo = model.update(cx, |m, cx| {
+        m.state.close_all_sheets();
+        cx.notify();
+        m.state.demo
+    });
+    ShellModel::sync_sheet_window(model, cx);
+    if !demo {
+        if let Some(action) = choice.comp_action() {
+            crate::gpui_app::send_compositor_action(action);
+        }
+    }
+}
+
+/// One icon + label row of the focused-window menu.
+fn window_menu_row(
+    model: &Entity<ShellModel>,
+    theme: &CalderaTheme,
+    glyph: &'static str,
+    choice: WindowMenuChoice,
+    is_floating: bool,
+) -> gpui::Div {
+    let rose = choice == WindowMenuChoice::CloseWindow;
+    let hover_bg = color(theme.control);
+    let model_row = model.clone();
+    div()
+        .h(px(36.0))
+        .px(px(10.0))
+        .rounded(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(theme.typography.body))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(color(if rose { theme.rose } else { theme.ink }))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            activate_window_menu_choice(&model_row, choice, cx);
+        })
+        .child(icon(theme, glyph, 16.0))
+        .child(div().truncate().child(choice.label(is_floating).to_owned()))
+}
+
+/// Focused-window actions menu from the bar's app-name pill: fullscreen,
+/// float/tile, column placement, workspace moves, close, and the full list.
+pub fn render_window_menu(
+    model: &Entity<ShellModel>,
+    cx: &mut Context<SheetHostView>,
+) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let Some(window) = state.comp.windows.iter().find(|w| w.is_focused) else {
+        return glass_surface(theme)
+            .w(px(WINDOW_MENU_WIDTH))
+            .p(px(18.0))
+            .child(
+                div()
+                    .text_color(color(theme.ink_dim))
+                    .child("No focused window"),
+            );
+    };
+    let is_floating = window.is_floating;
+    let current_idx = window
+        .workspace_id
+        .and_then(|id| state.comp.workspaces.iter().find(|ws| ws.id == id))
+        .map(|ws| ws.idx);
+    let existing: Vec<u8> = state.comp.workspaces.iter().map(|ws| ws.idx).collect();
+    let title = window
+        .app_id
+        .as_deref()
+        .map(|id| state.launcher.app_display_name(id))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| window.display_title().to_owned());
+
+    let mut chips = div().flex().flex_wrap().gap(px(6.0));
+    for (idx, is_new) in workspace_chips(&existing) {
+        let is_current = current_idx == Some(idx);
+        let label = if is_new {
+            "New".to_owned()
+        } else {
+            idx.to_string()
+        };
+        let model_chip = model.clone();
+        chips = chips.child(chip(theme, label, is_current).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                if is_current {
+                    model_chip.update(cx, |m, cx| {
+                        m.state.close_all_sheets();
+                        cx.notify();
+                    });
+                    ShellModel::sync_sheet_window(&model_chip, cx);
+                } else {
+                    activate_window_menu_choice(
+                        &model_chip,
+                        WindowMenuChoice::MoveToWorkspace(idx),
+                        cx,
+                    );
+                }
+            },
+        ));
+    }
+
+    glass_surface(theme)
+        .w(px(WINDOW_MENU_WIDTH))
+        .p(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(sheet_header(model, cx, &title, String::new(), false))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::FULLSCREEN,
+            WindowMenuChoice::Fullscreen,
+            is_floating,
+        ))
+        .child(window_menu_row(
+            model,
+            theme,
+            if is_floating {
+                icons::GRID
+            } else {
+                icons::FLOAT
+            },
+            WindowMenuChoice::ToggleFloating,
+            is_floating,
+        ))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::COLUMNS,
+            WindowMenuChoice::MaximizeColumn,
+            is_floating,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .pt(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_size(px(theme.typography.body))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(color(theme.ink_dim))
+                        .child(icon(theme, icons::ARROW_RIGHT_TO_LINE, 16.0))
+                        .child(WindowMenuChoice::MoveToWorkspace(0).label(is_floating)),
+                )
+                .child(div().px(px(26.0)).child(chips)),
+        )
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::ALIGN_CENTER_HORIZONTAL,
+            WindowMenuChoice::CenterColumn,
+            is_floating,
+        ))
+        .child(div().py(px(6.0)).child(section_divider(theme)))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::APP_WINDOW,
+            WindowMenuChoice::AllWindows,
+            is_floating,
+        ))
+        .child(div().py(px(6.0)).child(section_divider(theme)))
+        .child(window_menu_row(
+            model,
+            theme,
+            icons::X,
+            WindowMenuChoice::CloseWindow,
+            is_floating,
+        ))
 }
 
 /// Tools & Storage overlay (Capture controls, clipboard history, removable UDisks2 drives).

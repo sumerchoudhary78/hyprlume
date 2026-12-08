@@ -441,6 +441,24 @@ pub enum CompAction {
     CloseWindow {
         id: Option<u64>,
     },
+    /// Fullscreen the given window (`id: None` = the focused window).
+    FullscreenWindow {
+        id: Option<u64>,
+    },
+    /// Toggle the given window between floating and tiled (`id: None` = focused).
+    ToggleWindowFloating {
+        id: Option<u64>,
+    },
+    /// Struct variant: niri's IPC expects `{"MaximizeColumn":{}}`.
+    MaximizeColumn {},
+    /// Struct variant: niri's IPC expects `{"CenterColumn":{}}`.
+    CenterColumn {},
+    /// Move a window (`window_id: None` = focused) to a workspace reference.
+    MoveWindowToWorkspace {
+        window_id: Option<u64>,
+        reference: WorkspaceReference,
+        focus: bool,
+    },
     /// Struct variant: niri's IPC expects `{"ToggleOverview":{}}`, not a bare string.
     ToggleOverview {},
     SwitchLayout {
@@ -808,5 +826,52 @@ mod tests {
         let json = serde_json::to_string(&CompRequest::Action(CompAction::ToggleOverview {}))
             .expect("serialize");
         assert_eq!(json, r#"{"Action":{"ToggleOverview":{}}}"#);
+    }
+
+    #[test]
+    fn window_menu_actions_serialize_like_niri_ipc() {
+        let cases = [
+            (
+                CompAction::FullscreenWindow { id: None },
+                r#"{"Action":{"FullscreenWindow":{"id":null}}}"#,
+            ),
+            (
+                CompAction::FullscreenWindow { id: Some(7) },
+                r#"{"Action":{"FullscreenWindow":{"id":7}}}"#,
+            ),
+            (
+                CompAction::ToggleWindowFloating { id: None },
+                r#"{"Action":{"ToggleWindowFloating":{"id":null}}}"#,
+            ),
+            (
+                CompAction::MaximizeColumn {},
+                r#"{"Action":{"MaximizeColumn":{}}}"#,
+            ),
+            (
+                CompAction::CenterColumn {},
+                r#"{"Action":{"CenterColumn":{}}}"#,
+            ),
+            (
+                CompAction::MoveWindowToWorkspace {
+                    window_id: None,
+                    reference: WorkspaceReference::Index(2),
+                    focus: true,
+                },
+                r#"{"Action":{"MoveWindowToWorkspace":{"window_id":null,"reference":{"Index":2},"focus":true}}}"#,
+            ),
+            (
+                CompAction::MoveWindowToWorkspace {
+                    window_id: Some(9),
+                    reference: WorkspaceReference::Index(3),
+                    focus: false,
+                },
+                r#"{"Action":{"MoveWindowToWorkspace":{"window_id":9,"reference":{"Index":3},"focus":false}}}"#,
+            ),
+        ];
+        for (action, expected) in cases {
+            let json =
+                serde_json::to_string(&CompRequest::Action(action)).expect("serialize action");
+            assert_eq!(json, expected);
+        }
     }
 }

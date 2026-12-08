@@ -76,6 +76,68 @@ pub enum ActiveSheet {
     Tools,
     Tray,
     Settings,
+    /// Focused-window actions menu, anchored under the bar's app-name pill.
+    WindowMenu,
+}
+
+/// One row of the focused-window menu in the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowMenuChoice {
+    Fullscreen,
+    ToggleFloating,
+    MaximizeColumn,
+    MoveToWorkspace(u8),
+    CenterColumn,
+    CloseWindow,
+    AllWindows,
+}
+
+impl WindowMenuChoice {
+    /// Row label; the float/tile row reflects the window's current state.
+    pub fn label(self, is_floating: bool) -> &'static str {
+        match self {
+            Self::Fullscreen => "Fullscreen",
+            Self::ToggleFloating if is_floating => "Tile",
+            Self::ToggleFloating => "Float",
+            Self::MaximizeColumn => "Maximize column",
+            Self::MoveToWorkspace(_) => "Move to workspace",
+            Self::CenterColumn => "Center column",
+            Self::CloseWindow => "Close window",
+            Self::AllWindows => "All windows…",
+        }
+    }
+
+    /// The niri IPC action for this choice, acting on the focused window.
+    ///
+    /// `AllWindows` is shell-local (it opens the Windows launcher instead).
+    pub fn comp_action(self) -> Option<hyprlume_comp_client::CompAction> {
+        use hyprlume_comp_client::{CompAction, WorkspaceReference};
+        Some(match self {
+            Self::Fullscreen => CompAction::FullscreenWindow { id: None },
+            Self::ToggleFloating => CompAction::ToggleWindowFloating { id: None },
+            Self::MaximizeColumn => CompAction::MaximizeColumn {},
+            Self::CenterColumn => CompAction::CenterColumn {},
+            Self::MoveToWorkspace(idx) => CompAction::MoveWindowToWorkspace {
+                window_id: None,
+                reference: WorkspaceReference::Index(idx),
+                focus: true,
+            },
+            Self::CloseWindow => CompAction::CloseWindow { id: None },
+            Self::AllWindows => return None,
+        })
+    }
+}
+
+/// Workspace chips for the window menu: one per index `1..=max(existing)`,
+/// plus a trailing "New" chip at `max + 1` that creates the next workspace.
+///
+/// Returns `(idx, is_new)` pairs in ascending order. With no existing
+/// workspaces the single chip is `(1, true)`.
+pub fn workspace_chips(existing_idxs: &[u8]) -> Vec<(u8, bool)> {
+    let max = existing_idxs.iter().copied().max().unwrap_or(0);
+    (1..=max.saturating_add(1))
+        .map(|idx| (idx, idx > max))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,5 +659,64 @@ mod tests {
             ActiveSheet::Dashboard(DashboardTab::Media),
             ActiveSheet::Dashboard(DashboardTab::System)
         );
+    }
+
+    #[test]
+    fn window_menu_choices_map_to_niri_actions_on_the_focused_window() {
+        use hyprlume_comp_client::{CompAction, WorkspaceReference};
+        assert_eq!(
+            WindowMenuChoice::Fullscreen.comp_action(),
+            Some(CompAction::FullscreenWindow { id: None })
+        );
+        assert_eq!(
+            WindowMenuChoice::ToggleFloating.comp_action(),
+            Some(CompAction::ToggleWindowFloating { id: None })
+        );
+        assert_eq!(
+            WindowMenuChoice::MaximizeColumn.comp_action(),
+            Some(CompAction::MaximizeColumn {})
+        );
+        assert_eq!(
+            WindowMenuChoice::CenterColumn.comp_action(),
+            Some(CompAction::CenterColumn {})
+        );
+        assert_eq!(
+            WindowMenuChoice::MoveToWorkspace(2).comp_action(),
+            Some(CompAction::MoveWindowToWorkspace {
+                window_id: None,
+                reference: WorkspaceReference::Index(2),
+                focus: true,
+            })
+        );
+        assert_eq!(
+            WindowMenuChoice::CloseWindow.comp_action(),
+            Some(CompAction::CloseWindow { id: None })
+        );
+        // "All windows…" stays in the shell: it opens the Windows launcher.
+        assert_eq!(WindowMenuChoice::AllWindows.comp_action(), None);
+    }
+
+    #[test]
+    fn window_menu_float_label_reflects_current_state() {
+        assert_eq!(WindowMenuChoice::ToggleFloating.label(false), "Float");
+        assert_eq!(WindowMenuChoice::ToggleFloating.label(true), "Tile");
+        assert_eq!(WindowMenuChoice::Fullscreen.label(false), "Fullscreen");
+        assert_eq!(WindowMenuChoice::CloseWindow.label(false), "Close window");
+        assert_eq!(WindowMenuChoice::AllWindows.label(false), "All windows…");
+    }
+
+    #[test]
+    fn workspace_chips_cover_existing_indices_plus_one_new() {
+        assert_eq!(
+            workspace_chips(&[1, 2, 3]),
+            [(1, false), (2, false), (3, false), (4, true)]
+        );
+        // Unsorted input still yields ascending chips; gaps are filled so a
+        // chip's number always matches the workspace it moves to.
+        assert_eq!(
+            workspace_chips(&[3, 1]),
+            [(1, false), (2, false), (3, false), (4, true)]
+        );
+        assert_eq!(workspace_chips(&[]), [(1, true)]);
     }
 }

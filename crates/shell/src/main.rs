@@ -366,6 +366,7 @@ mod tests {
                 overlays::ActiveSheet::Tools => "tools",
                 overlays::ActiveSheet::Tray => "tray",
                 overlays::ActiveSheet::Settings => "settings",
+                overlays::ActiveSheet::WindowMenu => "window-menu",
             };
             let expected = if name == "windows" { "launcher" } else { name };
             assert_eq!(roundtrip, expected, "sheet {name}");
