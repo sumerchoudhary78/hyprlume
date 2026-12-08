@@ -54,8 +54,9 @@ mod tests {
         assert_eq!(s.launcher.selected, total - 1);
 
         // Filtering to a non-matching query clamps safely to 0 with no panic.
+        // (#14: the only row left is the web-search fallback.)
         s.launcher.set_query("zzznomatch");
-        assert!(s.launcher.results(&s.comp).is_empty());
+        assert_eq!(s.launcher.results(&s.comp).len(), 1);
         s.launcher.move_selection(1, 0);
         assert_eq!(s.launcher.selected, 0);
     }
