@@ -1613,8 +1613,9 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
 
     // Recording options for the *next* recording: microphone capture and
     // GIF export. The GIF chip only appears when ffmpeg can do the export.
-    let show_rec_toggles =
-        state.overlays.tools.recording_available || state.overlays.tools.ffmpeg_available;
+    let show_rec_toggles = state.overlays.tools.recording_available
+        || state.overlays.tools.ffmpeg_available
+        || state.overlays.tools.editor_available;
     let mut rec_toggles = div().flex().flex_wrap().gap(px(8.0));
     if state.overlays.tools.recording_available {
         let model_mic = model.clone();
@@ -1642,6 +1643,22 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                     });
                 },
             ),
+        );
+    }
+    if state.overlays.tools.editor_available {
+        let model_annotate = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(
+                theme,
+                "Annotate",
+                state.overlays.tools.annotate_after_capture,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_annotate.update(cx, |m, cx| {
+                    m.state.overlays.tools.toggle_annotate();
+                    cx.notify();
+                });
+            }),
         );
     }
 
@@ -1688,12 +1705,32 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                             .file_name()
                                             .map(|name| name.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| path.display().to_string());
-                                        OsdFeedback::show(
-                                            "Capture",
-                                            format!("Saved {name}"),
-                                            "capture",
-                                            None,
-                                        )
+                                        // Optional annotate step: hand the PNG
+                                        // to satty/swappy when toggled on.
+                                        let detail = if model_task
+                                            .read(cx)
+                                            .state
+                                            .overlays
+                                            .tools
+                                            .annotate_after_capture
+                                        {
+                                            match crate::live::screenshot_editor() {
+                                                Some(editor) => {
+                                                    match crate::live::launch_editor(editor, path) {
+                                                        Ok(()) => {
+                                                            format!(
+                                                                "Saved {name} \u{00b7} {editor}"
+                                                            )
+                                                        }
+                                                        Err(_) => format!("Saved {name}"),
+                                                    }
+                                                }
+                                                None => format!("Saved {name}"),
+                                            }
+                                        } else {
+                                            format!("Saved {name}")
+                                        };
+                                        OsdFeedback::show("Capture", detail, "capture", None)
                                     }
                                     Err(error) => {
                                         tracing::warn!(%error, "screenshot failed");

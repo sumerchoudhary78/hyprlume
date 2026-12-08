@@ -503,6 +503,31 @@ pub fn finish_recording(
 }
 
 // ---------------------------------------------------------------------------
+// Screenshot annotation (`satty` / `swappy` when installed)
+// ---------------------------------------------------------------------------
+
+/// Preferred annotation editor among `satty`, then `swappy`, using the
+/// caller's availability check so the choice is testable without a PATH.
+pub fn pick_editor(available: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["satty", "swappy"]
+        .into_iter()
+        .find(|candidate| available(candidate))
+}
+
+/// The annotation editor to offer after a screenshot, if one is installed.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn screenshot_editor() -> Option<&'static str> {
+    pick_editor(available)
+}
+
+/// Open `path` in the annotation editor (fire-and-forget, reaped).
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+pub fn launch_editor(editor: &str, path: &Path) -> Result<(), String> {
+    hyprlume_services::process::spawn_reaped(Command::new(editor).arg(path))
+        .map_err(|error| format!("Launch {editor}: {error}"))
+}
+
+// ---------------------------------------------------------------------------
 // Pure-Rust calendar (Howard Hinnant's days-from-civil / civil-from-days).
 // ---------------------------------------------------------------------------
 
@@ -904,6 +929,16 @@ no:Plain Network:48:--
             recording_path(Path::new("/tmp/rec"), 42),
             Path::new("/tmp/rec/hyprlume-42.mkv")
         );
+    }
+
+    #[test]
+    fn annotation_editor_prefers_satty_then_swappy() {
+        assert_eq!(
+            pick_editor(|tool| tool == "satty" || tool == "swappy"),
+            Some("satty")
+        );
+        assert_eq!(pick_editor(|tool| tool == "swappy"), Some("swappy"));
+        assert_eq!(pick_editor(|_| false), None);
     }
 
     #[test]

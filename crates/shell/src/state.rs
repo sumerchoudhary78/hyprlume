@@ -794,6 +794,8 @@ impl ShellState {
             overlays.tools.ocr_available = crate::live::ocr_available();
             overlays.tools.recording_available = crate::live::available("wf-recorder");
             overlays.tools.ffmpeg_available = crate::live::available("ffmpeg");
+            overlays.tools.editor_available = crate::live::screenshot_editor().is_some();
+            overlays.tools.annotate_after_capture = overlays.tools.editor_available;
         }
         let unread_notifications = overlays.notifications.items.len();
         // Demo seeds a fixed December 2026 grid; live computes the current

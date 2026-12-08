@@ -536,6 +536,10 @@ pub struct ToolsOverlayState {
     pub recorder_pid: Option<u32>,
     /// File the running (or last) recording is being written to.
     pub recording_path: Option<std::path::PathBuf>,
+    /// `satty` or `swappy` installed: the annotate toggle only shows then.
+    pub editor_available: bool,
+    /// Open the screenshot in the annotation editor right after capture.
+    pub annotate_after_capture: bool,
 }
 
 impl ToolsOverlayState {
@@ -544,6 +548,8 @@ impl ToolsOverlayState {
             ocr_available: true,
             recording_available: true,
             ffmpeg_available: true,
+            editor_available: true,
+            annotate_after_capture: true,
             clipboard_history: vec![
                 "cargo build --release -p hyprlume-shell --features gpui-backend".into(),
                 "hyprlume-shell --demo --open quick-settings".into(),
@@ -586,6 +592,12 @@ impl ToolsOverlayState {
         }
         self.record_as_gif = !self.record_as_gif;
         self.record_as_gif
+    }
+
+    /// Flip the annotate-after-capture toggle; returns its new state.
+    pub fn toggle_annotate(&mut self) -> bool {
+        self.annotate_after_capture = !self.annotate_after_capture;
+        self.annotate_after_capture
     }
 
     pub fn toggle_drive_mount(&mut self, id: &str) -> Option<bool> {
@@ -884,6 +896,10 @@ mod tests {
         assert!(!tools.toggle_record_mic());
         assert!(tools.toggle_record_as_gif());
         assert!(!tools.record_mic && tools.record_as_gif);
+
+        // The annotate toggle is independent of recording.
+        assert!(!tools.toggle_annotate());
+        assert!(tools.toggle_annotate());
     }
 
     #[test]
