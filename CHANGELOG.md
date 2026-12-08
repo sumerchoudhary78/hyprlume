@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.5.0 — 2026-12-08
+
+- New look: the Liquid Glass/Graphite style is replaced by an opaque screen
+  frame (flush top bar, click-through edges) with drawers that grow out of the
+  frame and spring-animate.
+- Shell palette is generated in OKLCH from the wallpaper's dominant color;
+  fixed accents remain available in Settings.
+- Fixed UI lag: every shell window now renders at full refresh rate instead of
+  GPUI's ~30 fps cap for unfocused windows.
+- Fixed the shell spinning a CPU core at 100% while idle.
+- On hybrid laptops with the display on the integrated GPU, the NVIDIA Vulkan
+  driver is skipped (~180 MB less memory, faster start, dGPU stays asleep).
+- Launcher: app icons, inline calculator and `>` commands (calc, wall,
+  settings, lock, suspend, reboot, shutdown). The shell now owns swaybg.
+- Notifications run in the shell: corner toasts, real list, unread badge, DND.
+- Media tab spectrum visualizer; redesigned sound panel with a drag volume pill.
+- Atlas removed in favour of the compositor's native overview.
+- hyprlume-comp v2.5.0 ships the matching screen-frame layout config.
+
 ## 2.0.1 — 2026-12-07
 
 - UI polish release: rebuilt the Liquid Glass primitives with top-lit gradients,
