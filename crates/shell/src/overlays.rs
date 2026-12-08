@@ -76,6 +76,8 @@ pub enum ActiveSheet {
     Tools,
     Tray,
     Settings,
+    /// Wallpaper picker: thumbnail grid over the configured folders.
+    Wallpaper,
     /// Focused-window actions menu, anchored under the bar's app-name pill.
     WindowMenu,
 }

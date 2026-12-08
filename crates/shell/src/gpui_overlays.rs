@@ -16,7 +16,7 @@ use crate::overlays::{
 };
 use crate::state::OsdFeedback;
 use gpui::{
-    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
+    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Styled,
 };
 use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
@@ -1797,6 +1797,182 @@ pub fn render_tray(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
         .child(list)
 }
 
+/// Wallpaper picker: thumbnail grid over the configured folders, plus the
+/// automatic-rotation interval. Candidates and previews are scanned and
+/// decoded off the UI thread (see `ShellModel::sync_sheet_window`).
+pub fn render_wallpaper(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+    let (current, candidates, thumbs, loading, rotation) = {
+        let m = model.read(cx);
+        (
+            m.wallpaper.clone(),
+            m.wallpaper_candidates.clone(),
+            m.wallpaper_thumbs.clone(),
+            m.wallpaper_loading,
+            m.state.wallpaper_rotation_minutes,
+        )
+    };
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+
+    let mut grid = div().flex().flex_wrap().gap(px(10.0));
+    for candidate in &candidates {
+        let selected = current == candidate.to_string_lossy();
+        let name = candidate
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let model_tile = model.clone();
+        let path_string = candidate.to_string_lossy().into_owned();
+        let tile = caldera_card(theme, selected)
+            .w(px(144.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if model_tile.read(cx).state.demo {
+                    model_tile.update(cx, |m, cx| {
+                        m.wallpaper = path_string.clone();
+                        m.wallpaper_rotated_at = Some(std::time::Instant::now());
+                        m.state.refresh_theme();
+                        cx.notify();
+                    });
+                    return;
+                }
+                crate::gpui_app::set_wallpaper(&model_tile, path_string.clone(), true, cx);
+            })
+            .child(match thumbs.get(candidate) {
+                Some(thumb) => gpui::img(thumb.clone())
+                    .w(px(132.0))
+                    .h(px(84.0))
+                    .flex_none()
+                    .into_any_element(),
+                None => div()
+                    .w(px(132.0))
+                    .h(px(84.0))
+                    .flex_none()
+                    .rounded(px(8.0))
+                    .bg(color(theme.control))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(color(theme.ink_faint))
+                    .child(icon(theme, icons::IMAGE, 22.0))
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .text_size(px(theme.typography.micro))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(if selected {
+                        theme.on_accent_container
+                    } else {
+                        theme.ink_dim
+                    }))
+                    .truncate()
+                    .child(name),
+            );
+        grid = grid.child(tile);
+    }
+
+    let mut rotation_row = div().flex().flex_wrap().gap(px(8.0));
+    for (minutes, label) in [
+        (0_u32, "Off"),
+        (30, "30 min"),
+        (60, "Hourly"),
+        (360, "6 hours"),
+        (720, "12 hours"),
+        (1440, "Daily"),
+    ] {
+        let model_rot = model.clone();
+        rotation_row = rotation_row.child(chip(theme, label, rotation == minutes).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, minutes) = model_rot.update(cx, |m, cx| {
+                    m.state.wallpaper_rotation_minutes = minutes;
+                    cx.notify();
+                    (m.state.demo, m.state.wallpaper_rotation_minutes)
+                });
+                ShellModel::show_osd(
+                    &model_rot,
+                    OsdFeedback::show(
+                        "Rotation",
+                        if minutes == 0 {
+                            "Off".into()
+                        } else {
+                            format!("Every {minutes} minutes")
+                        },
+                        "settings",
+                        None,
+                    ),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        model_rot.clone(),
+                        cx,
+                        move || crate::backends::persist_wallpaper_rotation(minutes),
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => Some(OsdFeedback::show(
+                                "Rotation failed",
+                                error,
+                                "settings",
+                                None,
+                            )),
+                        },
+                    );
+                }
+            },
+        ));
+    }
+
+    let body = if candidates.is_empty() {
+        div().flex().flex_col().gap(px(6.0)).child(empty_state(
+            theme,
+            icons::IMAGE,
+            if loading {
+                "Loading wallpapers…"
+            } else {
+                "No wallpapers found. Add images to ~/Pictures/Wallpapers or list folders in [preferences.desktop]."
+            },
+        ))
+    } else {
+        grid
+    };
+
+    glass_surface(theme)
+        .w(px(500.0))
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(sheet_header(
+            model,
+            cx,
+            "Wallpapers",
+            "PREVIEWS · ROTATION".into(),
+            true,
+        ))
+        .child(body)
+        .child(section_divider(theme))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("ROTATE AUTOMATICALLY"),
+                )
+                .child(rotation_row),
+        )
+}
+
 /// Settings overlay (Caldera Prism accent, Liquid Glass / Reduced Effects, High Contrast, UI Scale).
 pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
@@ -1886,6 +2062,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
 
     let model_fx = model.clone();
     let model_hc = model.clone();
+    let model_wall = model.clone();
 
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
@@ -1913,6 +2090,29 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("ACCENT"),
                 )
                 .child(accents),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("WALLPAPER"),
+                )
+                .child(chip(theme, "Choose wallpaper…", false).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        model_wall.update(cx, |m, cx| {
+                            m.state.open_sheet(ActiveSheet::Wallpaper);
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_wall, cx);
+                    },
+                )),
         )
         .child(
             div()

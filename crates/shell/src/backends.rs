@@ -758,7 +758,120 @@ pub fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
     if let Some(home) = &home {
         roots.push((home.join("Pictures"), false));
     }
+    scan_wallpaper_roots(roots)
+}
 
+/// Images offered by the wallpaper picker: the folders configured in
+/// `[preferences.desktop] wallpaper_folders` when set (searched a level
+/// deep, after the shipped backgrounds), else the `>wall` defaults.
+pub fn wallpaper_candidates_configured() -> Vec<std::path::PathBuf> {
+    let folders: Vec<String> = Config::load(None)
+        .map(|config| config.preferences.desktop.wallpaper_folders.clone())
+        .unwrap_or_default();
+    let folders: Vec<std::path::PathBuf> = folders
+        .iter()
+        .filter(|folder| !folder.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    if folders.is_empty() {
+        return wallpaper_candidates();
+    }
+    let mut roots: Vec<(std::path::PathBuf, bool)> =
+        vec![("/usr/share/hyprlume/backgrounds".into(), false)];
+    roots.extend(folders.into_iter().map(|folder| (folder, true)));
+    roots.push(("/usr/share/backgrounds".into(), true));
+    scan_wallpaper_roots(roots)
+}
+
+/// The wallpaper after `current` in rotation order, wrapping at the end.
+/// An unknown current wallpaper starts at the first candidate.
+pub fn next_in_rotation(
+    candidates: &[std::path::PathBuf],
+    current: &str,
+) -> Option<std::path::PathBuf> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let index = candidates
+        .iter()
+        .position(|path| path.to_string_lossy() == current)
+        .map(|index| (index + 1) % candidates.len())
+        .unwrap_or(0);
+    candidates.get(index).cloned()
+}
+
+/// The next wallpaper to rotate to, from the configured folders.
+pub fn next_wallpaper_after(current: &str) -> Option<std::path::PathBuf> {
+    next_in_rotation(&wallpaper_candidates_configured(), current)
+}
+
+/// Rotation interval from config, or `None` when rotation is off.
+pub fn rotation_interval() -> Option<Duration> {
+    let minutes = Config::load(None)
+        .ok()?
+        .preferences
+        .desktop
+        .wallpaper_rotation_minutes;
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Persist the rotation interval (0 = off) to the desktop preferences.
+pub fn persist_wallpaper_rotation(minutes: u32) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.desktop.wallpaper_rotation_minutes = minutes;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid rotation: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+/// Cache file for a candidate's picker thumbnail: a stable hash of the
+/// source path inside `data_dir()/wallpaper-thumbs/`, so regenerated
+/// thumbnails land in the same place and stale ones are overwritten.
+pub fn thumbnail_cache_path(source: &std::path::Path) -> std::path::PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in source.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hyprlume_services::config::data_dir()
+        .join("wallpaper-thumbs")
+        .join(format!("{hash:016x}.png"))
+}
+
+/// Decode (off the UI thread) and cache a preview for `source`, reusing the
+/// cached file when one already exists. Returns the thumbnail path.
+pub fn make_thumbnail(source: &std::path::Path) -> Option<std::path::PathBuf> {
+    let target = thumbnail_cache_path(source);
+    if target.exists() {
+        return Some(target);
+    }
+    let png = hyprlume_ui::palette::thumbnail_png(source, 480)?;
+    let parent = target.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let temporary = parent.join(format!(".{}-{}.tmp", std::process::id(), {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }));
+    std::fs::write(&temporary, png).ok()?;
+    std::fs::rename(&temporary, &target).ok()?;
+    Some(target)
+}
+
+/// Thumbnails for every candidate that decodes, in candidate order.
+/// Blocking (directory scans + image decode): background thread only.
+pub fn wallpaper_thumbnails(
+    candidates: &[std::path::PathBuf],
+) -> std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf> {
+    candidates
+        .iter()
+        .filter_map(|candidate| make_thumbnail(candidate).map(|thumb| (candidate.clone(), thumb)))
+        .collect()
+}
+
+fn scan_wallpaper_roots(roots: Vec<(std::path::PathBuf, bool)>) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for (root, recurse) in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
@@ -1179,6 +1292,55 @@ Audio
             stderr: String::new(),
         };
         assert_eq!(ensure_command(&empty, "wpctl"), Err("wpctl failed".into()));
+    }
+
+    #[test]
+    fn rotation_advances_wraps_and_starts_at_the_first_candidate() {
+        let candidates: Vec<std::path::PathBuf> = ["/walls/a.jpg", "/walls/b.jpg", "/walls/c.jpg"]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        assert_eq!(
+            next_in_rotation(&candidates, "/walls/a.jpg")
+                .unwrap()
+                .to_string_lossy(),
+            "/walls/b.jpg"
+        );
+        assert_eq!(
+            next_in_rotation(&candidates, "/walls/c.jpg")
+                .unwrap()
+                .to_string_lossy(),
+            "/walls/a.jpg",
+            "the last wallpaper wraps to the first"
+        );
+        assert_eq!(
+            next_in_rotation(&candidates, "/elsewhere.jpg")
+                .unwrap()
+                .to_string_lossy(),
+            "/walls/a.jpg",
+            "an unknown current wallpaper starts at the first candidate"
+        );
+        assert_eq!(next_in_rotation(&[], "/walls/a.jpg"), None);
+    }
+
+    #[test]
+    fn thumbnail_cache_paths_are_stable_and_distinct() {
+        let a = thumbnail_cache_path(std::path::Path::new("/walls/a.jpg"));
+        assert_eq!(
+            a,
+            thumbnail_cache_path(std::path::Path::new("/walls/a.jpg"))
+        );
+        assert_ne!(
+            a,
+            thumbnail_cache_path(std::path::Path::new("/walls/b.jpg"))
+        );
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(
+            a.parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy()),
+            Some(std::borrow::Cow::Borrowed("wallpaper-thumbs"))
+        );
     }
 
     #[test]

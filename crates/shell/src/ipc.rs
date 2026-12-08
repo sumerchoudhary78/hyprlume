@@ -39,6 +39,7 @@ pub enum SheetTarget {
     Tools,
     Tray,
     Settings,
+    Wallpaper,
 }
 
 impl SheetTarget {
@@ -59,6 +60,7 @@ impl SheetTarget {
             "tools" | "storage" => Some(Self::Tools),
             "tray" => Some(Self::Tray),
             "settings" => Some(Self::Settings),
+            "wallpaper" | "wallpapers" => Some(Self::Wallpaper),
             _ => None,
         }
     }
@@ -79,6 +81,7 @@ impl SheetTarget {
             Self::Tools => "tools",
             Self::Tray => "tray",
             Self::Settings => "settings",
+            Self::Wallpaper => "wallpaper",
         }
     }
 }

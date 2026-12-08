@@ -68,6 +68,8 @@ pub enum LauncherCommand {
     /// Open the Power sheet with this action awaiting confirmation.
     Power(crate::overlays::PendingPowerAction),
     OpenSettings,
+    /// Open the wallpaper picker sheet (thumbnail grid).
+    OpenWallpaperPicker,
 }
 
 impl LauncherItem {
@@ -118,6 +120,13 @@ fn builtin_commands() -> Vec<(
             "Pick a wallpaper; the shell recolors to match",
             icons::IMAGE,
             LauncherCommand::Complete(">wall ".into()),
+        ),
+        (
+            "wallpapers",
+            "Wallpapers",
+            "Browse wallpapers with previews and rotation",
+            icons::IMAGE,
+            LauncherCommand::OpenWallpaperPicker,
         ),
         (
             "keys",
@@ -602,6 +611,9 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// Automatic wallpaper rotation interval in minutes (0 = off), mirrored
+    /// from `[preferences.desktop]` for the picker sheet.
+    pub wallpaper_rotation_minutes: u32,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -833,6 +845,7 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            wallpaper_rotation_minutes: 0,
         }
     }
 
@@ -1156,6 +1169,14 @@ mod launcher_command_tests {
                 command: LauncherCommand::Power(crate::overlays::PendingPowerAction::Reboot),
                 ..
             }
+        ));
+        let picker = launcher(">wallp").results(&comp);
+        assert!(matches!(
+            picker.first(),
+            Some(LauncherItem::Command {
+                command: LauncherCommand::OpenWallpaperPicker,
+                ..
+            })
         ));
     }
 

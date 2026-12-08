@@ -111,6 +111,7 @@ pub(crate) fn active_sheet_for(target: ipc::SheetTarget) -> overlays::ActiveShee
         SheetTarget::Tools => ActiveSheet::Tools,
         SheetTarget::Tray => ActiveSheet::Tray,
         SheetTarget::Settings => ActiveSheet::Settings,
+        SheetTarget::Wallpaper => ActiveSheet::Wallpaper,
     }
 }
 
@@ -118,7 +119,7 @@ fn parse_sheet_arg(flag: &str, value: &str) -> anyhow::Result<ipc::SheetTarget> 
     ipc::SheetTarget::parse(value).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown sheet `{value}` for --{flag} (try launcher, atlas, dashboard, quick-settings, \
-             notifications, sound, connections, power, tools, tray, settings or windows)"
+             notifications, sound, connections, power, tools, tray, settings, wallpaper or windows)"
         )
     })
 }
@@ -245,6 +246,7 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
+    shell_state.wallpaper_rotation_minutes = config.preferences.desktop.wallpaper_rotation_minutes;
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {
@@ -274,6 +276,7 @@ async fn main() -> Result<()> {
             "tools" | "storage" => shell_state.open_sheet(ActiveSheet::Tools),
             "tray" => shell_state.open_sheet(ActiveSheet::Tray),
             "settings" => shell_state.open_sheet(ActiveSheet::Settings),
+            "wallpaper" | "wallpapers" => shell_state.open_sheet(ActiveSheet::Wallpaper),
             _ => {}
         }
     }
@@ -354,6 +357,7 @@ mod tests {
             "tools",
             "tray",
             "settings",
+            "wallpaper",
         ] {
             let target = ipc::SheetTarget::parse(name).unwrap();
             let sheet = active_sheet_for(target);
@@ -369,6 +373,7 @@ mod tests {
                 overlays::ActiveSheet::Tools => "tools",
                 overlays::ActiveSheet::Tray => "tray",
                 overlays::ActiveSheet::Settings => "settings",
+                overlays::ActiveSheet::Wallpaper => "wallpaper",
                 overlays::ActiveSheet::WindowMenu => "window-menu",
             };
             let expected = if name == "windows" { "launcher" } else { name };
