@@ -48,6 +48,12 @@ pub enum LauncherItem {
         subtitle: String,
         icon: Option<String>,
     },
+    /// A compositor keybinding from the `?` cheat sheet; informational.
+    Keybind {
+        keys: Vec<String>,
+        title: String,
+        subtitle: String,
+    },
 }
 
 /// What a launcher command row does when chosen.
@@ -71,6 +77,7 @@ impl LauncherItem {
             | Self::Window { title, .. }
             | Self::Command { title, .. }
             | Self::AppAction { title, .. }
+            | Self::Keybind { title, .. }
             | Self::Emoji { name: title, .. } => title,
         }
     }
@@ -80,7 +87,8 @@ impl LauncherItem {
             Self::App { subtitle, .. }
             | Self::Window { subtitle, .. }
             | Self::Command { subtitle, .. }
-            | Self::AppAction { subtitle, .. } => subtitle,
+            | Self::AppAction { subtitle, .. }
+            | Self::Keybind { subtitle, .. } => subtitle,
             Self::Emoji { shortcode, .. } => shortcode,
         }
     }
@@ -110,6 +118,13 @@ fn builtin_commands() -> Vec<(
             "Pick a wallpaper; the shell recolors to match",
             icons::IMAGE,
             LauncherCommand::Complete(">wall ".into()),
+        ),
+        (
+            "keys",
+            "Keybindings",
+            "Browse compositor keybindings",
+            icons::KEYBOARD,
+            LauncherCommand::Complete("?".into()),
         ),
         (
             "settings",
@@ -157,6 +172,18 @@ fn calc_item(expression: &str) -> Option<LauncherItem> {
         glyph: hyprlume_ui::icons::CALCULATOR,
         command: LauncherCommand::Copy(value),
     })
+}
+
+/// Results for a query that starts with `?` (the keybinding cheat sheet).
+fn keybind_results(rest: &str, bindings: &[crate::keybindings::KeyBinding]) -> Vec<LauncherItem> {
+    crate::keybindings::search_keybindings(bindings, rest)
+        .into_iter()
+        .map(|binding| LauncherItem::Keybind {
+            keys: binding.labels(),
+            title: binding.description,
+            subtitle: binding.action,
+        })
+        .collect()
 }
 
 /// Results for a query that starts with `:` (the emoji picker).
@@ -230,6 +257,8 @@ pub struct LauncherState {
     pub history: crate::launch_history::LaunchHistory,
     /// Emoji most recently copied from the `:` picker.
     pub emoji_history: crate::emoji::EmojiHistory,
+    /// Compositor keybindings for the `?` cheat sheet, loaded once.
+    pub keybindings: Vec<crate::keybindings::KeyBinding>,
 }
 
 impl LauncherState {
@@ -245,6 +274,7 @@ impl LauncherState {
             apps,
             history: Default::default(),
             emoji_history: Default::default(),
+            keybindings: Vec::new(),
         }
     }
 
@@ -281,6 +311,11 @@ impl LauncherState {
         self
     }
 
+    pub fn with_keybindings(mut self, keybindings: Vec<crate::keybindings::KeyBinding>) -> Self {
+        self.keybindings = keybindings;
+        self
+    }
+
     pub fn open_mode(&mut self, mode: LauncherMode) {
         self.open = true;
         self.mode = mode;
@@ -307,6 +342,9 @@ impl LauncherState {
     pub fn results_at(&self, comp: &CompState, now: u64) -> Vec<LauncherItem> {
         match self.mode {
             LauncherMode::Apps => {
+                if let Some(rest) = self.query.strip_prefix('?') {
+                    return keybind_results(rest, &self.keybindings);
+                }
                 if let Some(rest) = self.query.strip_prefix(':') {
                     return emoji_results(rest, self.emoji_history.recent());
                 }
@@ -602,6 +640,11 @@ impl ShellState {
                     Default::default()
                 } else {
                     crate::emoji::EmojiHistory::load()
+                })
+                .with_keybindings(if demo {
+                    crate::keybindings::sample_keybindings()
+                } else {
+                    crate::keybindings::load_default_keybindings()
                 }),
             quick_settings,
             active_sheet: None,
@@ -1009,6 +1052,42 @@ mod launcher_command_tests {
         let rows = l.results(&comp);
         assert_eq!(rows.len(), 1, "only the app row; the action has no argv");
         assert!(matches!(rows[0], LauncherItem::App { .. }));
+    }
+
+    #[test]
+    fn question_query_lists_and_filters_keybindings() {
+        let comp = CompState::default();
+        let mut l = LauncherState::new(Vec::new());
+        l.open_mode(LauncherMode::Apps);
+        l.keybindings = crate::keybindings::parse_keybindings(
+            "binds {\n\
+             Mod+T hotkey-overlay-title=\"Open terminal\" { spawn \"foot\"; }\n\
+             Mod+Shift+E { quit; }\n\
+             Mod+J { focus-workspace-down; }\n\
+             }\n",
+        );
+
+        l.set_query("?");
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 3, "? alone lists every binding");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Keybind { keys, title, .. }
+                if keys == &["Super".to_owned(), "T".to_owned()] && title == "Open terminal"
+        ));
+        assert_eq!(rows[1].subtitle(), "quit");
+
+        l.set_query("?work");
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Focus workspace down");
+
+        // `>keys` completes to `?`.
+        let rows = launcher(">key").results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command { command: LauncherCommand::Complete(q), .. }) if q == "?"
+        ));
     }
 
     #[test]

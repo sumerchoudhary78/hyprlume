@@ -1449,6 +1449,33 @@ fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) ->
             .child(glyph.clone())
             .into_any_element();
     }
+    if let LauncherItem::Keybind { keys, .. } = item {
+        // Keycap chips for the combo, in place of the row icon.
+        let mut chips = div().flex().items_center().gap(px(4.0)).flex_none();
+        for label in keys {
+            chips = chips.child(
+                div()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(color(if active {
+                        theme.control_hover
+                    } else {
+                        theme.control
+                    }))
+                    .border_1()
+                    .border_color(color(theme.divider))
+                    .text_size(px(theme.typography.micro))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(if active { theme.ink } else { theme.ink_dim }))
+                    .child(label.clone()),
+            );
+        }
+        return chips.into_any_element();
+    }
     let path = match item {
         LauncherItem::App {
             icon: Some(name), ..
@@ -1491,8 +1518,9 @@ fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) ->
                     LauncherItem::Command { glyph, .. } => glyph,
                     LauncherItem::App { .. } => icons::TERMINAL,
                     LauncherItem::AppAction { .. } => icons::ENTER,
-                    // Unreachable: handled by the early return above.
+                    // Unreachable: handled by the early returns above.
                     LauncherItem::Emoji { .. } => icons::SEARCH,
+                    LauncherItem::Keybind { .. } => icons::KEYBOARD,
                 },
                 15.0,
             ))
@@ -1580,7 +1608,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                 .justify_center()
                 .text_color(color(theme.ink_faint))
                 .child(if state.launcher.query.is_empty() {
-                    "Type to search · : for emoji".to_owned()
+                    "Type to search · : emoji · ? keybindings · > commands".to_owned()
                 } else {
                     format!("No results for “{}”", state.launcher.query)
                 }),
@@ -1703,7 +1731,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         .child(hint("Tab", "Apps / Windows"))
                         .child(hint("↵", "Open")),
                 )
-                .child(div().child(": emoji"))
+                .child(div().child(": emoji · ? keys · > commands"))
                 .child(hint("Esc", "Close")),
         )
 }
@@ -1774,6 +1802,13 @@ fn overlay_window_options(
 fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &mut App) {
     let demo = model.read(cx).state.demo;
     match item {
+        // Cheat-sheet rows are informational: keep the sheet open.
+        LauncherItem::Keybind { .. } => {
+            model.update(cx, |_, cx| {
+                cx.notify();
+            });
+            return;
+        }
         LauncherItem::Command {
             command: LauncherCommand::Complete(query),
             ..
@@ -1859,6 +1894,8 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     command: LauncherCommand::SetWallpaper(path),
                     ..
                 } => set_wallpaper(model, path.display().to_string(), true, cx),
+                // Handled by the early return above; kept for exhaustiveness.
+                LauncherItem::Keybind { .. } => {}
                 LauncherItem::Command { .. } => {}
             }
         }
