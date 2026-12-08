@@ -8,6 +8,8 @@ mod backends;
 mod bar_status;
 mod calc;
 mod emoji;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod filesearch;
 #[cfg(all(feature = "gpui-backend", target_os = "linux"))]
 mod gpu_select;
 mod ipc;

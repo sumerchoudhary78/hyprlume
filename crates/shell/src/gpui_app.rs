@@ -1531,6 +1531,7 @@ impl SheetHostView {
                         m.state.launcher.selected = 0;
                         cx.notify();
                     });
+                    maybe_refresh_file_search(&self.model, cx);
                 }
                 "enter" => {
                     let chosen = {
@@ -1551,6 +1552,7 @@ impl SheetHostView {
                                     m.state.launcher.selected = 0;
                                     cx.notify();
                                 });
+                                maybe_refresh_file_search(&self.model, cx);
                             }
                         }
                     }
@@ -1981,7 +1983,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                 .justify_center()
                 .text_color(color(theme.ink_faint))
                 .child(if state.launcher.query.is_empty() {
-                    "Type to search · : emoji · ? keybindings · > commands · ! run a command"
+                    "Type to search · : emoji · ? keybindings · > commands · ! run · / files"
                         .to_owned()
                 } else {
                     format!("No results for “{}”", state.launcher.query)
@@ -2105,7 +2107,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         .child(hint("Tab", "Apps / Windows"))
                         .child(hint("↵", "Open")),
                 )
-                .child(div().child(": emoji · ? keys · > commands · ! run"))
+                .child(div().child(": emoji · ? keys · > commands · ! run · / files"))
                 .child(hint("Esc", "Close")),
         )
 }
@@ -2174,6 +2176,49 @@ fn overlay_window_options(
         },
         ..Default::default()
     }
+}
+
+/// Start an async `/` file search when the query changed and no search for
+/// it is already running. Recent files render synchronously meanwhile;
+/// stale completions are discarded via the `file_search_for` guard.
+fn maybe_refresh_file_search(model: &Entity<ShellModel>, cx: &mut App) {
+    let snapshot = model.update(cx, |m, _| {
+        if m.state.demo {
+            return None;
+        }
+        let launcher = &mut m.state.launcher;
+        let query = launcher.query.clone();
+        let Some(rest) = query.strip_prefix('/').map(str::to_owned) else {
+            return None;
+        };
+        if launcher.file_search_for == query {
+            return None;
+        }
+        launcher.file_search_for = query.clone();
+        Some((query, rest, launcher.recent_files.clone()))
+    });
+    let Some((query, rest, recent)) = snapshot else {
+        return;
+    };
+    let model = model.clone();
+    cx.spawn(async move |cx| {
+        let hits = cx
+            .background_executor()
+            .spawn(async move {
+                crate::filesearch::search_files(&rest, &recent, crate::filesearch::SEARCH_LIMIT)
+            })
+            .await;
+        cx.update(|cx| {
+            model.update(cx, |m, cx| {
+                if m.state.launcher.file_search_for == query {
+                    m.state.launcher.file_hits = hits;
+                    m.state.launcher.file_hits_for = query;
+                    cx.notify();
+                }
+            });
+        });
+    })
+    .detach();
 }
 
 /// Run the chosen launcher row: launch, focus, or a `>` command.
@@ -2303,6 +2348,16 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     cmd.arg(&url);
                     if let Err(error) = hyprlume_services::process::spawn_reaped(&mut cmd) {
                         tracing::warn!(%error, %url, "could not open URL");
+                    }
+                }
+                LauncherItem::Command {
+                    command: LauncherCommand::OpenFile(path),
+                    ..
+                } => {
+                    let mut cmd = std::process::Command::new("xdg-open");
+                    cmd.arg(&path);
+                    if let Err(error) = hyprlume_services::process::spawn_reaped(&mut cmd) {
+                        tracing::warn!(%error, path = %path.display(), "could not open file");
                     }
                 }
                 LauncherItem::Command {

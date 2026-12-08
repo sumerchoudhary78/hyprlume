@@ -74,6 +74,8 @@ pub enum LauncherCommand {
     RunShellInTerminal(String),
     /// Open a URL in the default browser.
     OpenUrl(String),
+    /// Open a file found by the `/` search.
+    OpenFile(std::path::PathBuf),
 }
 
 /// Percent-encode a query value for a URL (RFC 3986 unreserved kept).
@@ -229,6 +231,40 @@ fn emoji_results(rest: &str, recent: &[String]) -> Vec<LauncherItem> {
         .collect()
 }
 
+/// Results for a query that starts with `/`: recently used files (cached
+/// in state) followed by async `plocate`/`fd` hits for the same query.
+fn file_results(state: &LauncherState, rest: &str) -> Vec<LauncherItem> {
+    let mut paths: Vec<std::path::PathBuf> =
+        crate::filesearch::recent_matches(rest, &state.recent_files)
+            .into_iter()
+            .map(std::path::Path::to_path_buf)
+            .collect();
+    // Async hits are only shown for the exact query they were fetched for.
+    if state.file_hits_for == state.query {
+        for hit in &state.file_hits {
+            if !paths.contains(hit) {
+                paths.push(hit.clone());
+            }
+        }
+    }
+    paths.truncate(crate::filesearch::SEARCH_LIMIT);
+    paths
+        .into_iter()
+        .map(|path| LauncherItem::Command {
+            title: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+            subtitle: path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            glyph: hyprlume_ui::icons::SEARCH,
+            command: LauncherCommand::OpenFile(path),
+        })
+        .collect()
+}
+
 /// Results for a query that starts with `!`: run the text as a shell command.
 fn run_results(rest: &str) -> Vec<LauncherItem> {
     let command = rest.trim();
@@ -312,6 +348,14 @@ pub struct LauncherState {
     pub emoji_history: crate::emoji::EmojiHistory,
     /// Compositor keybindings for the `?` cheat sheet, loaded once.
     pub keybindings: Vec<crate::keybindings::KeyBinding>,
+    /// Recently used files for the `/` search, loaded once at startup.
+    pub recent_files: Vec<std::path::PathBuf>,
+    /// Async `plocate`/`fd` hits for `file_hits_for`.
+    pub file_hits: Vec<std::path::PathBuf>,
+    /// The full `/…` query `file_hits` belongs to (stale-guard).
+    pub file_hits_for: String,
+    /// The full `/…` query an async file search was last started for.
+    pub file_search_for: String,
 }
 
 impl LauncherState {
@@ -328,7 +372,16 @@ impl LauncherState {
             history: Default::default(),
             emoji_history: Default::default(),
             keybindings: Vec::new(),
+            recent_files: Vec::new(),
+            file_hits: Vec::new(),
+            file_hits_for: String::new(),
+            file_search_for: String::new(),
         }
+    }
+
+    pub fn with_recent_files(mut self, recent_files: Vec<std::path::PathBuf>) -> Self {
+        self.recent_files = recent_files;
+        self
     }
 
     /// Human name for a window's `app_id`: the matching desktop entry's name
@@ -411,6 +464,9 @@ impl LauncherState {
                 }
                 if let Some(rest) = self.query.strip_prefix('!') {
                     return run_results(rest);
+                }
+                if let Some(rest) = self.query.strip_prefix('/') {
+                    return file_results(self, rest);
                 }
                 let calc = (crate::calc::looks_like_math(&self.query)
                     || crate::calc::looks_like_conversion(&self.query))
@@ -881,6 +937,14 @@ impl ShellState {
                     crate::keybindings::sample_keybindings()
                 } else {
                     crate::keybindings::load_default_keybindings()
+                })
+                .with_recent_files(if demo {
+                    vec![
+                        std::path::PathBuf::from("/home/user/Documents/report.pdf"),
+                        std::path::PathBuf::from("/home/user/notes.txt"),
+                    ]
+                } else {
+                    crate::filesearch::load_recent_files()
                 }),
             quick_settings,
             active_sheet: None,
@@ -1226,6 +1290,37 @@ mod launcher_command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn slash_query_lists_recent_files_then_async_hits() {
+        let comp = CompState::default();
+        let mut l = launcher("/");
+        l.recent_files = vec![
+            std::path::PathBuf::from("/home/u/Documents/report.pdf"),
+            std::path::PathBuf::from("/home/u/notes.txt"),
+        ];
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title(), "report.pdf");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command { command: LauncherCommand::OpenFile(p), .. }
+                if p == std::path::Path::new("/home/u/Documents/report.pdf")
+        ));
+
+        l.set_query("/notes");
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "notes.txt");
+
+        // Async hits show only for the query they were fetched for.
+        l.file_hits = vec![std::path::PathBuf::from("/var/log/notes.log")];
+        l.file_hits_for = "/notes".into();
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 2);
+        l.set_query("/other");
+        assert!(l.results(&comp).is_empty(), "stale hits are hidden");
     }
 
     #[test]
