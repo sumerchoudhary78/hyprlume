@@ -190,7 +190,13 @@ fn builtin_commands() -> Vec<(
 }
 
 fn calc_item(expression: &str) -> Option<LauncherItem> {
-    let value = crate::calc::format(crate::calc::eval(expression)?);
+    let value = match crate::calc::eval(expression) {
+        Some(n) => crate::calc::format(n),
+        None => {
+            let c = crate::calc::convert(expression)?;
+            format!("{} {}", crate::calc::format(c.value), c.unit)
+        }
+    };
     Some(LauncherItem::Command {
         title: format!("= {value}"),
         subtitle: format!("{}  ·  Enter copies the result", expression.trim()),
@@ -406,9 +412,10 @@ impl LauncherState {
                 if let Some(rest) = self.query.strip_prefix('!') {
                     return run_results(rest);
                 }
-                let calc = crate::calc::looks_like_math(&self.query)
-                    .then(|| calc_item(&self.query))
-                    .flatten();
+                let calc = (crate::calc::looks_like_math(&self.query)
+                    || crate::calc::looks_like_conversion(&self.query))
+                .then(|| calc_item(&self.query))
+                .flatten();
                 // Rank by how well the name matches, then by how often and how
                 // recently the app was opened, then alphabetically. With no query
                 // every app matches equally, so the apps you use come first.
@@ -1286,6 +1293,22 @@ mod launcher_command_tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn conversion_queries_offer_a_copyable_result_first() {
+        let comp = CompState::default();
+        let rows = launcher("10 km in mi").results(&comp);
+        assert_eq!(rows[0].title(), "= 6.2137119224 mi");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command { command: LauncherCommand::Copy(v), .. } if v == "6.2137119224 mi"
+        ));
+        let rows = launcher(">calc 100 fahrenheit in celsius").results(&comp);
+        assert_eq!(rows[0].title(), "= 37.7777777778 °C");
+        // A mismatched conversion is not a calc row (falls back to web).
+        let rows = launcher("10 km in lb").results(&comp);
+        assert!(!rows.iter().any(|r| r.title().starts_with("= ")));
     }
 
     #[test]
