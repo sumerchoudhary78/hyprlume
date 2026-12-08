@@ -123,4 +123,22 @@ mod tests {
         input.layouts = "us;exec".into();
         assert!(input.validate().is_err());
     }
+
+    #[test]
+    fn touchpad_and_pointer_speed_preferences_validate_within_bounds() {
+        let mut input = Input {
+            touchpad_natural_scroll: true,
+            tap_to_click: false,
+            disable_while_typing: true,
+            ..Input::default()
+        };
+        for speed in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+            input.pointer_speed = speed;
+            assert!(input.validate().is_ok(), "speed {speed}");
+        }
+        input.pointer_speed = 1.5;
+        assert!(input.validate().is_err());
+        input.pointer_speed = f32::NAN;
+        assert!(input.validate().is_err());
+    }
 }
