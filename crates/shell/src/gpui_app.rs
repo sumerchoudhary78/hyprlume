@@ -1453,6 +1453,9 @@ fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) ->
         LauncherItem::App {
             icon: Some(name), ..
         } => crate::app_icons::resolve(name),
+        LauncherItem::AppAction {
+            icon: Some(name), ..
+        } => crate::app_icons::resolve(name),
         LauncherItem::Command {
             command: LauncherCommand::SetWallpaper(path),
             ..
@@ -1487,6 +1490,7 @@ fn launcher_row_icon(theme: &CalderaTheme, item: &LauncherItem, active: bool) ->
                     LauncherItem::Window { .. } => icons::APP_WINDOW,
                     LauncherItem::Command { glyph, .. } => glyph,
                     LauncherItem::App { .. } => icons::TERMINAL,
+                    LauncherItem::AppAction { .. } => icons::ENTER,
                     // Unreachable: handled by the early return above.
                     LauncherItem::Emoji { .. } => icons::SEARCH,
                 },
@@ -1813,6 +1817,12 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     launch_app_by_id(model, &id, cx);
                     record_launch(model, &id, cx);
                 }
+                LauncherItem::AppAction {
+                    app_id, action_id, ..
+                } => {
+                    launch_app_action_by_id(model, &app_id, &action_id, cx);
+                    record_launch(model, &app_id, cx);
+                }
                 LauncherItem::Emoji { glyph, .. } => {
                     record_emoji(model, &glyph, cx);
                     let shown = glyph.clone();
@@ -1955,6 +1965,28 @@ fn launch_app_by_id(model: &Entity<ShellModel>, id: &str, cx: &App) {
             let _ = hyprlume_services::process::spawn_reaped(
                 std::process::Command::new("gtk-launch").arg(id),
             );
+        }
+    }
+}
+
+/// Run a `[Desktop Action]`'s Exec (field codes stripped) detached.
+fn launch_app_action_by_id(model: &Entity<ShellModel>, app_id: &str, action_id: &str, cx: &App) {
+    let action = model
+        .read(cx)
+        .state
+        .launcher
+        .apps
+        .iter()
+        .find(|app| app.id == app_id)
+        .and_then(|app| app.actions.iter().find(|a| a.id == action_id).cloned());
+    match action {
+        Some(action) => {
+            if let Err(error) = hyprlume_services::desktop::spawn_desktop_action(&action) {
+                tracing::warn!(%error, %app_id, %action_id, "could not run desktop action");
+            }
+        }
+        None => {
+            tracing::warn!(%app_id, %action_id, "desktop action vanished from the index");
         }
     }
 }

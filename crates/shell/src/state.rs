@@ -40,6 +40,14 @@ pub enum LauncherItem {
         name: String,
         shortcode: String,
     },
+    /// A `[Desktop Action]` of an app, listed under (or instead of) it.
+    AppAction {
+        app_id: String,
+        action_id: String,
+        title: String,
+        subtitle: String,
+        icon: Option<String>,
+    },
 }
 
 /// What a launcher command row does when chosen.
@@ -62,6 +70,7 @@ impl LauncherItem {
             Self::App { title, .. }
             | Self::Window { title, .. }
             | Self::Command { title, .. }
+            | Self::AppAction { title, .. }
             | Self::Emoji { name: title, .. } => title,
         }
     }
@@ -70,7 +79,8 @@ impl LauncherItem {
         match self {
             Self::App { subtitle, .. }
             | Self::Window { subtitle, .. }
-            | Self::Command { subtitle, .. } => subtitle,
+            | Self::Command { subtitle, .. }
+            | Self::AppAction { subtitle, .. } => subtitle,
             Self::Emoji { shortcode, .. } => shortcode,
         }
     }
@@ -326,19 +336,91 @@ impl LauncherState {
                                 .cmp(&b.2.name.to_ascii_lowercase())
                         })
                 });
-                calc.into_iter()
-                    .chain(
-                        scored
-                            .into_iter()
-                            .take(24)
-                            .map(|(_, _, app)| LauncherItem::App {
-                                id: app.id.clone(),
-                                title: app.name.clone(),
-                                subtitle: app.subtitle().to_owned(),
-                                icon: app.icon.clone(),
-                            }),
-                    )
-                    .collect()
+                // Apps first, each followed by its matching desktop actions;
+                // actions whose app did not match at all are appended after.
+                let make_action =
+                    |app: &AppEntry, action: &hyprlume_services::desktop::DesktopAction| {
+                        LauncherItem::AppAction {
+                            app_id: app.id.clone(),
+                            action_id: action.id.clone(),
+                            title: format!("{}: {}", app.name, action.name),
+                            subtitle: "Desktop action".to_owned(),
+                            icon: action.icon.clone().or_else(|| app.icon.clone()),
+                        }
+                    };
+                let mut rows: Vec<LauncherItem> = Vec::new();
+                let mut emitted_app_ids: Vec<&str> = Vec::new();
+                for (_, _, app) in &scored {
+                    if rows.len() >= 24 {
+                        break;
+                    }
+                    emitted_app_ids.push(app.id.as_str());
+                    rows.push(LauncherItem::App {
+                        id: app.id.clone(),
+                        title: app.name.clone(),
+                        subtitle: app.subtitle().to_owned(),
+                        icon: app.icon.clone(),
+                    });
+                    let mut actions: Vec<(u32, &hyprlume_services::desktop::DesktopAction)> = app
+                        .matching_actions(&self.query)
+                        .into_iter()
+                        .filter(|(_, action)| {
+                            hyprlume_services::desktop::desktop_action_argv(action).is_ok()
+                        })
+                        .collect();
+                    actions.sort_by(|a, b| {
+                        b.0.cmp(&a.0).then_with(|| {
+                            a.1.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.1.name.to_ascii_lowercase())
+                        })
+                    });
+                    for (_, action) in actions {
+                        if rows.len() >= 24 {
+                            break;
+                        }
+                        rows.push(make_action(app, action));
+                    }
+                }
+                // Orphan actions: the action name matched but its app did not
+                // (`private` -> Firefox: New Private Window).
+                let mut orphans: Vec<(
+                    u32,
+                    f64,
+                    &AppEntry,
+                    &hyprlume_services::desktop::DesktopAction,
+                )> = Vec::new();
+                for app in &self.apps {
+                    if emitted_app_ids.contains(&app.id.as_str()) {
+                        continue;
+                    }
+                    for (score, action) in app.matching_actions(&self.query) {
+                        if hyprlume_services::desktop::desktop_action_argv(action).is_ok() {
+                            orphans.push((score, self.history.score(&app.id, now), app, action));
+                        }
+                    }
+                }
+                orphans.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| {
+                            a.2.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.2.name.to_ascii_lowercase())
+                        })
+                        .then_with(|| {
+                            a.3.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.3.name.to_ascii_lowercase())
+                        })
+                });
+                for (_, _, app, action) in orphans {
+                    if rows.len() >= 24 {
+                        break;
+                    }
+                    rows.push(make_action(app, action));
+                }
+                calc.into_iter().chain(rows).collect()
             }
             LauncherMode::Windows => {
                 let q = self.query.trim().to_ascii_lowercase();
@@ -871,6 +953,62 @@ mod launcher_command_tests {
         let rows = launcher(">calc (1+2)^2").results(&comp);
         assert_eq!(rows[0].title(), "= 9");
         assert!(launcher("firefox").results(&comp).is_empty());
+    }
+
+    #[test]
+    fn desktop_actions_surface_under_and_without_their_app() {
+        use hyprlume_services::desktop::sample_apps;
+        let comp = CompState::default();
+        let with_apps = |query: &str| {
+            let mut l = LauncherState::new(sample_apps());
+            l.open_mode(LauncherMode::Apps);
+            l.set_query(query);
+            l.results(&comp)
+        };
+
+        // Strong app match: actions sit directly under Firefox.
+        let rows = with_apps("firefox");
+        let titles: Vec<&str> = rows.iter().map(|r| r.title()).collect();
+        assert_eq!(titles[0], "Firefox");
+        assert!(
+            titles.contains(&"Firefox: New Private Window"),
+            "{titles:?}"
+        );
+        assert!(titles.contains(&"Firefox: New Window"), "{titles:?}");
+        assert!(
+            matches!(&rows[1], LauncherItem::AppAction { app_id, .. } if app_id.contains("firefox")),
+            "action row follows its app"
+        );
+
+        // Action-name match without an app match.
+        let rows = with_apps("private");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Firefox: New Private Window");
+
+        // Empty and weak (generic-name) queries surface no actions.
+        let rows = with_apps("");
+        assert!(!rows
+            .iter()
+            .any(|r| matches!(r, LauncherItem::AppAction { .. })));
+        let rows = with_apps("browser");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Firefox");
+    }
+
+    #[test]
+    fn actions_without_a_runnable_exec_are_not_offered() {
+        let raw = "[Desktop Entry]\nType=Application\nName=Firefox\n\
+                   Exec=firefox %u\nActions=broken;\n\n\
+                   [Desktop Action broken]\nName=Broken Action\nExec=%u\n";
+        let entry = hyprlume_services::desktop::parse_desktop_entry("firefox.desktop", raw)
+            .expect("entry parses");
+        let comp = CompState::default();
+        let mut l = LauncherState::new(vec![entry]);
+        l.open_mode(LauncherMode::Apps);
+        l.set_query("firefox");
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 1, "only the app row; the action has no argv");
+        assert!(matches!(rows[0], LauncherItem::App { .. }));
     }
 
     #[test]
