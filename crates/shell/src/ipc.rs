@@ -89,6 +89,8 @@ pub enum IpcCommand {
     Toggle(SheetTarget),
     Open(SheetTarget),
     Close,
+    /// Toggle the drop-down quick terminal (#7); not a sheet.
+    ToggleQuickTerminal,
 }
 
 impl IpcCommand {
@@ -104,7 +106,15 @@ impl IpcCommand {
             return words.next().is_none().then_some(Self::Close);
         }
 
-        let target = SheetTarget::parse(words.next()?)?;
+        let target_word = words.next()?;
+        if verb.eq_ignore_ascii_case("toggle")
+            && (target_word.eq_ignore_ascii_case("quick-terminal")
+                || target_word.eq_ignore_ascii_case("quick-term"))
+        {
+            return words.next().is_none().then_some(Self::ToggleQuickTerminal);
+        }
+
+        let target = SheetTarget::parse(target_word)?;
         if words.next().is_some() {
             return None;
         }
@@ -124,6 +134,7 @@ impl IpcCommand {
             Self::Toggle(target) => format!("toggle {}", target.name()),
             Self::Open(target) => format!("open {}", target.name()),
             Self::Close => "close".to_owned(),
+            Self::ToggleQuickTerminal => "toggle quick-terminal".to_owned(),
         }
     }
 }
@@ -357,6 +368,19 @@ mod tests {
             Some(IpcCommand::Close)
         );
         assert_eq!(IpcCommand::Close.render(), "close");
+        assert_eq!(
+            IpcCommand::parse("toggle quick-terminal"),
+            Some(IpcCommand::ToggleQuickTerminal)
+        );
+        assert_eq!(
+            IpcCommand::parse("toggle quick-term"),
+            Some(IpcCommand::ToggleQuickTerminal)
+        );
+        assert_eq!(
+            IpcCommand::ToggleQuickTerminal.render(),
+            "toggle quick-terminal"
+        );
+        assert_eq!(IpcCommand::parse("open quick-terminal"), None);
         assert_eq!(
             IpcCommand::Toggle(SheetTarget::QuickSettings).render(),
             "toggle quick-settings"

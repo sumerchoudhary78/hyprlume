@@ -2405,6 +2405,40 @@ fn launch_app_action_by_id(model: &Entity<ShellModel>, app_id: &str, action_id: 
     }
 }
 
+/// Toggle the drop-down quick terminal (#7) from the running shell's
+/// compositor snapshot. Demo mode never spawns a real terminal.
+fn toggle_quick_terminal(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, decision) = model.update(cx, |m, cx| {
+        let decision = crate::quick_terminal::decide(&m.state.comp);
+        cx.notify();
+        (m.state.demo, decision)
+    });
+    if demo {
+        return;
+    }
+    match decision {
+        crate::quick_terminal::QuickTermDecision::Spawn => {
+            let Some(argv) = crate::quick_terminal::quick_terminal_argv_from_env() else {
+                tracing::warn!("no terminal emulator found for the quick terminal");
+                return;
+            };
+            let Some((program, args)) = argv.split_first() else {
+                return;
+            };
+            if let Err(error) = hyprlume_services::process::spawn_reaped(
+                std::process::Command::new(program).args(args),
+            ) {
+                tracing::warn!(%error, %program, "could not spawn quick terminal");
+            }
+        }
+        crate::quick_terminal::QuickTermDecision::Act(actions) => {
+            for action in actions {
+                send_compositor_action(action);
+            }
+        }
+    }
+}
+
 pub(crate) fn send_compositor_action(action: CompAction) {
     tokio::spawn(async move {
         if let Ok(client) = CompClient::from_env() {
@@ -2679,6 +2713,10 @@ pub fn run(
             let ipc_model = model.clone();
             cx.spawn(async move |cx| {
                 while let Some(command) = unbudgeted(rx.recv()).await {
+                    if command == crate::ipc::IpcCommand::ToggleQuickTerminal {
+                        cx.update(|cx| toggle_quick_terminal(&ipc_model, cx));
+                        continue;
+                    }
                     cx.update(|cx| {
                         ipc_model.update(cx, |m, cx| {
                             m.sheet_requested_at = Some(Instant::now());
@@ -2690,6 +2728,7 @@ pub fn run(
                                     m.state.open_sheet(crate::active_sheet_for(target));
                                 }
                                 crate::ipc::IpcCommand::Close => m.state.close_all_sheets(),
+                                crate::ipc::IpcCommand::ToggleQuickTerminal => {}
                             }
                             cx.notify();
                         });
