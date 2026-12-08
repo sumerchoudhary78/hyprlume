@@ -602,6 +602,7 @@ pub fn render_connections(
     let networks = conn.networks.clone();
     let bt_devices = conn.bluetooth_devices.clone();
     let vpn_connections = conn.vpn_connections.clone();
+    let vpn_active = conn.active_vpn_name().map(str::to_owned);
 
     let model_wifi = model.clone();
     let model_bt = model.clone();
@@ -1115,7 +1116,10 @@ pub fn render_connections(
                         .font_family(theme.typography.mono)
                         .text_size(px(theme.typography.micro))
                         .text_color(color(theme.ink_faint))
-                        .child("VPN"),
+                        .child(match &vpn_active {
+                            Some(name) => format!("VPN · {name}"),
+                            None => "VPN".into(),
+                        }),
                 )
                 .child(vpn_list),
         );

@@ -393,14 +393,13 @@ pub fn toggle_night_light(model: &Entity<ShellModel>, cx: &mut App) {
     }
     if !turning_on {
         let child = model.update(cx, |m, _| m.night_light_child.take());
-        match child {
-            Some(child) => spawn_backend(
+        if let Some(child) = child {
+            spawn_backend(
                 model.clone(),
                 cx,
                 move || crate::backends::terminate_child(child),
                 |_m, ()| None,
-            ),
-            None => {}
+            );
         }
         ShellModel::show_osd(
             model,
@@ -487,14 +486,13 @@ pub fn toggle_keep_awake(model: &Entity<ShellModel>, cx: &mut App) {
     }
     if !turning_on {
         let child = model.update(cx, |m, _| m.keep_awake_child.take());
-        match child {
-            Some(child) => spawn_backend(
+        if let Some(child) = child {
+            spawn_backend(
                 model.clone(),
                 cx,
                 move || crate::backends::terminate_child(child),
                 |_m, ()| None,
-            ),
-            None => {}
+            );
         }
         ShellModel::show_osd(
             model,
