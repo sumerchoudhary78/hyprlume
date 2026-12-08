@@ -43,6 +43,11 @@ pub struct BarStatus {
     pub mic_in_use: bool,
     pub camera_in_use: bool,
     pub caps_lock: bool,
+    /// Default microphone muted (`wpctl`), for the mic-mute OSD.
+    pub mic_muted: bool,
+    /// Keyboard backlight percent when the machine has one (`None`
+    /// otherwise), for the backlight OSD.
+    pub kbd_backlight: Option<u8>,
 }
 
 impl BarStatus {
@@ -166,6 +171,50 @@ pub fn parse_pw_dump(json: &str, own_pid: u32) -> (bool, bool) {
     (mic, camera)
 }
 
+/// Percent for an LED brightness reading; `0` is a real reading (off),
+/// unlike display backlight which clamps to a visible minimum.
+pub fn parse_led_percent(brightness: u32, max_brightness: u32) -> Option<u8> {
+    if max_brightness == 0 {
+        return None;
+    }
+    Some(((brightness.min(max_brightness) as u64 * 100) / max_brightness as u64) as u8)
+}
+
+/// Keyboard backlight percent from an LED sysfs directory: the first
+/// `*kbd_backlight*` entry with a readable brightness/max pair.
+pub fn read_keyboard_backlight_from(dir: &std::path::Path) -> Option<u8> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .contains("kbd_backlight")
+        {
+            continue;
+        }
+        let brightness = std::fs::read_to_string(entry.path().join("brightness"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        let max = std::fs::read_to_string(entry.path().join("max_brightness"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        if let Some(percent) = parse_led_percent(brightness, max) {
+            return Some(percent);
+        }
+    }
+    None
+}
+
+/// Keyboard backlight percent (`/sys/class/leds/*kbd_backlight*`), if the
+/// machine exposes one.
+pub fn read_keyboard_backlight() -> Option<u8> {
+    read_keyboard_backlight_from(std::path::Path::new("/sys/class/leds"))
+}
+
 /// Whether any Caps Lock LED is lit (`/sys/class/leds/*capslock*/brightness`).
 pub fn read_caps_lock() -> bool {
     let Ok(entries) = std::fs::read_dir("/sys/class/leds") else {
@@ -192,6 +241,8 @@ pub struct Wants {
     pub graphs: bool,
     pub privacy: bool,
     pub caps_lock: bool,
+    /// Keyboard-backlight sysfs reads (for the backlight OSD).
+    pub kbd_backlight: bool,
     /// Pending-updates checks (slow; see [`crate::updates`]).
     pub updates: bool,
 }
@@ -199,7 +250,7 @@ pub struct Wants {
 impl Wants {
     /// Whether the fast sampler has anything to do.
     pub fn any(self) -> bool {
-        self.graphs || self.privacy || self.caps_lock
+        self.graphs || self.privacy || self.caps_lock || self.kbd_backlight
     }
 }
 
@@ -245,9 +296,28 @@ impl Sampler {
                 .unwrap_or((false, false));
             status.mic_in_use = mic;
             status.camera_in_use = camera;
+            // Default-source mute for the mic-mute OSD (same wpctl
+            // output format as the sink volume).
+            if let Ok(out) = std::process::Command::new("wpctl")
+                .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    if let Some((_, muted)) = hyprlume_services::audio::parse_wpctl_volume(
+                        &String::from_utf8_lossy(&out.stdout),
+                    ) {
+                        status.mic_muted = muted;
+                    }
+                }
+            }
         }
         if wants.caps_lock {
             status.caps_lock = read_caps_lock();
+        }
+        if wants.kbd_backlight {
+            status.kbd_backlight = read_keyboard_backlight();
         }
     }
 }
@@ -277,11 +347,15 @@ pub fn spawn_worker(
             if want.caps_lock {
                 next.caps_lock = read_caps_lock();
             }
+            if want.kbd_backlight {
+                next.kbd_backlight = read_keyboard_backlight();
+            }
             let slow_due = last_slow.is_none_or(|at| at.elapsed() >= SAMPLE_INTERVAL);
             if slow_due && (want.graphs || want.privacy) {
                 last_slow = Some(std::time::Instant::now());
                 let slow = Wants {
                     caps_lock: false,
+                    kbd_backlight: false,
                     ..want
                 };
                 let result = tokio::task::spawn_blocking(move || {
@@ -310,6 +384,32 @@ pub fn spawn_worker(
         }
     });
     rx
+}
+
+/// A user-visible hardware state change worth an OSD (#54).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdEvent {
+    CapsLock(bool),
+    MicMuted(bool),
+    KbdBacklight(u8),
+}
+
+/// Diff two readings into the OSD events between them. Callers skip the
+/// first reading (no previous state) so startup never flashes an OSD.
+pub fn osd_events(prev: &BarStatus, next: &BarStatus) -> Vec<OsdEvent> {
+    let mut events = Vec::new();
+    if prev.caps_lock != next.caps_lock {
+        events.push(OsdEvent::CapsLock(next.caps_lock));
+    }
+    if prev.mic_muted != next.mic_muted {
+        events.push(OsdEvent::MicMuted(next.mic_muted));
+    }
+    if let (Some(percent), Some(previous)) = (next.kbd_backlight, prev.kbd_backlight) {
+        if percent != previous {
+            events.push(OsdEvent::KbdBacklight(percent));
+        }
+    }
+    events
 }
 
 /// Compact keyboard-layout badge: `English (US)` -> `EN`, `German` -> `DE`
@@ -419,6 +519,49 @@ mod tests {
         assert_eq!(layout_badge("German (no dead keys)"), "DE");
         assert_eq!(layout_badge("Czech"), "CZ");
         assert_eq!(layout_badge(""), "");
+    }
+
+    #[test]
+    fn osd_events_fire_only_on_transitions() {
+        let mut prev = BarStatus::default();
+        assert!(osd_events(&prev, &prev).is_empty());
+        prev.caps_lock = true;
+        prev.mic_muted = true;
+        prev.kbd_backlight = Some(40);
+        let next = BarStatus {
+            caps_lock: false,
+            mic_muted: false,
+            kbd_backlight: Some(80),
+            ..BarStatus::default()
+        };
+        assert_eq!(
+            osd_events(&prev, &next),
+            [
+                OsdEvent::CapsLock(false),
+                OsdEvent::MicMuted(false),
+                OsdEvent::KbdBacklight(80),
+            ]
+        );
+        // Backlight appearing/disappearing is not a level change.
+        let mut no_kbd = next.clone();
+        no_kbd.kbd_backlight = None;
+        assert!(!osd_events(&next, &no_kbd)
+            .iter()
+            .any(|e| matches!(e, OsdEvent::KbdBacklight(_))));
+    }
+
+    #[test]
+    fn keyboard_backlight_reads_led_sysfs_and_tolerates_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_keyboard_backlight_from(dir.path()), None);
+        let led = dir.path().join("input3::kbd_backlight");
+        std::fs::create_dir(&led).unwrap();
+        std::fs::write(led.join("brightness"), "3\n").unwrap();
+        std::fs::write(led.join("max_brightness"), "4\n").unwrap();
+        assert_eq!(read_keyboard_backlight_from(dir.path()), Some(75));
+        assert_eq!(parse_led_percent(0, 4), Some(0));
+        assert_eq!(parse_led_percent(9, 4), Some(100));
+        assert_eq!(parse_led_percent(1, 0), None);
     }
 
     #[test]

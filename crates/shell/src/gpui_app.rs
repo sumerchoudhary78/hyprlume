@@ -264,7 +264,10 @@ fn osd_icon(name: &str, muted: bool) -> &'static str {
     match name {
         "audio" | "volume" if muted => icons::VOLUME_MUTED,
         "audio" | "volume" | "sound" => icons::VOLUME,
+        "mic_muted" | "microphone_muted" => icons::MIC_OFF,
         "mic" | "microphone" => icons::MIC,
+        "caps_lock" | "caps" => icons::CAPS_LOCK,
+        "keyboard" | "kbd_backlight" => icons::KEYBOARD,
         "brightness" | "display" => icons::SUN,
         "wifi" | "network" => icons::WIFI,
         "bluetooth" => icons::BLUETOOTH,
@@ -2636,12 +2639,45 @@ pub fn run(
             let mut readings = crate::bar_status::spawn_worker(bar_wants_rx.clone());
             let status_model = model.clone();
             cx.spawn(async move |cx| {
+                let mut prev_status: Option<crate::bar_status::BarStatus> = None;
                 while let Some(status) = unbudgeted(readings.recv()).await {
+                    // Hardware-state OSDs (#54): Caps Lock, mic mute and
+                    // keyboard backlight transitions flash the center pill.
+                    let events = prev_status
+                        .as_ref()
+                        .map(|prev| crate::bar_status::osd_events(prev, &status))
+                        .unwrap_or_default();
+                    prev_status = Some(status.clone());
                     cx.update(|cx| {
                         status_model.update(cx, |m, cx| {
                             m.state.bar_status = status;
                             cx.notify();
-                        })
+                        });
+                        for event in events {
+                            let feedback = match event {
+                                crate::bar_status::OsdEvent::CapsLock(on) => OsdFeedback::show(
+                                    "Caps Lock",
+                                    if on { "On" } else { "Off" },
+                                    "caps_lock",
+                                    None,
+                                ),
+                                crate::bar_status::OsdEvent::MicMuted(muted) => OsdFeedback::show(
+                                    "Microphone",
+                                    if muted { "Muted" } else { "Unmuted" },
+                                    if muted { "mic_muted" } else { "mic" },
+                                    None,
+                                ),
+                                crate::bar_status::OsdEvent::KbdBacklight(pct) => {
+                                    OsdFeedback::show(
+                                        "Keyboard backlight",
+                                        format!("{pct}%"),
+                                        "kbd_backlight",
+                                        Some(pct),
+                                    )
+                                }
+                            };
+                            ShellModel::show_osd(&status_model, feedback, cx);
+                        }
                     });
                 }
             })

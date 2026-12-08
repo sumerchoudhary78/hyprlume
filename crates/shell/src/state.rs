@@ -761,6 +761,9 @@ impl ShellState {
             graphs: self.bar.shows(BarModule::SystemGraphs),
             privacy: self.bar.shows(BarModule::Privacy),
             caps_lock: self.bar.shows(BarModule::KeyboardLayout),
+            // Caps Lock and keyboard-backlight OSDs share the cheap
+            // sysfs poll (the module is on in the default bar).
+            kbd_backlight: self.bar.shows(BarModule::KeyboardLayout),
             updates: self.bar.shows(BarModule::Updates),
         }
     }
@@ -1337,7 +1340,7 @@ mod bar_module_tests {
     fn readings_are_only_wanted_for_shown_modules() {
         let mut s = state();
         let wants = s.bar_wants();
-        assert!(!wants.graphs && wants.privacy && wants.caps_lock);
+        assert!(!wants.graphs && wants.privacy && wants.caps_lock && wants.kbd_backlight);
         s.set_bar_module(BarModule::Privacy, false);
         s.set_bar_module(BarModule::KeyboardLayout, false);
         assert!(!s.bar_wants().any());
