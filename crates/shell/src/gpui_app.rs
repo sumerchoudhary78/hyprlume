@@ -2370,6 +2370,26 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     }
                 }
                 LauncherItem::Command {
+                    command: LauncherCommand::PickColour,
+                    ..
+                } => {
+                    let mut cmd = std::process::Command::new("hyprpicker");
+                    cmd.arg("-a");
+                    if let Err(error) = hyprlume_services::process::spawn_reaped(&mut cmd) {
+                        tracing::warn!(%error, "could not start hyprpicker");
+                        ShellModel::show_osd(
+                            model,
+                            OsdFeedback::show(
+                                "Colour picker unavailable",
+                                "Install hyprpicker to pick colours",
+                                "settings",
+                                None,
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                LauncherItem::Command {
                     command: LauncherCommand::SetWallpaper(path),
                     ..
                 } => set_wallpaper(model, path.display().to_string(), true, cx),

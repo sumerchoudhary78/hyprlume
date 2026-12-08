@@ -78,6 +78,8 @@ pub enum LauncherCommand {
     OpenUrl(String),
     /// Open a file found by the `/` search.
     OpenFile(std::path::PathBuf),
+    /// Run the colour picker (`hyprpicker -a`).
+    PickColour,
 }
 
 /// Percent-encode a query value for a URL (RFC 3986 unreserved kept).
@@ -161,6 +163,13 @@ fn builtin_commands() -> Vec<(
             "Appearance, scale and accessibility",
             icons::SETTINGS,
             LauncherCommand::OpenSettings,
+        ),
+        (
+            "pick",
+            "Colour picker",
+            "Copy the colour under the cursor (hyprpicker)",
+            icons::SPARKLES,
+            LauncherCommand::PickColour,
         ),
         (
             "lock",
@@ -1505,6 +1514,23 @@ mod launcher_command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pick_command_offers_the_colour_picker() {
+        let comp = CompState::default();
+        let rows = launcher(">pick").results(&comp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Colour picker");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::PickColour,
+                ..
+            }
+        ));
+        let rows = launcher(">pi").results(&comp);
+        assert!(rows.iter().any(|r| r.title() == "Colour picker"));
     }
 
     #[test]
