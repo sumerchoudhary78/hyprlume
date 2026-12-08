@@ -14,6 +14,27 @@
 - Control Center: power profile control and an output-device switcher.
 - Launcher: `:` emoji picker, desktop actions (e.g. "New private window")
   and a `?` keybinding cheat sheet.
+- Launcher: `!` runs a command (detached or in a terminal), `/` searches
+  files (plocate/fd plus recent files), unit and temperature conversion,
+  web search when nothing matches, settings pages by name, Quick Keys
+  aliases (`[preferences.quick_keys]`), `>pick` colour picker, `>name` to
+  rename workspaces, `>clip` clipboard search.
+- Control Center: per-app volume mixer, night light (wlsunset/gammastep)
+  on a schedule, dark/light mode synced to GTK and portal apps, keep
+  awake, Bluetooth device batteries, VPN toggle, battery charge limit
+  where the kernel allows it, and reorderable tiles.
+- Notifications: grouped per app, body markup and images, scheduled Focus
+  with an allow-list, optional sounds, OSDs for Caps Lock, mic mute and
+  keyboard backlight.
+- Dashboard: Weather tab (Open-Meteo), quick notes, calendar events from
+  ICS files or URLs. Tools: text from a screen region (OCR), recording
+  with microphone and GIF export, annotate screenshots with satty/swappy.
+- Workspaces: drop-down quick terminal (`--toggle quick-terminal`), named
+  workspaces, opt-in session restore, unread and progress badges on bar
+  app icons.
+- Look and setup: wallpaper picker with rotation, opt-in palette export
+  to GTK, foot and kitty, first-login setup, larger-text option, settings
+  backup and restore, clipboard history with images and retention.
 - Fixed slider percentages being unreadable where the fill edge crosses them.
 
 ## 2.6.0 — 2026-12-09
