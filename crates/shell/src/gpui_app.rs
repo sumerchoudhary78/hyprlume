@@ -2360,6 +2360,27 @@ pub(crate) fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: b
                     m.state.refresh_theme();
                     cx.notify();
                 });
+                // Regenerate the exported app themes for the new palette.
+                let (demo, enabled, theme) = {
+                    let m = model.read(cx);
+                    (
+                        m.state.demo,
+                        m.state.export_app_theme,
+                        m.state.theme.clone(),
+                    )
+                };
+                if !demo && enabled {
+                    cx.spawn(async move |cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { crate::theme_export::export_all(&theme) })
+                            .await;
+                        if let Err(error) = result {
+                            tracing::warn!("app theme export: {error}");
+                        }
+                    })
+                    .detach();
+                }
             }
             Err(error) => {
                 ShellModel::show_osd(

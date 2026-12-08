@@ -117,6 +117,58 @@ fn toggle_bar_module(
     );
 }
 
+/// Toggle the app-theme export opt-in; when switching on, regenerate the
+/// GTK/foot/kitty files for the current palette right away.
+fn toggle_app_theme_export(model: &Entity<ShellModel>, cx: &mut gpui::App) {
+    let (demo, enabled, theme) = model.update(cx, |m, cx| {
+        m.state.export_app_theme = !m.state.export_app_theme;
+        cx.notify();
+        (
+            m.state.demo,
+            m.state.export_app_theme,
+            m.state.theme.clone(),
+        )
+    });
+    ShellModel::show_osd(
+        model,
+        OsdFeedback::show(
+            "App theme",
+            if enabled {
+                "Exporting palette to GTK, foot and kitty"
+            } else {
+                "App theme export off (files kept, no longer updated)"
+            },
+            "settings",
+            None,
+        ),
+        cx,
+    );
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || {
+            crate::backends::persist_app_theme_export(enabled)?;
+            if enabled {
+                crate::theme_export::export_all(&theme).map(|_| ())
+            } else {
+                Ok(())
+            }
+        },
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "App theme failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
 /// Width shared by every side sheet, so drawers line up as they swap.
 const SHEET_WIDTH: f32 = 460.0;
 /// Size of the mute button beside the volume pill.
@@ -2063,6 +2115,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     let model_fx = model.clone();
     let model_hc = model.clone();
     let model_wall = model.clone();
+    let model_theme = model.clone();
 
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
@@ -2113,6 +2166,47 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         ShellModel::sync_sheet_window(&model_wall, cx);
                     },
                 )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("APP THEME"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if state.export_app_theme {
+                                    "Export palette to apps · On"
+                                } else {
+                                    "Export palette to apps · Off"
+                                },
+                                state.export_app_theme,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                toggle_app_theme_export(&model_theme, cx)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Writes Hyprlume-owned GTK, foot and kitty files; your own configs are never overwritten.",
+                                ),
+                        ),
+                ),
         )
         .child(
             div()

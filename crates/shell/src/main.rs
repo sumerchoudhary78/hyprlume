@@ -19,6 +19,7 @@ mod quick_settings;
 mod regressions;
 mod state;
 mod telemetry;
+mod theme_export;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod updates;
 #[cfg(feature = "gpui-backend")]
@@ -227,6 +228,13 @@ async fn main() -> Result<()> {
         cli.high_contrast || appearance.high_contrast,
         cli.reduced_effects || appearance.reduced_effects,
     );
+    // Keep exported app themes in step with the seeded palette (no-op
+    // unless the user opted in). Runs before the UI exists, off-thread.
+    if !cli.demo {
+        if let Err(error) = theme_export::export_all(&theme) {
+            tracing::warn!("app theme export: {error}");
+        }
+    }
 
     let (comp, apps) = if cli.demo {
         (CompState::sample(), sample_apps())
@@ -247,6 +255,7 @@ async fn main() -> Result<()> {
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
     shell_state.wallpaper_rotation_minutes = config.preferences.desktop.wallpaper_rotation_minutes;
+    shell_state.export_app_theme = config.preferences.desktop.export_app_theme;
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {

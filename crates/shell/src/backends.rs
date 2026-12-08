@@ -997,6 +997,18 @@ pub fn persist_appearance(
         .map_err(|error| format!("Save config: {error}"))
 }
 
+/// Persist the app-theme export opt-in (`export_app_theme`).
+pub fn persist_app_theme_export(enabled: bool) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.desktop.export_app_theme = enabled;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid opt-in: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
 /// Persist the top bar's module layout.
 pub fn persist_bar(bar: hyprlume_services::config::Bar) -> Result<(), String> {
     let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;

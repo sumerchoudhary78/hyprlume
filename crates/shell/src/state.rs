@@ -614,6 +614,9 @@ pub struct ShellState {
     /// Automatic wallpaper rotation interval in minutes (0 = off), mirrored
     /// from `[preferences.desktop]` for the picker sheet.
     pub wallpaper_rotation_minutes: u32,
+    /// Whether the palette is exported to GTK/foot/kitty theme files,
+    /// mirrored from `[preferences.desktop] export_app_theme`.
+    pub export_app_theme: bool,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -846,6 +849,7 @@ impl ShellState {
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
             wallpaper_rotation_minutes: 0,
+            export_app_theme: false,
         }
     }
 

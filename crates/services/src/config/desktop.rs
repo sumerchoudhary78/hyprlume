@@ -14,6 +14,9 @@ pub struct DesktopPreferences {
     pub wallpaper_folders: Vec<String>,
     /// Minutes between automatic wallpaper rotations; 0 disables rotation.
     pub wallpaper_rotation_minutes: u32,
+    /// Export the wallpaper-derived palette to GTK, foot and kitty theme
+    /// files Hyprlume owns (opt-in; regenerated on wallpaper change).
+    pub export_app_theme: bool,
     pub gtk_theme: String,
     pub qt_style: QtStyle,
     pub locale: String,
@@ -57,6 +60,7 @@ impl Default for DesktopPreferences {
             wallpaper: String::new(),
             wallpaper_folders: Vec::new(),
             wallpaper_rotation_minutes: 0,
+            export_app_theme: false,
             gtk_theme: String::new(),
             qt_style: QtStyle::System,
             locale: String::new(),
