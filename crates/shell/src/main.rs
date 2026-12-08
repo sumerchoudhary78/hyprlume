@@ -18,6 +18,7 @@ mod overlays;
 mod quick_settings;
 mod quick_terminal;
 mod regressions;
+mod session;
 mod state;
 mod telemetry;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
@@ -308,6 +309,7 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
+    shell_state.session_restore = config.preferences.desktop.session_restore;
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {

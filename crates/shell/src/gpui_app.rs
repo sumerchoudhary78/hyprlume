@@ -2551,6 +2551,35 @@ pub fn run(
     let demo = state.demo;
     let bar_height = state.theme.metrics.bar_height;
 
+    // Session restore (#56): relaunch the saved apps once per
+    // (app, workspace) pair and remember the placements so each window is
+    // moved home as it appears. The session file is tiny; loading it here
+    // matches the launch-history load in `ShellState::new`.
+    let mut state = state;
+    if !demo && !preview && state.session_restore {
+        if let Some(saved) = crate::session::load_from(&crate::session::session_path()) {
+            let launches = crate::session::plan_launches(&saved.windows, &state.launcher.apps);
+            for launch in &launches {
+                match state
+                    .launcher
+                    .apps
+                    .iter()
+                    .find(|app| app.id == launch.desktop_id)
+                {
+                    Some(app) => {
+                        if let Err(error) = hyprlume_services::desktop::spawn_desktop_app(app) {
+                            tracing::warn!(%error, desktop_id = %launch.desktop_id, "session restore launch failed");
+                        }
+                    }
+                    None => {
+                        tracing::warn!(desktop_id = %launch.desktop_id, "session restore app vanished from the index")
+                    }
+                }
+            }
+            state.session_pending = saved.windows;
+        }
+    }
+
     gpui_platform::application().run(move |cx: &mut App| {
         // Register bundled Instrument Serif so editorial sheet headings render crisply.
         let _ = cx.text_system().add_fonts(vec![
@@ -2904,12 +2933,65 @@ pub fn run(
             let stream_model = model.clone();
             cx.spawn(async move |cx| {
                 while let Some(event) = unbudgeted(rx.recv()).await {
-                    let _ = cx.update(|cx| {
+                    // Session restore (#56): placement changes are saved
+                    // (off the UI thread below); restored windows are moved
+                    // home as they appear.
+                    let save_relevant = matches!(
+                        event,
+                        CompEvent::WindowsChanged { .. }
+                            | CompEvent::WindowOpenedOrChanged { .. }
+                            | CompEvent::WindowClosed { .. }
+                            | CompEvent::WorkspacesChanged { .. }
+                    );
+                    let applied = cx.update(|cx| {
                         stream_model.update(cx, |m, cx| {
                             m.state.comp.apply_event(event);
+                            let mut actions = Vec::new();
+                            let mut snapshot = None;
+                            if m.state.session_restore {
+                                if !m.state.session_pending.is_empty() {
+                                    let moves = crate::session::pending_moves(
+                                        &m.state.session_pending,
+                                        &m.state.comp,
+                                        &m.state.session_moved,
+                                    );
+                                    for (window_id, idx) in moves {
+                                        m.state.session_moved.insert(window_id);
+                                        actions.push(CompAction::MoveWindowToWorkspace {
+                                            window_id: Some(window_id),
+                                            reference: WorkspaceReference::Index(idx),
+                                            focus: false,
+                                        });
+                                    }
+                                }
+                                if save_relevant {
+                                    snapshot = Some(m.state.comp.clone());
+                                }
+                            }
                             cx.notify();
-                        });
+                            (actions, snapshot)
+                        })
                     });
+                    let (actions, snapshot) = applied;
+                    for action in actions {
+                        send_compositor_action(action);
+                    }
+                    if let Some(comp) = snapshot {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let session = crate::session::SessionFile::new(
+                                    crate::launch_history::now_secs(),
+                                    crate::session::snapshot(&comp),
+                                );
+                                if let Err(error) = crate::session::save_to(
+                                    &crate::session::session_path(),
+                                    &session,
+                                ) {
+                                    tracing::warn!(%error, "could not save session");
+                                }
+                            })
+                            .await;
+                    }
                 }
             })
             .detach();

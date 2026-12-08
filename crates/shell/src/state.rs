@@ -711,6 +711,12 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// Session restore opt-in (`session_restore` in `[preferences.desktop]`).
+    pub session_restore: bool,
+    /// Saved placements awaiting their windows after a restore (#56).
+    pub session_pending: Vec<crate::session::SessionWindow>,
+    /// Window ids already moved to their saved workspace by restore.
+    pub session_moved: std::collections::HashSet<u64>,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -979,6 +985,9 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            session_restore: false,
+            session_pending: Vec::new(),
+            session_moved: std::collections::HashSet::new(),
         }
     }
 
