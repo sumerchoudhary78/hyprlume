@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use crate::overlays::{BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem};
-use hyprlume_services::audio::{parse_wpctl_volume, AudioDevice, MediaPlayer};
+use hyprlume_services::audio::{parse_wpctl_volume, AppStream, AudioDevice, MediaPlayer};
 use hyprlume_services::config::{Accent, Config};
 use serde::Deserialize;
 use std::{
@@ -489,6 +489,150 @@ fn parse_player_metadata(stdout: &str) -> Option<MediaPlayer> {
         position_us,
         duration_us,
     })
+}
+
+/// Parse `pw-dump` JSON into per-application output streams.
+///
+/// Only `Stream/Output/Audio` nodes are kept: sinks, sources and WirePlumber
+/// internals are filtered out. The display name is `application.name`, then
+/// `media.name`, then `node.name`. Volume/mute come from the first `Props`
+/// param's `channelVolumes[0]` / `mute`, clamped to 0.0..=1.0 (the mixer
+/// never boosts past 100% per app).
+fn parse_pw_dump_streams(json: &str) -> Vec<AppStream> {
+    let Ok(serde_json::Value::Array(nodes)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    let mut streams = Vec::new();
+    for node in &nodes {
+        let info = node.get("info").and_then(|info| info.as_object());
+        let Some(info) = info else { continue };
+        let props = info.get("props").and_then(|props| props.as_object());
+        let Some(props) = props else { continue };
+        if props.get("media.class").and_then(|v| v.as_str()) != Some("Stream/Output/Audio") {
+            continue;
+        }
+        let Some(id) = node.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let prop_str = |key: &str| {
+            props
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let name = prop_str("application.name")
+            .or_else(|| prop_str("media.name"))
+            .or_else(|| prop_str("node.name"))
+            .unwrap_or("Audio stream")
+            .to_owned();
+        let stream_props = info
+            .get("params")
+            .and_then(|params| params.get("Props"))
+            .and_then(|arr| arr.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.as_object());
+        let (volume, muted) = match stream_props {
+            Some(params) => {
+                let volume = params
+                    .get("channelVolumes")
+                    .and_then(|v| v.as_array())
+                    .and_then(|channels| channels.first())
+                    .and_then(|v| v.as_f64())
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let muted = params
+                    .get("mute")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                (volume, muted)
+            }
+            None => (0.0, false),
+        };
+        streams.push(AppStream {
+            id: id as u32,
+            name,
+            volume,
+            muted,
+        });
+    }
+    streams.sort_by_key(|s| s.id);
+    streams
+}
+
+/// Parse one `wpctl status` sink-input line such as `*   60. Firefox`.
+fn parse_wpctl_stream_line(line: &str) -> Option<(u32, String)> {
+    let line = line.trim_start().trim_start_matches('*').trim_start();
+    let (id, rest) = line.split_once('.')?;
+    let id: u32 = id.trim().parse().ok()?;
+    let name = rest.split('[').next().unwrap_or(rest).trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((id, name.to_owned()))
+}
+
+/// Parse the `Audio → Sink Inputs:` section of `wpctl status`.
+fn parse_wpctl_streams(stdout: &str) -> Vec<(u32, String)> {
+    let mut in_inputs = false;
+    let mut streams = Vec::new();
+    for line in stdout.lines() {
+        let rest = strip_tree(line).trim_end();
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.ends_with(':') {
+            in_inputs = rest.eq_ignore_ascii_case("Sink Inputs:");
+            continue;
+        }
+        if in_inputs {
+            if let Some(stream) = parse_wpctl_stream_line(rest) {
+                streams.push(stream);
+            }
+        }
+    }
+    streams
+}
+
+/// Live per-application streams: `pw-dump` first, `wpctl status` (enriched
+/// with `wpctl get-volume <id>`) when PipeWire's dump is unavailable.
+pub fn read_app_streams() -> Vec<AppStream> {
+    if let Ok(output) = run("pw-dump", &[], None, QUICK_TIMEOUT) {
+        if output.success {
+            let streams = parse_pw_dump_streams(&output.stdout);
+            if !streams.is_empty() {
+                return streams;
+            }
+        }
+    }
+    let Ok(status) = run("wpctl", &["status"], None, QUICK_TIMEOUT) else {
+        return Vec::new();
+    };
+    if !status.success {
+        return Vec::new();
+    }
+    parse_wpctl_streams(&status.stdout)
+        .into_iter()
+        .map(|(id, name)| {
+            let (volume, muted) = run(
+                "wpctl",
+                &["get-volume", &id.to_string()],
+                None,
+                QUICK_TIMEOUT,
+            )
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| parse_wpctl_volume(&output.stdout))
+            .map(|(value, muted)| (value.clamp(0.0, 1.0), muted))
+            .unwrap_or((0.0, false));
+            AppStream {
+                id,
+                name,
+                volume,
+                muted,
+            }
+        })
+        .collect()
 }
 
 pub fn read_player() -> Option<MediaPlayer> {
@@ -1031,6 +1175,65 @@ Audio
         assert!((sinks[1].volume - 0.25).abs() < f32::EPSILON);
         // Sources are never merged into outputs.
         assert!(sinks.iter().all(|sink| sink.id != 9));
+    }
+
+    #[test]
+    fn parses_pw_dump_output_streams_and_skips_other_nodes() {
+        let json = r#"[
+            {"id": 48, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Audio/Sink", "node.name": "Speakers"},
+                      "params": {}}},
+            {"id": 60, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Stream/Output/Audio",
+                                 "application.name": "Firefox",
+                                 "media.name": "AudioStream"},
+                      "params": {"Props": [{"channelVolumes": [0.64, 0.64], "mute": false}]}}},
+            {"id": 61, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Stream/Output/Audio",
+                                 "node.name": "spotify"},
+                      "params": {"Props": [{"channelVolumes": [0.32], "mute": true}]}}},
+            {"id": 62, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Stream/Output/Audio"},
+                      "params": {}}}
+        ]"#;
+        let streams = parse_pw_dump_streams(json);
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].id, 60);
+        assert_eq!(streams[0].name, "Firefox");
+        assert!((streams[0].volume - 0.64).abs() < 0.001);
+        assert!(!streams[0].muted);
+        // No application.name: fall back to node.name.
+        assert_eq!(streams[1].name, "spotify");
+        assert!(streams[1].muted);
+        // No name and no Props: defaults, still listed.
+        assert_eq!(streams[2].name, "Audio stream");
+        assert_eq!(streams[2].volume, 0.0);
+        assert!(parse_pw_dump_streams("not json").is_empty());
+        assert!(parse_pw_dump_streams("{}").is_empty());
+    }
+
+    #[test]
+    fn parses_wpctl_sink_inputs_section_only() {
+        let status = "\
+Audio
+ ├─ Sinks:
+ │  *   48. Speakers                      [vol: 0.40]
+ ├─ Sink Inputs:
+ │      60. Firefox
+ │  *   61. Spotify                       [vol: 0.32]
+ ├─ Sources:
+ │      49. Microphone
+";
+        let streams = parse_wpctl_streams(status);
+        assert_eq!(
+            streams,
+            vec![(60, "Firefox".to_owned()), (61, "Spotify".to_owned())]
+        );
+        assert_eq!(parse_wpctl_stream_line("not a stream"), None);
+        assert_eq!(
+            parse_wpctl_stream_line("  *  7. mpv [vol: 0.10]"),
+            Some((7, "mpv".to_owned()))
+        );
     }
 
     #[test]

@@ -176,6 +176,42 @@ pub fn set_output_volume(model: &Entity<ShellModel>, fraction: f32, cx: &mut App
     }
 }
 
+/// Set one app stream to `fraction` (0..=1). Pushes to PipeWire only when the
+/// whole-percent value changes, like the master volume.
+pub fn set_stream_volume(model: &Entity<ShellModel>, id: u32, fraction: f32, cx: &mut App) {
+    let target = (fraction.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    let applied = model.update(cx, |m, cx| {
+        let current = m
+            .state
+            .audio
+            .streams
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.volume, s.muted))?;
+        if (current.0 - target).abs() < 0.005 && !current.1 {
+            return None;
+        }
+        let pct = m.state.audio.set_stream_volume(id, target)?;
+        cx.notify();
+        Some((m.state.demo, pct))
+    });
+    if let Some((false, pct)) = applied {
+        hyprlume_services::audio::apply_pipewire_stream_volume(id, pct as f32 / 100.0);
+    }
+}
+
+/// Toggle mute on one app stream.
+pub fn toggle_stream_mute(model: &Entity<ShellModel>, id: u32, cx: &mut App) {
+    let applied = model.update(cx, |m, cx| {
+        let muted = m.state.audio.toggle_stream_mute(id)?;
+        cx.notify();
+        Some((m.state.demo, muted))
+    });
+    if let Some((false, muted)) = applied {
+        hyprlume_services::audio::apply_pipewire_stream_mute(id, muted);
+    }
+}
+
 /// Set the backlight to `fraction` (0..=1), floored at 5% so the screen never
 /// goes black. Calls `brightnessctl` only when the whole percent changes.
 pub fn set_brightness(model: &Entity<ShellModel>, fraction: f32, cx: &mut App) {

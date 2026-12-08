@@ -413,7 +413,7 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
-    card.child(
+    card = card.child(
         div()
             .flex()
             .flex_col()
@@ -426,7 +426,137 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                     .child("OUTPUT DEVICES"),
             )
             .child(out_list),
-    )
+    );
+
+    // Per-application mixer (#19): one pill per playing app. Pill ids must be
+    // 'static, so rows draw from a small fixed pool and the list is capped.
+    const STREAM_PILL_IDS: [&str; 12] = [
+        "stream-0",
+        "stream-1",
+        "stream-2",
+        "stream-3",
+        "stream-4",
+        "stream-5",
+        "stream-6",
+        "stream-7",
+        "stream-8",
+        "stream-9",
+        "stream-10",
+        "stream-11",
+    ];
+    let streams = state.audio.streams.clone();
+    if !streams.is_empty() {
+        let mut stream_list = div().flex().flex_col().gap(px(10.0)).w_full();
+        for (index, stream) in streams.iter().take(STREAM_PILL_IDS.len()).enumerate() {
+            let shown = if stream.muted {
+                0.0
+            } else {
+                stream.volume.clamp(0.0, 1.0)
+            };
+            let pct = (shown * 100.0).round() as u8;
+            let stream_id = stream.id;
+            let model_mute = model.clone();
+            let model_pill = model.clone();
+            stream_list = stream_list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme.typography.body))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(color(theme.ink))
+                                    .child(stream.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(color(if stream.muted {
+                                        theme.accent_tint
+                                    } else {
+                                        theme.control
+                                    }))
+                                    .hover(|s| s.bg(color(theme.control_hover)))
+                                    .text_color(color(if stream.muted {
+                                        theme.on_accent_container
+                                    } else {
+                                        theme.ink
+                                    }))
+                                    .child(icon(
+                                        theme,
+                                        if stream.muted {
+                                            icons::VOLUME_MUTED
+                                        } else {
+                                            icons::VOLUME
+                                        },
+                                        13.0,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::controls::toggle_stream_mute(
+                                            &model_mute,
+                                            stream_id,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+                    .child(crate::controls::pill_slider(
+                        theme,
+                        crate::controls::PillSlider {
+                            id: STREAM_PILL_IDS[index],
+                            value: shown,
+                            glyph: if stream.muted || pct == 0 {
+                                icons::VOLUME_MUTED
+                            } else {
+                                icons::VOLUME
+                            },
+                            readout: if stream.muted {
+                                "Muted".into()
+                            } else {
+                                format!("{pct}%")
+                            },
+                            dimmed: stream.muted,
+                            enabled: true,
+                        },
+                        move |f, cx| {
+                            crate::controls::set_stream_volume(&model_pill, stream_id, f, cx)
+                        },
+                    )),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("APPLICATIONS"),
+                )
+                .child(stream_list),
+        );
+    }
+
+    card
 }
 
 /// Connections overlay (Wi-Fi networks + Bluetooth devices + radio toggles).

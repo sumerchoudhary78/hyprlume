@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::overlays::PowerProfileKind;
 use crate::state::ShellState;
-use hyprlume_services::audio::{AudioDevice, MediaPlayer};
+use hyprlume_services::audio::{AppStream, AudioDevice, MediaPlayer};
 
 use crate::backends::BluetoothSnapshot;
 use crate::overlays::{RemovableDriveItem, WifiNetworkItem};
@@ -32,6 +32,7 @@ pub struct LiveTelemetrySnapshot {
     pub wifi_radio: Option<bool>,
     pub bluetooth: BluetoothSnapshot,
     pub audio_outputs: Vec<AudioDevice>,
+    pub audio_streams: Vec<AppStream>,
     pub player: Option<MediaPlayer>,
     pub power_profile: Option<PowerProfileKind>,
     pub clipboard: Option<String>,
@@ -129,6 +130,7 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         battery: crate::live::read_battery_sysfs(),
         brightness: crate::live::read_backlight_sysfs(),
         audio_outputs: crate::backends::read_wpctl_sinks(),
+        audio_streams: crate::backends::read_app_streams(),
         player: crate::backends::read_player(),
         wifi_networks: crate::live::read_nmcli_wifi(),
         wifi_radio: crate::live::read_nmcli_radio_wifi(),
@@ -199,6 +201,9 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
         state.audio.available = true;
         state.audio.outputs = snapshot.audio_outputs;
     }
+    // Streams are authoritative like the Wi-Fi scan: an app that stopped
+    // playing must leave the mixer, not linger at its last volume.
+    state.audio.streams = snapshot.audio_streams;
     state.audio.active_player = snapshot.player;
 
     if let Some(text) = snapshot.clipboard.filter(|text| !text.is_empty()) {
@@ -266,6 +271,12 @@ mod tests {
                 volume: 0.6,
                 muted: false,
             }],
+            audio_streams: vec![AppStream {
+                id: 60,
+                name: "Firefox".into(),
+                volume: 0.64,
+                muted: false,
+            }],
             player: Some(MediaPlayer {
                 bus_name: "org.mpris.MediaPlayer2.spotify".into(),
                 identity: "Spotify".into(),
@@ -324,6 +335,8 @@ mod tests {
 
         assert_eq!(state.audio.outputs.len(), 1);
         assert_eq!(state.audio.outputs[0].id, 7);
+        assert_eq!(state.audio.streams.len(), 1);
+        assert_eq!(state.audio.streams[0].name, "Firefox");
         assert!(state.audio.available);
         assert_eq!(
             state
