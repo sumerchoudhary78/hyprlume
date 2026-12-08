@@ -606,6 +606,8 @@ pub struct ShellState {
     pub weather: Option<crate::weather::WeatherSnapshot>,
     /// Configured weather location (`[preferences.weather]`), set at startup.
     pub weather_config: hyprlume_services::config::Weather,
+    /// Dashboard scratchpad (`~/.local/share/hyprlume/notes.txt`).
+    pub notes: crate::notes::NotesState,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -839,12 +841,18 @@ impl ShellState {
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
             weather: demo.then_some(crate::weather::sample_snapshot()),
             weather_config: Default::default(),
+            notes: if demo {
+                crate::notes::NotesState::sample()
+            } else {
+                crate::notes::NotesState::new(crate::notes::load_notes(&crate::notes::notes_path()))
+            },
         }
     }
 
     pub fn close_all_sheets(&mut self) {
         self.launcher.close();
         self.quick_settings.close();
+        self.notes.editing = false;
         self.overlays.power.pending_confirm = None;
         self.active_sheet = None;
     }

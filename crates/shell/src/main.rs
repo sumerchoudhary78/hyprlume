@@ -14,6 +14,8 @@ mod ipc;
 mod keybindings;
 mod launch_history;
 mod live;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod notes;
 mod overlays;
 mod quick_settings;
 mod regressions;

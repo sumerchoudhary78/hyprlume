@@ -2561,6 +2561,154 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         )
 }
 
+/// Debounce window for scratchpad saves: a save only lands when no newer
+/// keystroke has bumped the generation in the meantime. 600 ms feels
+/// instant but collapses a typing burst into one file write.
+const NOTES_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Schedule a debounced notes save on the background executor. Called after
+/// every edit keystroke; superseded timers no-op via the generation check,
+/// so the file is written once, shortly after typing pauses.
+pub(crate) fn schedule_notes_save(model: &Entity<ShellModel>, cx: &mut gpui::App) {
+    let (generation, text, path, demo) = {
+        let state = &model.read(cx).state;
+        (
+            state.notes.generation,
+            state.notes.text.clone(),
+            crate::notes::notes_path(),
+            state.demo,
+        )
+    };
+    if demo {
+        return;
+    }
+    let model_task = model.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(NOTES_SAVE_DEBOUNCE).await;
+        let still_current = cx.update(|cx| {
+            model_task.update(cx, |m, _| {
+                m.state.notes.generation == generation && !m.state.demo
+            })
+        });
+        if !still_current {
+            return;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async move { crate::notes::save_notes(&path, &text) })
+            .await;
+        if let Err(error) = result {
+            cx.update(|cx| {
+                ShellModel::show_osd(
+                    &model_task,
+                    OsdFeedback::show("Notes failed", error, "notes", None),
+                    cx,
+                );
+            });
+        }
+    })
+    .detach();
+}
+
+/// Quick-notes scratchpad card: persisted plain text, click Edit to type
+/// (the sheet key handler routes keys here while editing; Esc finishes).
+fn notes_card(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = state.theme.clone();
+    let editing = state.notes.editing;
+    let model_edit = model.clone();
+    let model_card = model.clone();
+
+    let (lines, more) = crate::notes::preview_lines(&state.notes.text);
+    let mut body = div().flex().flex_col().gap(px(1.0));
+    if state.notes.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_faint))
+                .child(if editing {
+                    "Type your note\u{2026} Esc to finish."
+                } else {
+                    "Nothing here yet. Click Edit and start typing."
+                }),
+        );
+    } else {
+        for line in lines {
+            body = body.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(theme.ink_dim))
+                    .child(if line.is_empty() {
+                        "\u{00a0}".to_owned()
+                    } else {
+                        line
+                    }),
+            );
+        }
+        if more {
+            body = body.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_faint))
+                    .child("\u{2026}"),
+            );
+        }
+    }
+
+    let mut panel = frosted_panel(&theme)
+        .p(px(14.0))
+        .border_color(color(theme.divider));
+    if editing {
+        panel = panel.border_color(color(theme.accent));
+    }
+    panel
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            if !model_card.read(cx).state.notes.editing {
+                model_card.update(cx, |m, cx| {
+                    m.state.notes.set_editing(true);
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_color(color(theme.accent)).child(icon(
+                    &theme,
+                    icons::STICKY_NOTE,
+                    16.0,
+                )))
+                .child(micro_label(&theme, "QUICK NOTES"))
+                .child(div().flex_1())
+                .child(
+                    chip(&theme, if editing { "Done" } else { "Edit" }, editing).on_mouse_down(
+                        MouseButton::Left,
+                        move |event, _, cx| {
+                            cx.stop_propagation();
+                            let _ = event;
+                            let now_editing = model_edit.update(cx, |m, cx| {
+                                let next = !m.state.notes.editing;
+                                m.state.notes.set_editing(next);
+                                cx.notify();
+                                next
+                            });
+                            if !now_editing && !model_edit.read(cx).state.demo {
+                                schedule_notes_save(&model_edit, cx);
+                            }
+                        },
+                    ),
+                ),
+        )
+        .child(body)
+}
+
 /// Volume and brightness pill sliders.
 fn dashboard_sliders(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
     div()
@@ -2603,6 +2751,7 @@ fn render_dashboard_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
                 )
                 .child(dashboard_calendar_card(model, cx)),
         )
+        .child(notes_card(model, cx))
         .child(dashboard_toggles(model, cx))
         .child(dashboard_sliders(model, cx))
 }

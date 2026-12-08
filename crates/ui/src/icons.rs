@@ -153,6 +153,8 @@ pub const CLOUD_FOG: &str = "\u{e214}";
 pub const WIND: &str = "\u{e1b0}";
 /// Lucide `droplets`.
 pub const DROPLETS: &str = "\u{e0b5}";
+/// Lucide `sticky-note`.
+pub const STICKY_NOTE: &str = "\u{e303}";
 
 #[cfg(test)]
 mod tests {
