@@ -50,6 +50,78 @@ pub fn parse_battery_reading(capacity_raw: &str, status_raw: &str) -> Option<(u8
     Some((pct, charging))
 }
 
+/// Battery charge-limit reading from sysfs `charge_control_end_threshold`:
+/// `value` is the current end threshold (`100` = charge fully), `writable`
+/// whether the current user may write it without root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargeLimitInfo {
+    pub value: Option<u8>,
+    pub writable: bool,
+}
+
+/// Parse a `charge_control_end_threshold` body (`80\n`); 0..=100 accepted
+/// (some drivers report 0 for "disabled"), anything else is junk.
+pub fn parse_charge_limit(raw: &str) -> Option<u8> {
+    let value: u32 = raw.trim().parse().ok()?;
+    u8::try_from(value).ok().filter(|v| *v <= 100)
+}
+
+/// Writable without root only when we own the file and it has an owner write
+/// bit. Sysfs thresholds are normally root-owned `0644`, i.e. read-only here.
+pub fn charge_limit_writable(mode: u32, owner_uid: u32, euid: u32) -> bool {
+    owner_uid == euid && mode & 0o200 != 0
+}
+
+/// First `BAT*/charge_control_end_threshold` under `root`, if any.
+pub fn find_charge_limit_path(root: &Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("BAT") {
+            continue;
+        }
+        let path = entry.path().join("charge_control_end_threshold");
+        if path.is_file() {
+            found = Some(path);
+            break;
+        }
+    }
+    found
+}
+
+pub fn read_charge_limit_from_dir(root: &Path) -> Option<ChargeLimitInfo> {
+    let path = find_charge_limit_path(root)?;
+    let value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| parse_charge_limit(&raw));
+    let writable = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    // SAFETY: geteuid takes no arguments and cannot fail.
+                    extern "C" {
+                        fn geteuid() -> u32;
+                    }
+                    let euid = unsafe { geteuid() };
+                    charge_limit_writable(meta.mode(), meta.uid(), euid)
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    Some(ChargeLimitInfo { value, writable })
+}
+
+pub fn read_charge_limit_sysfs() -> Option<ChargeLimitInfo> {
+    read_charge_limit_from_dir(Path::new("/sys/class/power_supply"))
+}
+
 /// Read display brightness percentage from Linux sysfs (`/sys/class/backlight/*`).
 pub fn read_backlight_sysfs() -> Option<u8> {
     read_backlight_from_dir(Path::new("/sys/class/backlight"))
@@ -600,6 +672,50 @@ no:Plain Network:48:--
         assert_eq!(parse_local_minutes("12", "60"), None);
         assert_eq!(parse_local_minutes("noon", "0"), None);
         assert!((0..1440).contains(&local_minutes_now()));
+    }
+
+    #[test]
+    fn reads_charge_limit_from_sysfs_dir_and_its_writability() {
+        assert_eq!(parse_charge_limit("80\n"), Some(80));
+        assert_eq!(parse_charge_limit("100"), Some(100));
+        assert_eq!(parse_charge_limit("0"), Some(0));
+        assert_eq!(parse_charge_limit("101"), None);
+        assert_eq!(parse_charge_limit("full"), None);
+        assert_eq!(parse_charge_limit(""), None);
+
+        // Writable only for the owner with a write bit (root-owned 0644 is not).
+        assert!(charge_limit_writable(0o644, 1000, 1000));
+        assert!(!charge_limit_writable(0o644, 0, 1000));
+        assert!(!charge_limit_writable(0o444, 1000, 1000));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(read_charge_limit_from_dir(empty.path()), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bat = dir.path().join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        let file = bat.join("charge_control_end_threshold");
+        std::fs::write(&file, "80\n").unwrap();
+        let reading = read_charge_limit_from_dir(dir.path()).unwrap();
+        assert_eq!(reading.value, Some(80));
+        assert!(reading.writable, "tempfile is owned by the test user");
+
+        // Read-only mode flips writability off without hiding the value.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let reading = read_charge_limit_from_dir(dir.path()).unwrap();
+            assert_eq!(reading.value, Some(80));
+            assert!(!reading.writable);
+        }
+
+        // Non-BAT entries never count; a threshold file must exist.
+        let other = tempfile::tempdir().unwrap();
+        let ac = other.path().join("AC0");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("charge_control_end_threshold"), "80").unwrap();
+        assert_eq!(read_charge_limit_from_dir(other.path()), None);
     }
 
     #[test]

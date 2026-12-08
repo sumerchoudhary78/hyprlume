@@ -795,6 +795,18 @@ pub fn read_power_profile() -> Option<PowerProfileKind> {
     parse_power_profile(&output.stdout)
 }
 
+/// Write `pct` to a charge-threshold file directly (never via sudo). Caller
+/// checks writability first and surfaces permission errors honestly.
+fn write_charge_limit_to(path: &std::path::Path, pct: u8) -> Result<(), String> {
+    std::fs::write(path, format!("{pct}\n")).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn set_charge_limit(pct: u8) -> Result<(), String> {
+    let path = crate::live::find_charge_limit_path(std::path::Path::new("/sys/class/power_supply"))
+        .ok_or_else(|| "No battery charge limit control found".to_owned())?;
+    write_charge_limit_to(&path, pct)
+}
+
 pub fn set_power_profile(profile: PowerProfileKind) -> Result<(), String> {
     let output = run(
         "powerprofilesctl",
@@ -1730,6 +1742,17 @@ Audio
         assert_eq!(humanize_size(32_000_000), "32 MB");
         assert_eq!(humanize_size(1_500), "2 KB");
         assert_eq!(humanize_size(0), "0 B");
+    }
+
+    #[test]
+    fn writes_charge_limit_threshold_to_sysfs_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("charge_control_end_threshold");
+        std::fs::write(&path, "100\n").unwrap();
+        write_charge_limit_to(&path, 80).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "80\n");
+        // A missing directory is a reported error, not a silent pass.
+        assert!(write_charge_limit_to(&dir.path().join("nope/x"), 80).is_err());
     }
 
     #[test]

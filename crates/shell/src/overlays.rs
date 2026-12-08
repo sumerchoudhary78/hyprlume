@@ -520,6 +520,22 @@ pub struct PowerOverlayState {
     /// profile control hides entirely while this is false.
     pub profile_available: bool,
     pub pending_confirm: Option<PendingPowerAction>,
+    /// Current `charge_control_end_threshold` (`100` = charge fully); `None`
+    /// until read. The section hides while `charge_limit_supported` is false.
+    pub charge_limit: Option<u8>,
+    pub charge_limit_supported: bool,
+    /// The threshold file is writable without root; otherwise read-only.
+    pub charge_limit_writable: bool,
+}
+
+/// Human label for a charge-limit reading.
+pub fn charge_limit_label(value: Option<u8>) -> String {
+    match value {
+        Some(100) => "No limit".into(),
+        Some(0) => "Disabled".into(),
+        Some(v) => format!("Stops at {v}%"),
+        None => "Unknown".into(),
+    }
 }
 
 impl Default for PowerOverlayState {
@@ -530,6 +546,9 @@ impl Default for PowerOverlayState {
             profile: PowerProfileKind::Balanced,
             profile_available: false,
             pending_confirm: None,
+            charge_limit: None,
+            charge_limit_supported: false,
+            charge_limit_writable: false,
         }
     }
 }
@@ -542,6 +561,41 @@ impl PowerOverlayState {
             profile: PowerProfileKind::Balanced,
             profile_available: true,
             pending_confirm: None,
+            charge_limit: Some(100),
+            charge_limit_supported: true,
+            charge_limit_writable: true,
+        }
+    }
+
+    /// Fold one sysfs reading in: `Some((value, writable))` marks support;
+    /// `None` (no battery/threshold file) hides the section entirely.
+    pub fn apply_charge_limit_snapshot(&mut self, reading: Option<(Option<u8>, bool)>) {
+        match reading {
+            Some((value, writable)) => {
+                self.charge_limit_supported = true;
+                self.charge_limit = value;
+                self.charge_limit_writable = writable;
+            }
+            None => {
+                self.charge_limit_supported = false;
+                self.charge_limit = None;
+                self.charge_limit_writable = false;
+            }
+        }
+    }
+
+    /// Optimistically set the end threshold, returning the previous value so
+    /// a failed sysfs write can revert to it.
+    pub fn begin_charge_limit_change(&mut self, next: u8) -> Option<u8> {
+        let previous = self.charge_limit;
+        self.charge_limit = Some(next);
+        previous
+    }
+
+    /// Undo the optimistic `attempted` threshold unless a newer click moved on.
+    pub fn revert_charge_limit_change(&mut self, attempted: u8, previous: Option<u8>) {
+        if self.charge_limit == Some(attempted) {
+            self.charge_limit = previous;
         }
     }
 
@@ -952,6 +1006,40 @@ mod tests {
             PowerProfileKind::Performance,
             "the last known profile survives a failed reading"
         );
+    }
+
+    #[test]
+    fn charge_limit_labels_snapshots_and_optimistic_revert() {
+        assert_eq!(charge_limit_label(Some(100)), "No limit");
+        assert_eq!(charge_limit_label(Some(80)), "Stops at 80%");
+        assert_eq!(charge_limit_label(Some(0)), "Disabled");
+        assert_eq!(charge_limit_label(None), "Unknown");
+
+        let mut power = PowerOverlayState::default();
+        assert!(!power.charge_limit_supported);
+        power.apply_charge_limit_snapshot(Some((Some(80), false)));
+        assert!(power.charge_limit_supported);
+        assert!(
+            !power.charge_limit_writable,
+            "root-owned sysfs stays read-only"
+        );
+        assert_eq!(power.charge_limit, Some(80));
+
+        let previous = power.begin_charge_limit_change(100);
+        assert_eq!(previous, Some(80));
+        power.revert_charge_limit_change(100, previous);
+        assert_eq!(power.charge_limit, Some(80));
+
+        // A newer click supersedes an older in-flight attempt.
+        let first = power.begin_charge_limit_change(100);
+        power.begin_charge_limit_change(80);
+        power.revert_charge_limit_change(100, first);
+        assert_eq!(power.charge_limit, Some(80));
+
+        power.apply_charge_limit_snapshot(None);
+        assert!(!power.charge_limit_supported);
+        assert_eq!(power.charge_limit, None);
+        assert!(PowerOverlayState::sample().charge_limit_writable);
     }
 
     #[test]

@@ -1312,6 +1312,96 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
             );
     }
 
+    // Battery charge limit (#43): shown only when the battery exposes a
+    // threshold; chips only when writable without root, else read-only status.
+    let charge_section = if power.charge_limit_supported {
+        let current = power.charge_limit;
+        let mut limits = div().flex().gap(px(8.0));
+        if power.charge_limit_writable {
+            for limit in [80_u8, 100] {
+                let model_l = model.clone();
+                limits = limits.child(
+                    chip(
+                        theme,
+                        if limit == 100 { "Full" } else { "80%" },
+                        current == Some(limit),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let (demo, previous) = model_l.update(cx, |m, cx| {
+                            let previous = m.state.overlays.power.begin_charge_limit_change(limit);
+                            cx.notify();
+                            (m.state.demo, previous)
+                        });
+                        if demo {
+                            return;
+                        }
+                        spawn_backend(
+                            model_l.clone(),
+                            cx,
+                            move || crate::backends::set_charge_limit(limit),
+                            move |m, result| match result {
+                                Ok(()) => Some(OsdFeedback::show(
+                                    "Charge limit",
+                                    crate::overlays::charge_limit_label(Some(limit)),
+                                    "power",
+                                    None,
+                                )),
+                                Err(error) => {
+                                    m.state
+                                        .overlays
+                                        .power
+                                        .revert_charge_limit_change(limit, previous);
+                                    Some(OsdFeedback::show(
+                                        "Charge limit failed",
+                                        error,
+                                        "power",
+                                        None,
+                                    ))
+                                }
+                            },
+                        );
+                    }),
+                );
+            }
+        }
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(theme.typography.mono)
+                    .text_size(px(theme.typography.micro))
+                    .text_color(color(theme.ink_faint))
+                    .child("BATTERY CHARGE LIMIT"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.body))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(color(theme.ink))
+                            .child(crate::overlays::charge_limit_label(current)),
+                    )
+                    .when(power.charge_limit_writable, |el| el.child(limits)),
+            );
+        if !power.charge_limit_writable {
+            section = section.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_dim))
+                    .child("Read-only on this machine — changing it needs root."),
+            );
+        }
+        Some(section)
+    } else {
+        None
+    };
+
     let mut sheet = glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -1374,6 +1464,9 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                 )
                 .child(profiles),
         )
+        .when_some(charge_section, |el, section| {
+            el.child(section_divider(theme)).child(section)
+        })
         .child(section_divider(theme))
         .child(
             div()

@@ -49,6 +49,9 @@ pub struct LiveTelemetrySnapshot {
     pub local_minutes: Option<u16>,
     /// NetworkManager VPN connections for the Connections sheet.
     pub vpn_connections: Vec<VpnConnectionItem>,
+    /// `(value, writable)` sysfs charge limit; `None` when unsupported (the
+    /// outer `Option` is the snapshot presence, inner value may be unread).
+    pub charge_limit: Option<(Option<u8>, bool)>,
 }
 
 /// Requests the UI can send to the telemetry worker.
@@ -148,6 +151,8 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         calendar: Some(crate::live::current_month_calendar()),
         local_minutes: Some(crate::live::local_minutes_now()),
         vpn_connections: crate::backends::read_vpn_connections(),
+        charge_limit: crate::live::read_charge_limit_sysfs()
+            .map(|info| (info.value, info.writable)),
     }
 }
 
@@ -169,6 +174,10 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
         .overlays
         .power
         .apply_profile_snapshot(snapshot.power_profile);
+    state
+        .overlays
+        .power
+        .apply_charge_limit_snapshot(snapshot.charge_limit);
     if let Some((used_mib, total_mib, percent)) = snapshot.memory {
         state.system.memory_used_mib = used_mib;
         state.system.memory_total_mib = total_mib;
@@ -317,6 +326,7 @@ mod tests {
                 kind: "wireguard".into(),
                 active: true,
             }],
+            charge_limit: Some((Some(80), false)),
         }
     }
 
@@ -384,6 +394,9 @@ mod tests {
             state.overlays.connections.active_vpn_name(),
             Some("Caldera VPN")
         );
+        assert!(state.overlays.power.charge_limit_supported);
+        assert_eq!(state.overlays.power.charge_limit, Some(80));
+        assert!(!state.overlays.power.charge_limit_writable);
     }
 
     #[test]
