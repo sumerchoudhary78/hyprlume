@@ -2979,6 +2979,7 @@ version = "2.6.0"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-util",
  "gpui-ce",
  "gpui_ce_platform",
  "hyprlume-comp-client",
@@ -2990,6 +2991,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zbus 5.19.0",
 ]
 
 [[package]]

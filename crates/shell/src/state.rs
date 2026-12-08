@@ -717,6 +717,10 @@ pub struct ShellState {
     pub session_pending: Vec<crate::session::SessionWindow>,
     /// Window ids already moved to their saved workspace by restore.
     pub session_moved: std::collections::HashSet<u64>,
+    /// Unity LauncherEntry state by normalised app key (#3): progress and
+    /// badge count reported by apps over D-Bus.
+    pub launcher_entries:
+        std::collections::HashMap<String, crate::launcher_entry::LauncherEntryState>,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -725,13 +729,52 @@ pub const BAR_WS_MAX_APPS: usize = 3;
 pub const BAR_WS_MIN_SLOTS: u8 = 4;
 
 /// One app on a workspace, as the bar draws it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BarWorkspaceApp {
     /// Window to focus when the icon is clicked (the app's leftmost one).
     pub window_id: u64,
     /// Icon name from the desktop entry, else the `app_id` itself.
     pub icon: Option<String>,
     pub name: String,
+    /// Unread notifications for this app plus its Unity launcher count (#3).
+    pub unread: usize,
+    /// Unity launcher progress in `0.0..=1.0`, when the app reports it (#3).
+    pub progress: Option<f32>,
+}
+
+/// Normalise an app identity for badge matching: lowercase alphanumerics
+/// only, so `org.mozilla.firefox`, `Firefox` and `firefox` compare sanely.
+fn normalize_app_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Whether a notification from `notif_app` belongs to the app identified by
+/// its compositor `app_id` and human `display_name` (#3). Matches on the
+/// full id, its final reverse-DNS segment, or the display name.
+pub fn notification_matches_app(notif_app: &str, app_id: Option<&str>, display_name: &str) -> bool {
+    let needle = normalize_app_key(notif_app);
+    if needle.is_empty() {
+        return false;
+    }
+    if needle == normalize_app_key(display_name) {
+        return true;
+    }
+    match app_id {
+        Some(id) => {
+            let full = normalize_app_key(id.trim_end_matches(".desktop"));
+            let last = id
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or(id);
+            needle == full || needle == normalize_app_key(last)
+        }
+        None => false,
+    }
 }
 
 /// Lucide glyph suggested by a workspace name (#5). Niri workspace names
@@ -762,7 +805,7 @@ pub fn workspace_name_glyph(name: &str) -> Option<&'static str> {
 }
 
 /// One workspace slot of the bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BarWorkspace {
     pub idx: u8,
     /// Compositor workspace name, when set (#5).
@@ -879,15 +922,39 @@ impl ShellState {
                         .app_id
                         .as_deref()
                         .and_then(|id| self.launcher.app_for_id(id));
+                    let display_name = match window.app_id.as_deref() {
+                        Some(id) => self.launcher.app_display_name(id),
+                        None => window.display_title().to_owned(),
+                    };
+                    // Badges (#3): unread notifications from this app plus
+                    // its Unity launcher count; Unity progress underlines it.
+                    let unread_notifs = self
+                        .overlays
+                        .notifications
+                        .items
+                        .iter()
+                        .filter(|n| {
+                            notification_matches_app(
+                                &n.app,
+                                window.app_id.as_deref(),
+                                &display_name,
+                            )
+                        })
+                        .count();
+                    let unity = window.app_id.as_deref().and_then(|id| {
+                        crate::launcher_entry::entry_lookup_keys(id)
+                            .iter()
+                            .find_map(|key| self.launcher_entries.get(key))
+                    });
                     apps.push(BarWorkspaceApp {
                         window_id: window.id,
                         icon: entry
                             .and_then(|e| e.icon.clone())
                             .or_else(|| window.app_id.clone()),
-                        name: match window.app_id.as_deref() {
-                            Some(id) => self.launcher.app_display_name(id),
-                            None => window.display_title().to_owned(),
-                        },
+                        unread: unread_notifs
+                            + unity.map_or(0, |e| usize::try_from(e.count.max(0)).unwrap_or(0)),
+                        progress: unity.and_then(|e| e.progress),
+                        name: display_name,
                     });
                 }
                 let more = apps.len().saturating_sub(BAR_WS_MAX_APPS);
@@ -988,6 +1055,7 @@ impl ShellState {
             session_restore: false,
             session_pending: Vec::new(),
             session_moved: std::collections::HashSet::new(),
+            launcher_entries: std::collections::HashMap::new(),
         }
     }
 
@@ -1676,6 +1744,94 @@ mod bar_workspace_tests {
             workspace_name_glyph("Music"),
             Some(hyprlume_ui::icons::MUSIC)
         );
+    }
+
+    #[test]
+    fn notification_app_matching_covers_id_segment_and_name() {
+        assert!(notification_matches_app(
+            "org.mozilla.firefox",
+            Some("org.mozilla.firefox"),
+            "Firefox"
+        ));
+        assert!(notification_matches_app(
+            "Firefox",
+            Some("org.mozilla.firefox"),
+            "Firefox"
+        ));
+        assert!(notification_matches_app(
+            "firefox",
+            Some("org.mozilla.firefox"),
+            "Wrong Name"
+        ));
+        assert!(notification_matches_app(
+            "Google Chrome",
+            Some("google-chrome"),
+            "Google Chrome"
+        ));
+        assert!(!notification_matches_app(
+            "Cargo",
+            Some("org.mozilla.firefox"),
+            "Firefox"
+        ));
+        assert!(!notification_matches_app("", Some("foot"), "Foot"));
+        assert!(!notification_matches_app(
+            "firefox",
+            None,
+            "Nightly Browser"
+        ));
+    }
+
+    #[test]
+    fn bar_icons_carry_unread_badges_and_unity_progress() {
+        use crate::launcher_entry::LauncherEntryState;
+        use crate::overlays::NotificationItem;
+        let mut state = ShellState::new(
+            false,
+            hyprlume_ui::CalderaTheme::default(),
+            CompState {
+                workspaces: vec![ws(10, 1, true)],
+                windows: vec![win(1, 10, "org.mozilla.firefox", Some(1))],
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        state.overlays.notifications.items = vec![
+            NotificationItem {
+                id: 1,
+                revision: 0,
+                app: "Firefox".into(),
+                title: "t".into(),
+                body: String::new(),
+                time_label: String::new(),
+            },
+            NotificationItem {
+                id: 2,
+                revision: 0,
+                app: "org.mozilla.firefox".into(),
+                title: "t".into(),
+                body: String::new(),
+                time_label: String::new(),
+            },
+            NotificationItem {
+                id: 3,
+                revision: 0,
+                app: "System".into(),
+                title: "t".into(),
+                body: String::new(),
+                time_label: String::new(),
+            },
+        ];
+        state.launcher_entries.insert(
+            "orgmozillafirefox".into(),
+            LauncherEntryState {
+                progress: Some(0.5),
+                count: 2,
+            },
+        );
+        let slots = state.bar_workspaces();
+        let app = &slots[0].apps[0];
+        assert_eq!(app.unread, 4, "2 notifications + Unity count 2");
+        assert_eq!(app.progress, Some(0.5));
     }
 
     #[test]

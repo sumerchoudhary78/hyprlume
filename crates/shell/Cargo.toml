@@ -18,6 +18,10 @@ gpui-backend = ["dep:gpui", "dep:gpui_platform", "hyprlume-ui/gpui-backend"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+# Already locked workspace-wide for the services D-Bus daemons; the shell
+# needs it directly for the Unity LauncherEntry listener (#3).
+futures-util.workspace = true
+zbus.workspace = true
 gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 hyprlume-comp-client = { path = "../comp-client" }

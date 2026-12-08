@@ -386,9 +386,11 @@ fn focus_window(model: &Entity<ShellModel>, id: u64, cx: &mut App) {
     }
 }
 
-/// App icon for a bar workspace slot: the themed image, else its initial.
+/// App icon for a bar workspace slot: the themed image, else its initial,
+/// with an unread-count badge and a Unity progress underline when the app
+/// reports them (#3).
 fn ws_app_icon(theme: &CalderaTheme, app: &crate::state::BarWorkspaceApp) -> gpui::AnyElement {
-    match app.icon.as_deref().and_then(crate::app_icons::resolve) {
+    let base = match app.icon.as_deref().and_then(crate::app_icons::resolve) {
         Some(path) => gpui::img(path)
             .size(px(WS_ICON))
             .flex_none()
@@ -412,7 +414,54 @@ fn ws_app_icon(theme: &CalderaTheme, app: &crate::state::BarWorkspaceApp) -> gpu
                     .unwrap_or_default(),
             )
             .into_any_element(),
+    };
+    let mut wrap = div().relative().size(px(WS_ICON)).flex_none().child(base);
+    if let Some(progress) = app.progress {
+        let fill = WS_ICON * progress.clamp(0.0, 1.0);
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .bottom(px(-3.0))
+                .left(px(0.0))
+                .w(px(WS_ICON))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(color(theme.control))
+                .child(
+                    div()
+                        .w(px(fill))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .bg(color(theme.accent)),
+                ),
+        );
     }
+    if app.unread > 0 {
+        let label = if app.unread > 99 {
+            "99+".to_owned()
+        } else {
+            app.unread.to_string()
+        };
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .top(px(-5.0))
+                .right(px(-6.0))
+                .h(px(14.0))
+                .min_w(px(14.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(color(theme.accent))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme.typography.micro))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(color(theme.on_accent))
+                .child(label),
+        );
+    }
+    wrap.into_any_element()
 }
 
 /// Tiny area chart of `points` (newest on the right), scaled to `max`.
@@ -2757,6 +2806,24 @@ pub fn run(
                 while unbudgeted(changes.changed()).await.is_ok() {
                     let state = changes.borrow_and_update().clone();
                     cx.update(|cx| apply_notify_state(&notify_model, state, cx));
+                }
+            })
+            .detach();
+
+            // Unity LauncherEntry badges/progress (#3): apps report counts
+            // and progress over the session bus; fold them into the model
+            // that `bar_workspaces` reads. No bus -> the worker exits quietly.
+            let (entry_tx, mut entry_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::launcher_entry::run(entry_tx));
+            let entry_model = model.clone();
+            cx.spawn(async move |cx| {
+                while let Some((key, entry)) = unbudgeted(entry_rx.recv()).await {
+                    cx.update(|cx| {
+                        entry_model.update(cx, |m, cx| {
+                            m.state.launcher_entries.insert(key, entry);
+                            cx.notify();
+                        })
+                    });
                 }
             })
             .detach();

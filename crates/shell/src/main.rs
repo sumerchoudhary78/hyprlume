@@ -13,6 +13,7 @@ mod gpu_select;
 mod ipc;
 mod keybindings;
 mod launch_history;
+mod launcher_entry;
 mod live;
 mod overlays;
 mod quick_settings;
