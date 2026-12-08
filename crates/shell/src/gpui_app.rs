@@ -1299,6 +1299,9 @@ impl Render for SheetHostView {
             (self.alloc.0.max(goal.0), self.alloc.1.max(goal.1))
         };
         if alloc != self.alloc {
+            if frame_stats_enabled() {
+                tracing::info!(target: "hyprlume_shell::perf", ?sheet, settled, from = ?self.alloc, to = ?alloc, "sheet resize");
+            }
             self.alloc = alloc;
             window.resize(drawer_window_size(sheet, alloc));
         }

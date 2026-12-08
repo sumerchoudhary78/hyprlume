@@ -840,9 +840,14 @@ pub fn apply_wallpaper(path: &str) -> Result<(), String> {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
+    // Give the new swaybg time to paint before the old one goes, so the switch
+    // never flashes the backdrop. Done off-thread: this used to block shell
+    // startup (and `>wall`) for the whole 400 ms.
     if !previous.is_empty() {
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = Command::new("kill").args(&previous).status();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = Command::new("kill").args(&previous).status();
+        });
     }
     Ok(())
 }
