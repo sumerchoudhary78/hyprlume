@@ -3742,8 +3742,9 @@ fn empty_state(theme: &CalderaTheme, glyph: &'static str, text: &'static str) ->
         .bg(color(theme.card))
         .text_size(px(theme.typography.caption))
         .text_color(color(theme.ink_faint))
-        .child(icon(theme, glyph, 14.0))
-        .child(text)
+        .child(div().flex_none().child(icon(theme, glyph, 14.0)))
+        // Wraps instead of running past the card edge.
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// Monospace micro caption used for every eyebrow label in the drawer.
