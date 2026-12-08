@@ -56,11 +56,11 @@ impl CommandOutput {
 fn spawn_command(
     program: &str,
     args: &[&str],
-    stdin_text: Option<&str>,
+    stdin_bytes: Option<&[u8]>,
     capture: bool,
 ) -> Result<Child, String> {
     let mut command = Command::new(program);
-    command.args(args).stdin(if stdin_text.is_some() {
+    command.args(args).stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -74,9 +74,9 @@ fn spawn_command(
     let mut child = command
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
-    if let Some(text) = stdin_text {
+    if let Some(bytes) = stdin_bytes {
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(text.as_bytes())
+            pipe.write_all(bytes)
                 .map_err(|error| format!("{program}: {error}"))?;
         }
     }
@@ -111,6 +111,12 @@ fn read_pipe(mut pipe: impl Read) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+fn read_pipe_bytes(mut pipe: impl Read) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let _ = pipe.read_to_end(&mut buffer);
+    buffer
+}
+
 /// Run a command, capturing stdout/stderr, with a hard timeout.
 fn run(
     program: &str,
@@ -118,13 +124,29 @@ fn run(
     stdin_text: Option<&str>,
     timeout: Duration,
 ) -> Result<CommandOutput, String> {
-    let mut child = spawn_command(program, args, stdin_text, true)?;
+    let mut child = spawn_command(program, args, stdin_text.map(str::as_bytes), true)?;
     let status = wait_with_timeout(&mut child, program, timeout)?;
     Ok(CommandOutput {
         success: status.success(),
         stdout: child.stdout.take().map(read_pipe).unwrap_or_default(),
         stderr: child.stderr.take().map(read_pipe).unwrap_or_default(),
     })
+}
+
+/// Like [`run`] but stdout is kept as raw bytes (clipboard images).
+fn run_bytes(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>, String), String> {
+    let mut child = spawn_command(program, args, stdin_bytes, true)?;
+    let status = wait_with_timeout(&mut child, program, timeout)?;
+    Ok((
+        status.success(),
+        child.stdout.take().map(read_pipe_bytes).unwrap_or_default(),
+        child.stderr.take().map(read_pipe).unwrap_or_default(),
+    ))
 }
 
 /// Run a command whose output is irrelevant, with a hard timeout.
@@ -134,7 +156,17 @@ fn run_quiet(
     stdin_text: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut child = spawn_command(program, args, stdin_text, false)?;
+    run_quiet_bytes(program, args, stdin_text.map(str::as_bytes), timeout)
+}
+
+/// [`run_quiet`] with raw stdin bytes (clipboard images).
+fn run_quiet_bytes(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut child = spawn_command(program, args, stdin_bytes, false)?;
     let status = wait_with_timeout(&mut child, program, timeout)?;
     if status.success() {
         Ok(())
@@ -560,6 +592,91 @@ pub fn write_clipboard(text: &str) -> Result<(), String> {
     run_quiet("wl-copy", &[], Some(text), QUICK_TIMEOUT)
 }
 
+/// Largest clipboard PNG kept in history.
+const CLIPBOARD_IMAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Read a PNG from the selection when one is offered (`image/png` in
+/// `wl-paste --list-types`). Bounded; `None` for text selections, other
+/// image types, oversized or unreadable selections.
+pub fn read_clipboard_image() -> Option<Vec<u8>> {
+    let types = run("wl-paste", &["--list-types"], None, QUICK_TIMEOUT).ok()?;
+    if !types.success {
+        return None;
+    }
+    if !types
+        .stdout
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("image/png"))
+    {
+        return None;
+    }
+    let (success, bytes, _stderr) = run_bytes(
+        "wl-paste",
+        &["--type", "image/png", "--no-newline"],
+        None,
+        QUICK_TIMEOUT,
+    )
+    .ok()?;
+    if !success || bytes.is_empty() || bytes.len() > CLIPBOARD_IMAGE_LIMIT {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Copy PNG bytes back to the selection as `image/png`.
+pub fn write_clipboard_image(bytes: &[u8]) -> Result<(), String> {
+    run_quiet_bytes(
+        "wl-copy",
+        &["--type", "image/png"],
+        Some(bytes),
+        QUICK_TIMEOUT,
+    )
+}
+
+/// Copy a stored clipboard PNG file back to the selection.
+pub fn write_clipboard_image_path(path: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    write_clipboard_image(&bytes)
+}
+
+/// `(width, height)` from a PNG's IHDR chunk, validating the signature.
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() < 24 || bytes[0..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let be32 =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let (width, height) = (be32(16), be32(20));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// FNV-1a 64-bit hash for stable cache/commit file names.
+pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Persist the clipboard-history opt-in and retention window.
+pub fn persist_clipboard_history(
+    enabled: bool,
+    retention: hyprlume_services::config::ClipboardRetention,
+) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.services.clipboard_history = enabled;
+    config.preferences.services.clipboard_retention = retention;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid clipboard preferences: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
 // ---------------------------------------------------------------------------
 // Removable drives (lsblk + UDisks2)
 // ---------------------------------------------------------------------------
@@ -831,11 +948,7 @@ pub fn persist_wallpaper_rotation(minutes: u32) -> Result<(), String> {
 /// source path inside `data_dir()/wallpaper-thumbs/`, so regenerated
 /// thumbnails land in the same place and stale ones are overwritten.
 pub fn thumbnail_cache_path(source: &std::path::Path) -> std::path::PathBuf {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in source.to_string_lossy().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let hash = stable_hash(source.to_string_lossy().as_bytes());
     hyprlume_services::config::data_dir()
         .join("wallpaper-thumbs")
         .join(format!("{hash:016x}.png"))
@@ -1166,14 +1279,13 @@ pub fn import_settings() -> Result<std::path::PathBuf, String> {
         Ok(output) => Err(format!("tar import failed: {}", output.diagnostic())),
         Err(error) => Err(error),
     }
-    .map_err(|error| {
+    .inspect_err(|_error| {
         // Restore the previous settings so a failed import never leaves
         // the user without a configuration.
         if had_current && backup.exists() {
             let _ = std::fs::remove_dir_all(&current);
             let _ = std::fs::rename(&backup, &current);
         }
-        error
     })
 }
 
@@ -1472,6 +1584,21 @@ Audio
             stderr: String::new(),
         };
         assert_eq!(ensure_command(&empty, "wpctl"), Err("wpctl failed".into()));
+    }
+
+    #[test]
+    fn png_dimensions_read_ihdr_and_reject_other_bytes() {
+        let mut png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&800_u32.to_be_bytes());
+        png.extend_from_slice(&600_u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((800, 600)));
+        assert_eq!(png_dimensions(b"not a png at all, nope"), None);
+        assert_eq!(png_dimensions(&png[..10]), None);
+        let mut zero = png.clone();
+        zero[16..20].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(png_dimensions(&zero), None, "zero width is not an image");
     }
 
     #[test]

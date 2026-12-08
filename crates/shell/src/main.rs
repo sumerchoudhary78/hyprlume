@@ -7,6 +7,7 @@ mod backends;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod bar_status;
 mod calc;
+mod clipboard_store;
 mod emoji;
 #[cfg(all(feature = "gpui-backend", target_os = "linux"))]
 mod gpu_select;
@@ -267,6 +268,14 @@ async fn main() -> Result<()> {
     shell_state.wallpaper_rotation_minutes = config.preferences.desktop.wallpaper_rotation_minutes;
     shell_state.export_app_theme = config.preferences.desktop.export_app_theme;
     shell_state.input = config.preferences.input.clone();
+    shell_state.clipboard_enabled = config.preferences.services.clipboard_history;
+    shell_state.clipboard_retention = config.preferences.services.clipboard_retention;
+    if !cli.demo && shell_state.prune_clipboard(crate::launch_history::now_secs()) {
+        if let Err(error) = clipboard_store::save(&shell_state.overlays.tools.clipboard) {
+            tracing::warn!("clipboard history prune save: {error}");
+        }
+        shell_state.launcher.clipboard = shell_state.overlays.tools.clipboard.clone();
+    }
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {

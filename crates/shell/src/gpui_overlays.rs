@@ -20,7 +20,7 @@ use gpui::{
     ParentElement, Styled,
 };
 use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
-use hyprlume_services::config::{Accent, Input};
+use hyprlume_services::config::{Accent, ClipboardRetention, Input};
 use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
@@ -1513,7 +1513,7 @@ pub fn render_window_menu(
 pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
-    let clip_items = state.overlays.tools.clipboard_history.clone();
+    let clip_items = state.overlays.tools.clipboard.clone();
     let drives = state.overlays.tools.drives.clone();
     let empty_hint = |glyph: &'static str, text: &'static str| empty_state(theme, glyph, text);
     let clip_empty = clip_items.is_empty();
@@ -1523,10 +1523,56 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let model_rec = model.clone();
 
     let mut clip_list = div().flex().flex_col().gap(px(6.0));
-    for entry in clip_items.into_iter().take(4) {
+    for entry in clip_items.into_iter().take(6) {
         let model_copy = model.clone();
-        let preview = entry.clone();
+        let preview = entry.preview();
+        let is_image = entry.is_image();
         let entry_copy = entry;
+        let body = if is_image {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(32.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(theme.control))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(theme.ink))
+                        .child(icon(theme, icons::IMAGE, 15.0)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(theme.ink))
+                                .child(preview.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child("Click to copy the image back"),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .font_family(theme.typography.mono)
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_dim))
+                .child(preview)
+                .into_any_element()
+        };
         clip_list = clip_list.child(
             caldera_card(theme, false)
                 .px(px(12.0))
@@ -1542,11 +1588,14 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         );
                         return;
                     }
-                    let text = entry_copy.clone();
+                    let entry = entry_copy.clone();
                     spawn_backend(
                         model_copy.clone(),
                         cx,
-                        move || crate::backends::write_clipboard(&text),
+                        move || match &entry.text {
+                            Some(text) => crate::backends::write_clipboard(text),
+                            None => crate::backends::write_clipboard_image(&entry.image_bytes),
+                        },
                         |_model, result| match result {
                             Ok(()) => Some(OsdFeedback::show(
                                 "Clipboard",
@@ -1560,21 +1609,22 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         },
                     );
                 })
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink_dim))
-                        .child(preview),
-                ),
+                .child(body),
         );
     }
 
     if clip_empty {
         clip_list = clip_list.child(empty_hint(
             icons::CLIPBOARD,
-            "Nothing copied yet. Text you copy shows up here.",
+            "Nothing copied yet. Enable history in Settings → Clipboard, then copied text and images show up here.",
         ));
+    } else {
+        clip_list = clip_list.child(
+            div()
+                .text_size(px(theme.typography.micro))
+                .text_color(color(theme.ink_faint))
+                .child("Search everything with >clip in the launcher."),
+        );
     }
 
     let mut drive_list = div().flex().flex_col().gap(px(6.0));
@@ -2530,6 +2580,106 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
         );
     }
 
+    let (clip_enabled, clip_retention) = {
+        let s = &model.read(cx).state;
+        (s.clipboard_enabled, s.clipboard_retention)
+    };
+    let mut clip_row = div().flex().flex_wrap().gap(px(8.0));
+    {
+        let m = model.clone();
+        clip_row = clip_row.child(
+            chip(
+                theme,
+                if clip_enabled {
+                    "History · On"
+                } else {
+                    "History · Off"
+                },
+                clip_enabled,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let (demo, enabled, retention) = m.update(cx, |m, cx| {
+                    m.state.clipboard_enabled = !m.state.clipboard_enabled;
+                    cx.notify();
+                    (
+                        m.state.demo,
+                        m.state.clipboard_enabled,
+                        m.state.clipboard_retention,
+                    )
+                });
+                ShellModel::show_osd(
+                    &m,
+                    OsdFeedback::show(
+                        "Clipboard history",
+                        if enabled { "On" } else { "Off" },
+                        "settings",
+                        None,
+                    ),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        m.clone(),
+                        cx,
+                        move || crate::backends::persist_clipboard_history(enabled, retention),
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => Some(OsdFeedback::show(
+                                "Clipboard failed",
+                                error,
+                                "settings",
+                                None,
+                            )),
+                        },
+                    );
+                }
+            }),
+        );
+    }
+    for retention in ClipboardRetention::ALL {
+        let m = model.clone();
+        clip_row = clip_row.child(
+            chip(theme, retention.label(), clip_retention == retention).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    let (demo, enabled, retention, entries) = m.update(cx, |m, cx| {
+                        m.state.clipboard_retention = retention;
+                        let changed = m.state.prune_clipboard(crate::launch_history::now_secs());
+                        if changed {
+                            m.state.launcher.clipboard = m.state.overlays.tools.clipboard.clone();
+                        }
+                        cx.notify();
+                        (
+                            m.state.demo,
+                            m.state.clipboard_enabled,
+                            m.state.clipboard_retention,
+                            m.state.overlays.tools.clipboard.clone(),
+                        )
+                    });
+                    if !demo {
+                        spawn_backend(
+                            m.clone(),
+                            cx,
+                            move || {
+                                crate::backends::persist_clipboard_history(enabled, retention)?;
+                                crate::clipboard_store::save(&entries)
+                            },
+                            |_model, result| match result {
+                                Ok(()) => None,
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Clipboard failed",
+                                    error,
+                                    "settings",
+                                    None,
+                                )),
+                            },
+                        );
+                    }
+                },
+            ),
+        );
+    }
+
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -2971,6 +3121,34 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                                 .text_color(color(theme.ink_faint))
                                 .child(
                                     "~/Downloads/hyprlume-settings.tar.gz · import backs up current settings first and rejects unsafe archives.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("CLIPBOARD"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(clip_row)
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Opt-in history for copied text and images. Turning it off stops collection; existing entries stay until they age out.",
                                 ),
                         ),
                 ),

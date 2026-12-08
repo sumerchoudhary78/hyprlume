@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use crate::overlays::PowerProfileKind;
+use crate::overlays::{ClipboardEntry, PowerProfileKind};
 use crate::state::ShellState;
 use hyprlume_services::audio::{AudioDevice, MediaPlayer};
 
@@ -19,8 +19,13 @@ use crate::overlays::{RemovableDriveItem, WifiNetworkItem};
 /// How often the worker re-polls the system when nobody asks for a refresh.
 pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Clipboard history is capped at this many most-recent entries.
-const CLIPBOARD_HISTORY_LIMIT: usize = 12;
+/// A clipboard PNG selection, already dimension-checked off-thread.
+#[derive(Debug, Clone, Default)]
+pub struct ClipboardImageData {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// One complete poll of live desktop state, collected off the UI thread.
 #[derive(Debug, Clone, Default)]
@@ -35,6 +40,8 @@ pub struct LiveTelemetrySnapshot {
     pub player: Option<MediaPlayer>,
     pub power_profile: Option<PowerProfileKind>,
     pub clipboard: Option<String>,
+    /// PNG selection, present only when no text selection was found.
+    pub clipboard_image: Option<ClipboardImageData>,
     pub drives: Vec<RemovableDriveItem>,
     /// `(used_mib, total_mib, percent)` from `/proc/meminfo`.
     pub memory: Option<(u64, u64, u8)>,
@@ -124,6 +131,27 @@ async fn run_worker(
 /// so a bare-metal desktop without a battery, backlight or Bluetooth adapter
 /// still produces a usable snapshot instead of an error.
 pub fn collect_snapshot() -> LiveTelemetrySnapshot {
+    // Clipboard history is opt-in (`[preferences.services]`): with it off
+    // the selection is never read at all.
+    let clipboard_enabled = hyprlume_services::config::Config::load(None)
+        .map(|config| config.preferences.services.clipboard_history)
+        .unwrap_or(false);
+    let clipboard = if clipboard_enabled {
+        crate::backends::read_clipboard()
+    } else {
+        None
+    };
+    let clipboard_image = if clipboard_enabled && clipboard.is_none() {
+        crate::backends::read_clipboard_image().and_then(|bytes| {
+            crate::backends::png_dimensions(&bytes).map(|(width, height)| ClipboardImageData {
+                bytes,
+                width,
+                height,
+            })
+        })
+    } else {
+        None
+    };
     LiveTelemetrySnapshot {
         clock_label: Some(crate::live::current_clock_label()),
         battery: crate::live::read_battery_sysfs(),
@@ -134,7 +162,8 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         wifi_radio: crate::live::read_nmcli_radio_wifi(),
         bluetooth: crate::backends::read_bluetooth(),
         power_profile: crate::backends::read_power_profile(),
-        clipboard: crate::backends::read_clipboard(),
+        clipboard,
+        clipboard_image,
         drives: crate::backends::read_removable_drives(),
         memory: crate::live::read_proc_meminfo(),
         uptime_label: crate::live::read_proc_uptime(),
@@ -201,18 +230,41 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
     }
     state.audio.active_player = snapshot.player;
 
+    // Clipboard: record text or image selections, prune by the retention
+    // window, and persist when anything changed (live sessions only; the
+    // writes are small and happen at most once per poll).
+    let now = crate::launch_history::now_secs();
+    let mut clipboard_changed = false;
     if let Some(text) = snapshot.clipboard.filter(|text| !text.is_empty()) {
-        push_clipboard(&mut state.overlays.tools.clipboard_history, text);
+        clipboard_changed |= state
+            .overlays
+            .tools
+            .push_clipboard(ClipboardEntry::text(text, now));
+    }
+    if let Some(image) = snapshot.clipboard_image {
+        let path = crate::clipboard_store::image_cache_path(&image.bytes);
+        clipboard_changed |= state.overlays.tools.push_clipboard(ClipboardEntry::image(
+            image.bytes,
+            path,
+            image.width,
+            image.height,
+            now,
+        ));
+    }
+    clipboard_changed |= state
+        .overlays
+        .tools
+        .prune_clipboard(now, state.clipboard_retention.secs());
+    if clipboard_changed {
+        state.launcher.clipboard = state.overlays.tools.clipboard.clone();
+        if !state.demo {
+            if let Err(error) = crate::clipboard_store::save(&state.overlays.tools.clipboard) {
+                tracing::warn!("clipboard history save: {error}");
+            }
+        }
     }
 
     state.overlays.tools.drives = snapshot.drives;
-}
-
-/// Record one clipboard entry: most-recent-first, deduplicated, bounded.
-fn push_clipboard(history: &mut Vec<String>, text: String) {
-    history.retain(|entry| entry != &text);
-    history.insert(0, text);
-    history.truncate(CLIPBOARD_HISTORY_LIMIT);
 }
 
 #[cfg(test)]
@@ -232,8 +284,19 @@ mod tests {
         );
         // Demo overlays seed sample clipboard entries; these tests assert on
         // what telemetry does, so start from an empty history.
-        state.overlays.tools.clipboard_history.clear();
+        state.overlays.tools.clipboard.clear();
+        state.launcher.clipboard.clear();
         state
+    }
+
+    fn texts(state: &ShellState) -> Vec<String> {
+        state
+            .overlays
+            .tools
+            .clipboard
+            .iter()
+            .map(|entry| entry.text.clone().unwrap_or_default())
+            .collect()
     }
 
     fn populated() -> LiveTelemetrySnapshot {
@@ -277,6 +340,7 @@ mod tests {
             }),
             power_profile: Some(PowerProfileKind::Performance),
             clipboard: Some("hello".into()),
+            clipboard_image: None,
             drives: vec![RemovableDriveItem {
                 id: "/dev/sda1".into(),
                 label: "CALDERA".into(),
@@ -334,7 +398,7 @@ mod tests {
             Some("Spotify")
         );
 
-        assert_eq!(state.overlays.tools.clipboard_history, ["hello"]);
+        assert_eq!(texts(&state), ["hello"]);
         assert_eq!(state.overlays.tools.drives.len(), 1);
 
         assert_eq!(state.system.memory_used_mib, 8000);
@@ -381,7 +445,7 @@ mod tests {
         assert!(state.audio.active_player.is_none());
 
         // Clipboard history is not cleared by a poll without a selection.
-        assert_eq!(state.overlays.tools.clipboard_history, ["hello"]);
+        assert_eq!(texts(&state), ["hello"]);
 
         // System metrics and the calendar also keep their last known values.
         assert_eq!(state.system.memory_percent, 50);
@@ -395,23 +459,24 @@ mod tests {
 
     #[test]
     fn clipboard_history_is_deduplicated_bounded_and_most_recent_first() {
+        use crate::overlays::CLIPBOARD_HISTORY_LIMIT;
         let mut state = shell();
         for text in ["alpha", "beta", "alpha"] {
             apply_snapshot(&mut state, clipboard_snapshot(text));
         }
-        assert_eq!(state.overlays.tools.clipboard_history, ["alpha", "beta"]);
+        assert_eq!(texts(&state), ["alpha", "beta"]);
 
         for index in 0..20 {
             apply_snapshot(&mut state, clipboard_snapshot(&format!("entry {index}")));
         }
-        let history = &state.overlays.tools.clipboard_history;
+        let history = texts(&state);
         assert_eq!(history.len(), CLIPBOARD_HISTORY_LIMIT);
         assert_eq!(history[0], "entry 19");
         assert_eq!(history[CLIPBOARD_HISTORY_LIMIT - 1], "entry 8");
 
         // Re-copying an older entry moves it to the front without duplicating it.
         apply_snapshot(&mut state, clipboard_snapshot("entry 10"));
-        let history = &state.overlays.tools.clipboard_history;
+        let history = texts(&state);
         assert_eq!(history[0], "entry 10");
         assert_eq!(
             history.iter().filter(|entry| *entry == "entry 10").count(),
@@ -421,11 +486,70 @@ mod tests {
 
         // An empty selection is ignored instead of polluting the history.
         apply_snapshot(&mut state, clipboard_snapshot(""));
-        assert_eq!(
-            state.overlays.tools.clipboard_history.len(),
-            CLIPBOARD_HISTORY_LIMIT
+        assert_eq!(texts(&state).len(), CLIPBOARD_HISTORY_LIMIT);
+        assert_eq!(texts(&state)[0], "entry 10");
+    }
+
+    #[test]
+    fn clipboard_images_are_recorded_and_retention_prunes_by_age() {
+        use hyprlume_services::config::ClipboardRetention;
+        let mut state = shell();
+        apply_snapshot(
+            &mut state,
+            LiveTelemetrySnapshot {
+                clipboard_image: Some(ClipboardImageData {
+                    bytes: vec![0x89, 0x50, 1, 2, 3],
+                    width: 800,
+                    height: 600,
+                }),
+                ..Default::default()
+            },
         );
-        assert_eq!(state.overlays.tools.clipboard_history[0], "entry 10");
+        let entry = &state.overlays.tools.clipboard[0];
+        assert!(entry.is_image());
+        assert_eq!((entry.image_width, entry.image_height), (800, 600));
+        assert_eq!(entry.title(), "Image 800×600");
+        // The launcher mirror carries the image entry too.
+        assert_eq!(state.launcher.clipboard.len(), 1);
+
+        // The same image again deduplicates instead of stacking entries.
+        apply_snapshot(
+            &mut state,
+            LiveTelemetrySnapshot {
+                clipboard_image: Some(ClipboardImageData {
+                    bytes: vec![0x89, 0x50, 1, 2, 3],
+                    width: 800,
+                    height: 600,
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(state.overlays.tools.clipboard.len(), 1);
+
+        // Retention: an entry from two hours ago survives 8 h but not 30 min.
+        let now = crate::launch_history::now_secs();
+        state
+            .overlays
+            .tools
+            .push_clipboard(ClipboardEntry::text("old".into(), now - 2 * 60 * 60));
+        apply_snapshot(&mut state, LiveTelemetrySnapshot::default());
+        assert!(texts(&state).contains(&"old".to_owned()), "8 h keeps it");
+        state.clipboard_retention = ClipboardRetention::ThirtyMinutes;
+        apply_snapshot(&mut state, LiveTelemetrySnapshot::default());
+        assert!(
+            !texts(&state).contains(&"old".to_owned()),
+            "30 min prunes it"
+        );
+        state.clipboard_retention = ClipboardRetention::SevenDays;
+        state.overlays.tools.push_clipboard(ClipboardEntry::text(
+            "ancient".into(),
+            now - 2 * 24 * 60 * 60,
+        ));
+        apply_snapshot(&mut state, LiveTelemetrySnapshot::default());
+        assert!(
+            texts(&state).contains(&"ancient".to_owned()),
+            "7 d keeps it"
+        );
     }
 
     #[test]

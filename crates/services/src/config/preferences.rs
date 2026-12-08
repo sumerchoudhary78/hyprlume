@@ -225,7 +225,40 @@ impl Default for Shortcuts {
 #[serde(default, deny_unknown_fields)]
 pub struct Services {
     pub clipboard_history: bool,
+    pub clipboard_retention: ClipboardRetention,
     pub notifications_dnd: bool,
+}
+
+/// How long clipboard history entries are kept before pruning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardRetention {
+    ThirtyMinutes,
+    #[default]
+    EightHours,
+    SevenDays,
+}
+
+impl ClipboardRetention {
+    /// Every choice, in settings-chip order.
+    pub const ALL: [Self; 3] = [Self::ThirtyMinutes, Self::EightHours, Self::SevenDays];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThirtyMinutes => "30 min",
+            Self::EightHours => "8 hours",
+            Self::SevenDays => "7 days",
+        }
+    }
+
+    /// Retention window in seconds.
+    pub const fn secs(self) -> u64 {
+        match self {
+            Self::ThirtyMinutes => 30 * 60,
+            Self::EightHours => 8 * 60 * 60,
+            Self::SevenDays => 7 * 24 * 60 * 60,
+        }
+    }
 }
 impl Preferences {
     pub fn validate(&self) -> Result<()> {

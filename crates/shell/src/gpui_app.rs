@@ -2324,6 +2324,26 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     );
                 }
                 LauncherItem::Command {
+                    command: LauncherCommand::CopyClipboard(entry),
+                    ..
+                } => {
+                    let shown = entry.title();
+                    gpui_overlays::spawn_backend(
+                        model.clone(),
+                        cx,
+                        move || match &entry.text {
+                            Some(text) => crate::backends::write_clipboard(text),
+                            None => crate::backends::write_clipboard_image(&entry.image_bytes),
+                        },
+                        move |_, result| {
+                            Some(match result {
+                                Ok(()) => OsdFeedback::show("Copied", shown, "clip", None),
+                                Err(error) => OsdFeedback::show("Copy failed", error, "clip", None),
+                            })
+                        },
+                    );
+                }
+                LauncherItem::Command {
                     command: LauncherCommand::SetWallpaper(path),
                     ..
                 } => set_wallpaper(model, path.display().to_string(), true, cx),
