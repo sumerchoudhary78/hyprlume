@@ -68,6 +68,10 @@ pub enum LauncherCommand {
     /// Open the Power sheet with this action awaiting confirmation.
     Power(crate::overlays::PendingPowerAction),
     OpenSettings,
+    /// Run a shell command detached via `sh -c`.
+    RunShell(String),
+    /// Run a shell command inside a terminal via `sh -c`.
+    RunShellInTerminal(String),
 }
 
 impl LauncherItem {
@@ -196,6 +200,28 @@ fn emoji_results(rest: &str, recent: &[String]) -> Vec<LauncherItem> {
             shortcode: format!(":{}", hit.shortcode()),
         })
         .collect()
+}
+
+/// Results for a query that starts with `!`: run the text as a shell command.
+fn run_results(rest: &str) -> Vec<LauncherItem> {
+    let command = rest.trim();
+    if command.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        LauncherItem::Command {
+            title: format!("Run: {command}"),
+            subtitle: "Shell command  ·  Enter runs detached".to_owned(),
+            glyph: hyprlume_ui::icons::TERMINAL,
+            command: LauncherCommand::RunShell(command.to_owned()),
+        },
+        LauncherItem::Command {
+            title: format!("Run in terminal: {command}"),
+            subtitle: "Shell command  ·  Enter opens a terminal".to_owned(),
+            glyph: hyprlume_ui::icons::TERMINAL,
+            command: LauncherCommand::RunShellInTerminal(command.to_owned()),
+        },
+    ]
 }
 
 /// Results for a query that starts with `>`.
@@ -355,6 +381,9 @@ impl LauncherState {
                 }
                 if let Some(rest) = self.query.strip_prefix('>') {
                     return command_results(rest);
+                }
+                if let Some(rest) = self.query.strip_prefix('!') {
+                    return run_results(rest);
                 }
                 let calc = crate::calc::looks_like_math(&self.query)
                     .then(|| calc_item(&self.query))
@@ -1156,6 +1185,24 @@ mod launcher_command_tests {
                 command: LauncherCommand::Power(crate::overlays::PendingPowerAction::Reboot),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn bang_query_offers_detached_and_terminal_run_rows() {
+        let comp = CompState::default();
+        assert!(launcher("!").results(&comp).is_empty());
+        assert!(launcher("!  ").results(&comp).is_empty());
+        let rows = launcher("!echo hi && ls").results(&comp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title(), "Run: echo hi && ls");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command { command: LauncherCommand::RunShell(cmd), .. } if cmd == "echo hi && ls"
+        ));
+        assert!(matches!(
+            &rows[1],
+            LauncherItem::Command { command: LauncherCommand::RunShellInTerminal(cmd), .. } if cmd == "echo hi && ls"
         ));
     }
 

@@ -1981,7 +1981,8 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                 .justify_center()
                 .text_color(color(theme.ink_faint))
                 .child(if state.launcher.query.is_empty() {
-                    "Type to search · : emoji · ? keybindings · > commands".to_owned()
+                    "Type to search · : emoji · ? keybindings · > commands · ! run a command"
+                        .to_owned()
                 } else {
                     format!("No results for “{}”", state.launcher.query)
                 }),
@@ -2104,7 +2105,7 @@ fn render_launcher(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
                         .child(hint("Tab", "Apps / Windows"))
                         .child(hint("↵", "Open")),
                 )
-                .child(div().child(": emoji · ? keys · > commands"))
+                .child(div().child(": emoji · ? keys · > commands · ! run"))
                 .child(hint("Esc", "Close")),
         )
 }
@@ -2266,6 +2267,33 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                             })
                         },
                     );
+                }
+                LauncherItem::Command {
+                    command: LauncherCommand::RunShell(command),
+                    ..
+                } => {
+                    let mut cmd = std::process::Command::new("sh");
+                    cmd.arg("-c").arg(&command);
+                    if let Err(error) = hyprlume_services::process::spawn_reaped(&mut cmd) {
+                        tracing::warn!(%error, %command, "could not run shell command");
+                    }
+                }
+                LauncherItem::Command {
+                    command: LauncherCommand::RunShellInTerminal(command),
+                    ..
+                } => {
+                    let terminal = std::env::var("TERMINAL").ok();
+                    let argv = hyprlume_services::desktop::terminal_argv(
+                        terminal.as_deref(),
+                        &["sh".to_owned(), "-c".to_owned(), command.clone()],
+                    );
+                    if let Some((program, args)) = argv.split_first() {
+                        let mut cmd = std::process::Command::new(program);
+                        cmd.args(args);
+                        if let Err(error) = hyprlume_services::process::spawn_reaped(&mut cmd) {
+                            tracing::warn!(%error, %command, "could not run shell command in terminal");
+                        }
+                    }
                 }
                 LauncherItem::Command {
                     command: LauncherCommand::SetWallpaper(path),
