@@ -3,7 +3,9 @@ pub use desktop::{AppColor, DesktopPreferences, QtStyle};
 mod input;
 mod preferences;
 pub use input::Input;
-pub use preferences::{Accent, Appearance, Bar, BarModule, Idle, Preferences, Services, Shortcuts};
+pub use preferences::{
+    validate_quick_keys, Accent, Appearance, Bar, BarModule, Idle, Preferences, Services, Shortcuts,
+};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};

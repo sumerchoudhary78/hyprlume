@@ -1,5 +1,6 @@
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -11,6 +12,9 @@ pub struct Preferences {
     pub input: super::Input,
     pub desktop: super::DesktopPreferences,
     pub bar: Bar,
+    /// Quick Keys (#12): launcher alias -> shell command or URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quick_keys: BTreeMap<String, String>,
 }
 
 /// A piece of the top bar.
@@ -227,8 +231,55 @@ pub struct Services {
     pub clipboard_history: bool,
     pub notifications_dnd: bool,
 }
+/// Aliases that would shadow built-in launcher commands.
+pub const RESERVED_QUICK_KEYS: [&str; 9] = [
+    "calc", "wall", "keys", "settings", "lock", "suspend", "reboot", "shutdown", "pick",
+];
+
+/// Validate `[preferences.quick_keys]`: short lowercase aliases mapping to a
+/// shell command or an `http(s)://` URL.
+pub fn validate_quick_keys(keys: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(keys.len() <= 64, "Quick Keys are limited to 64 entries");
+    for (alias, target) in keys {
+        if alias.is_empty()
+            || alias.len() > 32
+            || !alias
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            || !alias
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            bail!("quick key alias `{alias}` must be 1-32 lowercase letters, digits, '-' or '_'");
+        }
+        ensure!(
+            !RESERVED_QUICK_KEYS.contains(&alias.as_str()),
+            "quick key alias `{alias}` is reserved by a built-in launcher command"
+        );
+        let target = target.trim();
+        ensure!(
+            !target.is_empty()
+                && target.len() <= 512
+                && !target.chars().any(|c| c == '\0' || c.is_control()),
+            "quick key `{alias}` needs a command or URL of at most 512 characters"
+        );
+        if let Some(rest) = target
+            .strip_prefix("https://")
+            .or_else(|| target.strip_prefix("http://"))
+        {
+            ensure!(
+                !rest.is_empty() && !target.contains(char::is_whitespace),
+                "quick key `{alias}` URL must not contain whitespace"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Preferences {
     pub fn validate(&self) -> Result<()> {
+        validate_quick_keys(&self.quick_keys)?;
         self.idle.validate()?;
         self.input.validate()?;
         self.desktop.validate()?;
@@ -318,6 +369,41 @@ mod bar_tests {
             right: Vec::new(),
         };
         assert!(bar.validate().is_err());
+    }
+
+    #[test]
+    fn quick_keys_parse_validate_and_roundtrip() {
+        use super::validate_quick_keys;
+        use std::collections::BTreeMap;
+        let prefs: Preferences = toml::from_str(
+            "[quick_keys]\ngh = \"https://github.com\"\nss = \"grim -g 'slurp' ~/shot.png\"\n",
+        )
+        .expect("quick keys prefs");
+        assert_eq!(prefs.quick_keys["gh"], "https://github.com");
+        assert!(prefs.validate().is_ok());
+
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(validate_quick_keys(&map(&[("gh", "https://github.com")])).is_ok());
+        assert!(validate_quick_keys(&map(&[("ss", "grim ~/shot.png")])).is_ok());
+        assert!(validate_quick_keys(&map(&[("", "echo hi")])).is_err());
+        assert!(validate_quick_keys(&map(&[("GH", "https://github.com")])).is_err());
+        assert!(validate_quick_keys(&map(&[("g h", "echo hi")])).is_err());
+        assert!(validate_quick_keys(&map(&[("gh", "  ")])).is_err());
+        assert!(validate_quick_keys(&map(&[("gh", "https://")])).is_err());
+        assert!(validate_quick_keys(&map(&[("gh", "https://a b")])).is_err());
+        assert!(validate_quick_keys(&map(&[("calc", "echo hi")])).is_err());
+        assert!(validate_quick_keys(&map(&[("_gh", "echo hi")])).is_err());
+        assert!(validate_quick_keys(&map(&[(&"a".repeat(33), "echo hi")])).is_err());
+        assert!(validate_quick_keys(&BTreeMap::new()).is_ok());
+        // Serialize round-trip keeps aliases and omits nothing when present.
+        let text = toml::to_string(&prefs).unwrap();
+        let back: Preferences = toml::from_str(&text).unwrap();
+        assert_eq!(back.quick_keys, prefs.quick_keys);
     }
 
     #[test]

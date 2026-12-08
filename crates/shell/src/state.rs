@@ -267,6 +267,59 @@ fn file_results(state: &LauncherState, rest: &str) -> Vec<LauncherItem> {
         .collect()
 }
 
+/// One Quick Keys row for `alias -> target` plus any typed `args`.
+/// URLs open in the browser; anything else runs via `sh -c`.
+fn quick_key_item(alias: &str, target: &str, args: &str) -> LauncherItem {
+    let args = args.trim();
+    let target = target.trim();
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let url = if args.is_empty() {
+            target.to_owned()
+        } else {
+            format!("{target}/{}", url_encode(args))
+        };
+        LauncherItem::Command {
+            title: format!("{alias}: {target}"),
+            subtitle: "Quick Key  ·  Enter opens in your browser".to_owned(),
+            glyph: hyprlume_ui::icons::SEARCH,
+            command: LauncherCommand::OpenUrl(url),
+        }
+    } else {
+        let command = if args.is_empty() {
+            target.to_owned()
+        } else {
+            format!("{target} {args}")
+        };
+        LauncherItem::Command {
+            title: format!("{alias}: {target}"),
+            subtitle: "Quick Key  ·  Enter runs the command".to_owned(),
+            glyph: hyprlume_ui::icons::TERMINAL,
+            command: LauncherCommand::RunShell(command),
+        }
+    }
+}
+
+/// Bare-query Quick Key match: the query is the alias alone, or the alias
+/// plus whitespace-separated arguments.
+fn quick_key_bare_match<'a>(
+    query: &'a str,
+    keys: &'a std::collections::BTreeMap<String, String>,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let q = query.trim();
+    for (alias, target) in keys {
+        if q == alias {
+            return Some((alias, target, ""));
+        }
+        if let Some(args) = q
+            .strip_prefix(alias.as_str())
+            .filter(|a| a.starts_with(char::is_whitespace))
+        {
+            return Some((alias, target, args.trim()));
+        }
+    }
+    None
+}
+
 /// Results for a query that starts with `!`: run the text as a shell command.
 fn run_results(rest: &str) -> Vec<LauncherItem> {
     let command = rest.trim();
@@ -408,10 +461,17 @@ fn settings_sheet_results(query: &str) -> Vec<LauncherItem> {
 }
 
 /// Results for a query that starts with `>`.
-fn command_results(rest: &str) -> Vec<LauncherItem> {
+fn command_results(
+    rest: &str,
+    quick_keys: &std::collections::BTreeMap<String, String>,
+) -> Vec<LauncherItem> {
     let rest = rest.trim_start();
     let (head, arg) = rest.split_once(' ').unwrap_or((rest, ""));
     let head = head.to_ascii_lowercase();
+    // Exact Quick Key (`>gh`, `>ss args`) wins over built-ins.
+    if let Some(target) = quick_keys.get(&head) {
+        return vec![quick_key_item(&head, target, arg)];
+    }
     match head.as_str() {
         "calc" if !arg.trim().is_empty() => calc_item(arg).into_iter().collect(),
         "wall" => {
@@ -439,18 +499,27 @@ fn command_results(rest: &str) -> Vec<LauncherItem> {
                 })
                 .collect()
         }
-        _ => builtin_commands()
-            .into_iter()
-            .filter(|(keyword, ..)| keyword.starts_with(&head))
-            .map(
-                |(keyword, title, subtitle, glyph, command)| LauncherItem::Command {
-                    title: title.to_owned(),
-                    subtitle: format!(">{keyword}  ·  {subtitle}"),
-                    glyph,
-                    command,
-                },
-            )
-            .collect(),
+        _ => {
+            let mut rows: Vec<LauncherItem> = builtin_commands()
+                .into_iter()
+                .filter(|(keyword, ..)| keyword.starts_with(&head))
+                .map(
+                    |(keyword, title, subtitle, glyph, command)| LauncherItem::Command {
+                        title: title.to_owned(),
+                        subtitle: format!(">{keyword}  ·  {subtitle}"),
+                        glyph,
+                        command,
+                    },
+                )
+                .collect();
+            // Quick Keys whose alias starts with the typed head (`>g` -> gh).
+            for (alias, target) in quick_keys {
+                if alias.starts_with(&head) {
+                    rows.push(quick_key_item(alias, target, ""));
+                }
+            }
+            rows
+        }
     }
 }
 
@@ -476,6 +545,8 @@ pub struct LauncherState {
     pub file_hits_for: String,
     /// The full `/…` query an async file search was last started for.
     pub file_search_for: String,
+    /// Quick Keys aliases (#12): alias -> shell command or URL.
+    pub quick_keys: std::collections::BTreeMap<String, String>,
 }
 
 impl LauncherState {
@@ -496,7 +567,16 @@ impl LauncherState {
             file_hits: Vec::new(),
             file_hits_for: String::new(),
             file_search_for: String::new(),
+            quick_keys: Default::default(),
         }
+    }
+
+    pub fn with_quick_keys(
+        mut self,
+        quick_keys: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.quick_keys = quick_keys;
+        self
     }
 
     pub fn with_recent_files(mut self, recent_files: Vec<std::path::PathBuf>) -> Self {
@@ -580,7 +660,7 @@ impl LauncherState {
                     return emoji_results(rest, self.emoji_history.recent());
                 }
                 if let Some(rest) = self.query.strip_prefix('>') {
-                    return command_results(rest);
+                    return command_results(rest, &self.quick_keys);
                 }
                 if let Some(rest) = self.query.strip_prefix('!') {
                     return run_results(rest);
@@ -704,6 +784,13 @@ impl LauncherState {
                         break;
                     }
                     all.push(item);
+                }
+                // A bare Quick Key (#12) leads the list when the query is the
+                // alias (plus optional arguments).
+                if let Some((alias, target, args)) =
+                    quick_key_bare_match(&self.query, &self.quick_keys)
+                {
+                    all.insert(0, quick_key_item(alias, target, args));
                 }
                 // Web fallback: a non-empty query with no app/calc match can
                 // still search the web in the default browser.
@@ -1418,6 +1505,53 @@ mod launcher_command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn quick_keys_match_bare_and_greater_queries() {
+        let comp = CompState::default();
+        let mut l = launcher("gh");
+        l.quick_keys = [
+            ("gh".to_owned(), "https://github.com".to_owned()),
+            ("ss".to_owned(), "grim ~/shot.png".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        // Bare alias -> browser.
+        let rows = l.results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command { command: LauncherCommand::OpenUrl(url), .. }) if url == "https://github.com"
+        ));
+        // Bare alias with args appends an encoded path segment.
+        l.set_query("gh rust-lang");
+        let rows = l.results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command { command: LauncherCommand::OpenUrl(url), .. }) if url == "https://github.com/rust-lang"
+        ));
+        // Shell alias, bare and via `>`.
+        l.set_query("ss");
+        let rows = l.results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command { command: LauncherCommand::RunShell(cmd), .. }) if cmd == "grim ~/shot.png"
+        ));
+        l.set_query(">ss");
+        let rows = l.results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command { command: LauncherCommand::RunShell(cmd), .. }) if cmd == "grim ~/shot.png"
+        ));
+        // `>` prefix listing surfaces the alias after built-ins.
+        l.set_query(">g");
+        let rows = l.results(&comp);
+        assert!(rows.iter().any(|r| r.title().starts_with("gh:")));
+        // A merely similar word is not the alias.
+        l.set_query("ghosts");
+        let rows = l.results(&comp);
+        assert!(!rows.iter().any(|r| r.title().starts_with("gh:")));
     }
 
     #[test]
