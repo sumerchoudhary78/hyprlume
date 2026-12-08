@@ -104,6 +104,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
         ActiveSheet::Tray => gpui::size(px(424.0), px(258.0)),
         ActiveSheet::Settings => gpui::size(px(480.0), px(520.0)),
         ActiveSheet::Wallpaper => gpui::size(px(524.0), px(600.0)),
+        ActiveSheet::Setup => gpui::size(px(500.0), px(560.0)),
         ActiveSheet::WindowMenu => gpui::size(px(gpui_overlays::WINDOW_MENU_WIDTH), px(420.0)),
     }
 }
@@ -163,7 +164,10 @@ impl ShellModel {
 
         // Wallpaper picker: scan the configured folders and decode previews
         // off the UI thread, once, the first time the sheet opens.
-        if target_sheet == Some(ActiveSheet::Wallpaper) {
+        if matches!(
+            target_sheet,
+            Some(ActiveSheet::Wallpaper) | Some(ActiveSheet::Setup)
+        ) {
             let needs_load = entity.read(cx).wallpaper_candidates.is_empty()
                 && !entity.read(cx).wallpaper_loading;
             if needs_load {
@@ -1746,6 +1750,7 @@ impl Render for SheetHostView {
             ActiveSheet::Tray => gpui_overlays::render_tray(&self.model, cx),
             ActiveSheet::Settings => gpui_overlays::render_settings(&self.model, cx),
             ActiveSheet::Wallpaper => gpui_overlays::render_wallpaper(&self.model, cx),
+            ActiveSheet::Setup => gpui_overlays::render_setup(&self.model, cx),
             ActiveSheet::WindowMenu => gpui_overlays::render_window_menu(&self.model, cx),
         };
 

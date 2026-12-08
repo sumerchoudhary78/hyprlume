@@ -617,6 +617,9 @@ pub struct ShellState {
     /// Whether the palette is exported to GTK/foot/kitty theme files,
     /// mirrored from `[preferences.desktop] export_app_theme`.
     pub export_app_theme: bool,
+    /// Keyboard/pointer preferences mirrored from `[preferences.input]`
+    /// (setup sheet and gesture settings edit these).
+    pub input: hyprlume_services::config::Input,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -850,6 +853,7 @@ impl ShellState {
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
             wallpaper_rotation_minutes: 0,
             export_app_theme: false,
+            input: hyprlume_services::config::Input::default(),
         }
     }
 

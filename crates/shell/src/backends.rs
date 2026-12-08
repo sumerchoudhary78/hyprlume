@@ -1009,6 +1009,18 @@ pub fn persist_app_theme_export(enabled: bool) -> Result<(), String> {
         .map_err(|error| format!("Save config: {error}"))
 }
 
+/// Persist the keyboard/pointer preferences (`[preferences.input]`).
+pub fn persist_input(input: hyprlume_services::config::Input) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.input = input;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid input preferences: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
 /// Persist the top bar's module layout.
 pub fn persist_bar(bar: hyprlume_services::config::Bar) -> Result<(), String> {
     let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;

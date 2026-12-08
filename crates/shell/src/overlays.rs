@@ -78,6 +78,8 @@ pub enum ActiveSheet {
     Settings,
     /// Wallpaper picker: thumbnail grid over the configured folders.
     Wallpaper,
+    /// First-login setup, shown once when no config file existed at startup.
+    Setup,
     /// Focused-window actions menu, anchored under the bar's app-name pill.
     WindowMenu,
 }

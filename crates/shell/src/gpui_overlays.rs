@@ -2025,6 +2025,273 @@ pub fn render_wallpaper(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVi
         )
 }
 
+/// First-login setup: wallpaper, accent, touchpad natural scroll and a
+/// keyboard-layout hint. Every choice persists immediately; Finish writes
+/// the config once more so the sheet never appears again.
+pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+    let (current_wallpaper, candidates, loading) = {
+        let m = model.read(cx);
+        (
+            m.wallpaper.clone(),
+            m.wallpaper_candidates.clone(),
+            m.wallpaper_loading,
+        )
+    };
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let accent = theme.accent_kind;
+    let natural_scroll = state.input.touchpad_natural_scroll;
+    let layouts = state.input.layouts.clone();
+
+    let mut walls = div().flex().flex_wrap().gap(px(8.0));
+    for candidate in candidates.iter().take(6) {
+        let model_w = model.clone();
+        let path_string = candidate.to_string_lossy().into_owned();
+        let label = candidate
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        walls = walls.child(
+            chip(
+                theme,
+                label,
+                current_wallpaper == candidate.to_string_lossy(),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if model_w.read(cx).state.demo {
+                    model_w.update(cx, |m, cx| {
+                        m.wallpaper = path_string.clone();
+                        m.state.refresh_theme();
+                        cx.notify();
+                    });
+                    return;
+                }
+                crate::gpui_app::set_wallpaper(&model_w, path_string.clone(), true, cx);
+            }),
+        );
+    }
+    if candidates.is_empty() {
+        walls = walls.child(
+            div()
+                .text_size(px(theme.typography.micro))
+                .text_color(color(theme.ink_faint))
+                .child(if loading {
+                    "Loading wallpapers…"
+                } else {
+                    "Using the shipped Caldera wallpaper."
+                }),
+        );
+    }
+    let model_more = model.clone();
+    walls = walls.child(chip(theme, "More wallpapers…", false).on_mouse_down(
+        MouseButton::Left,
+        move |_, _, cx| {
+            model_more.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Wallpaper);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(&model_more, cx);
+        },
+    ));
+
+    let mut accents = div().flex().gap(px(8.0));
+    for (kind, label) in [
+        (Accent::Dynamic, "Wallpaper"),
+        (Accent::Blue, "Blue"),
+        (Accent::Cyan, "Cyan"),
+        (Accent::Violet, "Violet"),
+        (Accent::Mint, "Mint"),
+    ] {
+        let model_a = model.clone();
+        accents = accents.child(chip(theme, label, accent == kind).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, accent, reduced, high_contrast, scale) = model_a.update(cx, |m, cx| {
+                    m.state.set_accent(kind);
+                    cx.notify();
+                    (
+                        m.state.demo,
+                        m.state.theme.accent_kind,
+                        m.state.theme.reduced_effects,
+                        m.state.theme.high_contrast,
+                        m.state.theme.scale,
+                    )
+                });
+                if !demo {
+                    persist_appearance(model_a.clone(), accent, reduced, high_contrast, scale, cx);
+                }
+            },
+        ));
+    }
+
+    let model_pad = model.clone();
+    let model_finish = model.clone();
+    let section = |title: &'static str| {
+        div()
+            .font_family(theme.typography.mono)
+            .text_size(px(theme.typography.micro))
+            .text_color(color(theme.ink_faint))
+            .child(title)
+    };
+
+    glass_surface(theme)
+        .w(px(SHEET_WIDTH))
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(sheet_header(
+            model,
+            cx,
+            "Welcome to Hyprlume",
+            "FIRST LOGIN SETUP".into(),
+            true,
+        ))
+        .child(div().flex().flex_col().gap(px(8.0)).child(section("WALLPAPER")).child(walls))
+        .child(div().flex().flex_col().gap(px(8.0)).child(section("ACCENT")).child(accents))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section("TOUCHPAD"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if natural_scroll {
+                                    "Natural scroll · On"
+                                } else {
+                                    "Natural scroll · Off"
+                                },
+                                natural_scroll,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let (demo, input) = model_pad.update(cx, |m, cx| {
+                                    m.state.input.touchpad_natural_scroll =
+                                        !m.state.input.touchpad_natural_scroll;
+                                    cx.notify();
+                                    (m.state.demo, m.state.input.clone())
+                                });
+                                ShellModel::show_osd(
+                                    &model_pad,
+                                    OsdFeedback::show(
+                                        "Touchpad",
+                                        if input.touchpad_natural_scroll {
+                                            "Natural scroll on"
+                                        } else {
+                                            "Natural scroll off"
+                                        },
+                                        "settings",
+                                        None,
+                                    ),
+                                    cx,
+                                );
+                                if !demo {
+                                    spawn_backend(
+                                        model_pad.clone(),
+                                        cx,
+                                        move || crate::backends::persist_input(input),
+                                        |_model, result| match result {
+                                            Ok(()) => None,
+                                            Err(error) => Some(OsdFeedback::show(
+                                                "Touchpad failed",
+                                                error,
+                                                "settings",
+                                                None,
+                                            )),
+                                        },
+                                    );
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Saved in Hyprlume settings; your compositor's input section still applies and Hyprlume never edits it.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(section("KEYBOARD"))
+                .child(
+                    div()
+                        .text_size(px(theme.typography.body))
+                        .child(format!("Keyboard layout: {layouts}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(
+                            "Layouts come from your compositor config; switch them from the bar.",
+                        ),
+                ),
+        )
+        .child(
+            caldera_button(theme, "Finish setup", true).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    let (demo, accent, reduced, high_contrast, scale, input) =
+                        model_finish.update(cx, |m, cx| {
+                            let values = (
+                                m.state.demo,
+                                m.state.theme.accent_kind,
+                                m.state.theme.reduced_effects,
+                                m.state.theme.high_contrast,
+                                m.state.theme.scale,
+                                m.state.input.clone(),
+                            );
+                            m.state.close_all_sheets();
+                            cx.notify();
+                            values
+                        });
+                    ShellModel::sync_sheet_window(&model_finish, cx);
+                    ShellModel::show_osd(
+                        &model_finish,
+                        OsdFeedback::show("Welcome", "Hyprlume is set up", "settings", None),
+                        cx,
+                    );
+                    if !demo {
+                        spawn_backend(
+                            model_finish.clone(),
+                            cx,
+                            move || {
+                                crate::backends::persist_appearance(
+                                    accent,
+                                    reduced,
+                                    high_contrast,
+                                    scale,
+                                )?;
+                                crate::backends::persist_input(input)
+                            },
+                            |_model, result| match result {
+                                Ok(()) => None,
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Setup failed",
+                                    error,
+                                    "settings",
+                                    None,
+                                )),
+                            },
+                        );
+                    }
+                },
+            ),
+        )
+}
+
 /// Settings overlay (Caldera Prism accent, Liquid Glass / Reduced Effects, High Contrast, UI Scale).
 pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;

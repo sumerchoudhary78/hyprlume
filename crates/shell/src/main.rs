@@ -116,6 +116,12 @@ pub(crate) fn active_sheet_for(target: ipc::SheetTarget) -> overlays::ActiveShee
     }
 }
 
+/// First-login setup opens only when no config file existed at startup and
+/// the user did not ask for a specific sheet on the command line.
+fn first_run_setup_needed(config_missing: bool, explicit_sheet: bool) -> bool {
+    config_missing && !explicit_sheet
+}
+
 fn parse_sheet_arg(flag: &str, value: &str) -> anyhow::Result<ipc::SheetTarget> {
     ipc::SheetTarget::parse(value).ok_or_else(|| {
         anyhow::anyhow!(
@@ -194,6 +200,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    // First login: no config file yet (live sessions only; demo/preview
+    // never write one, so they must not trigger the setup sheet either).
+    let first_run = !cli.demo && !cli.preview && !hyprlume_services::config::config_path().exists();
+
     let config = match Config::load(None) {
         Ok(config) => config,
         Err(error) => {
@@ -256,6 +266,7 @@ async fn main() -> Result<()> {
     shell_state.bar = config.preferences.bar.clone();
     shell_state.wallpaper_rotation_minutes = config.preferences.desktop.wallpaper_rotation_minutes;
     shell_state.export_app_theme = config.preferences.desktop.export_app_theme;
+    shell_state.input = config.preferences.input.clone();
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {
@@ -288,6 +299,9 @@ async fn main() -> Result<()> {
             "wallpaper" | "wallpapers" => shell_state.open_sheet(ActiveSheet::Wallpaper),
             _ => {}
         }
+    }
+    if first_run_setup_needed(first_run, startup_command.is_some() || cli.open.is_some()) {
+        shell_state.open_sheet(overlays::ActiveSheet::Setup);
     }
 
     if cli.check {
@@ -352,6 +366,20 @@ mod tests {
     }
 
     #[test]
+    fn first_run_setup_opens_only_without_config_or_explicit_sheet() {
+        assert!(first_run_setup_needed(true, false));
+        assert!(
+            !first_run_setup_needed(true, true),
+            "--open wins over setup"
+        );
+        assert!(
+            !first_run_setup_needed(false, false),
+            "existing config: never"
+        );
+        assert!(!first_run_setup_needed(false, true));
+    }
+
+    #[test]
     fn every_sheet_target_maps_onto_the_in_process_router() {
         for name in [
             "quick-settings",
@@ -383,6 +411,7 @@ mod tests {
                 overlays::ActiveSheet::Tray => "tray",
                 overlays::ActiveSheet::Settings => "settings",
                 overlays::ActiveSheet::Wallpaper => "wallpaper",
+                overlays::ActiveSheet::Setup => "setup",
                 overlays::ActiveSheet::WindowMenu => "window-menu",
             };
             let expected = if name == "windows" { "launcher" } else { name };
