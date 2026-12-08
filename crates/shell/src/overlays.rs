@@ -81,6 +81,10 @@ pub enum ActiveSheet {
     Tools,
     Tray,
     Settings,
+    /// Wallpaper picker: thumbnail grid over the configured folders.
+    Wallpaper,
+    /// First-login setup, shown once when no config file existed at startup.
+    Setup,
     /// Focused-window actions menu, anchored under the bar's app-name pill.
     WindowMenu,
 }
@@ -731,9 +735,112 @@ pub struct RemovableDriveItem {
     pub mounted: bool,
 }
 
+/// Most clipboard entries (text + images together) kept at once.
+pub const CLIPBOARD_HISTORY_LIMIT: usize = 12;
+
+/// One clipboard-history entry: either text or a PNG image (bytes held in
+/// memory; the store also writes them under the data dir when persisted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub text: Option<String>,
+    /// PNG bytes for image entries; empty for text.
+    pub image_bytes: Vec<u8>,
+    /// Cache path the store writes `image_bytes` to (deterministic per
+    /// content); empty for text entries.
+    pub image_path: Option<std::path::PathBuf>,
+    pub image_width: u32,
+    pub image_height: u32,
+    /// Capture time, Unix seconds (drives retention pruning).
+    pub captured_at: u64,
+}
+
+impl ClipboardEntry {
+    pub fn text(text: String, captured_at: u64) -> Self {
+        Self {
+            text: Some(text),
+            image_bytes: Vec::new(),
+            image_path: None,
+            image_width: 0,
+            image_height: 0,
+            captured_at,
+        }
+    }
+
+    pub fn image(
+        bytes: Vec<u8>,
+        path: std::path::PathBuf,
+        width: u32,
+        height: u32,
+        captured_at: u64,
+    ) -> Self {
+        Self {
+            text: None,
+            image_bytes: bytes,
+            image_path: Some(path),
+            image_width: width,
+            image_height: height,
+            captured_at,
+        }
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.text.is_none()
+    }
+
+    /// One-line preview for lists: first text line, or image dimensions.
+    pub fn preview(&self) -> String {
+        match &self.text {
+            Some(text) => text.lines().next().unwrap_or("").chars().take(80).collect(),
+            None => format!("Image · {}×{}", self.image_width, self.image_height),
+        }
+    }
+
+    /// Title for launcher rows: a shortened first line, or `Image 800×600`.
+    pub fn title(&self) -> String {
+        match &self.text {
+            Some(text) => {
+                let first = text.lines().next().unwrap_or("").trim();
+                let shortened: String = first.chars().take(60).collect();
+                if first.chars().count() > 60 {
+                    format!("{shortened}…")
+                } else {
+                    shortened
+                }
+            }
+            None => format!("Image {}×{}", self.image_width, self.image_height),
+        }
+    }
+
+    /// Case-insensitive search match (`>clip`): text contents, the word
+    /// "image", or the dimensions string.
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        match &self.text {
+            Some(text) => text.to_ascii_lowercase().contains(&query),
+            None => {
+                "image".contains(&query)
+                    || format!("{}x{}", self.image_width, self.image_height).contains(&query)
+                    || format!("{}×{}", self.image_width, self.image_height).contains(&query)
+            }
+        }
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
+        match (&self.text, &other.text) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => !self.image_bytes.is_empty() && self.image_bytes == other.image_bytes,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolsOverlayState {
-    pub clipboard_history: Vec<String>,
+    /// Most-recent-first clipboard history (text and images).
+    pub clipboard: Vec<ClipboardEntry>,
     pub drives: Vec<RemovableDriveItem>,
     /// `grim` + `slurp` + `tesseract` + `wl-copy` all present: the
     /// "Text from screenshot" (OCR) action only shows then.
@@ -758,16 +865,20 @@ pub struct ToolsOverlayState {
 
 impl ToolsOverlayState {
     pub fn sample() -> Self {
+        let now = crate::launch_history::now_secs();
         Self {
             ocr_available: true,
             recording_available: true,
             ffmpeg_available: true,
             editor_available: true,
             annotate_after_capture: true,
-            clipboard_history: vec![
-                "cargo build --release -p hyprlume-shell --features gpui-backend".into(),
-                "hyprlume-shell --demo --open quick-settings".into(),
-                "systemctl --user status hyprlume-shell.service".into(),
+            clipboard: vec![
+                ClipboardEntry::text(
+                    "cargo build --release -p hyprlume-shell --features gpui-backend".into(),
+                    now,
+                ),
+                ClipboardEntry::text("hyprlume-shell --demo --open quick-settings".into(), now),
+                ClipboardEntry::text("systemctl --user status hyprlume-shell.service".into(), now),
             ],
             drives: vec![
                 RemovableDriveItem {
@@ -814,6 +925,29 @@ impl ToolsOverlayState {
         self.annotate_after_capture
     }
 
+    /// Record one entry: most-recent-first, deduplicated by content,
+    /// bounded. Returns true when the history changed.
+    pub fn push_clipboard(&mut self, entry: ClipboardEntry) -> bool {
+        let was_front = self
+            .clipboard
+            .first()
+            .is_some_and(|front| front.same_content(&entry));
+        self.clipboard
+            .retain(|existing| !existing.same_content(&entry));
+        self.clipboard.insert(0, entry);
+        self.clipboard.truncate(CLIPBOARD_HISTORY_LIMIT);
+        !was_front || self.clipboard.len() > 1
+    }
+
+    /// Drop entries older than the retention window. Returns true when
+    /// anything was pruned.
+    pub fn prune_clipboard(&mut self, now: u64, retention_secs: u64) -> bool {
+        let before = self.clipboard.len();
+        self.clipboard
+            .retain(|entry| now.saturating_sub(entry.captured_at) <= retention_secs);
+        self.clipboard.len() != before
+    }
+
     pub fn toggle_drive_mount(&mut self, id: &str) -> Option<bool> {
         if let Some(drive) = self.drives.iter_mut().find(|d| d.id == id) {
             drive.mounted = !drive.mounted;
@@ -853,6 +987,20 @@ impl OverlayStates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_entry_titles_truncate_and_match_search() {
+        let long = format!("{} tail", "x".repeat(80));
+        let entry = ClipboardEntry::text(format!("{long}\nsecond line"), 5);
+        assert!(entry.title().ends_with('…'));
+        assert_eq!(entry.title().chars().count(), 61);
+        assert_eq!(entry.preview().chars().count(), 80);
+        assert!(entry.matches("TAIL"));
+        assert!(
+            entry.matches("second"),
+            "search covers the full text, not just line one"
+        );
+    }
 
     #[test]
     fn phase3_overlay_states_update_cleanly() {

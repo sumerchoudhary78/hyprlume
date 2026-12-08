@@ -9,6 +9,7 @@ mod bar_status;
 mod calc;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod calendar;
+mod clipboard_store;
 mod emoji;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod filesearch;
@@ -28,6 +29,7 @@ mod regressions;
 mod session;
 mod state;
 mod telemetry;
+mod theme_export;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod updates;
 #[cfg(feature = "gpui-backend")]
@@ -122,14 +124,21 @@ pub(crate) fn active_sheet_for(target: ipc::SheetTarget) -> overlays::ActiveShee
         SheetTarget::Tools => ActiveSheet::Tools,
         SheetTarget::Tray => ActiveSheet::Tray,
         SheetTarget::Settings => ActiveSheet::Settings,
+        SheetTarget::Wallpaper => ActiveSheet::Wallpaper,
     }
+}
+
+/// First-login setup opens only when no config file existed at startup and
+/// the user did not ask for a specific sheet on the command line.
+fn first_run_setup_needed(config_missing: bool, explicit_sheet: bool) -> bool {
+    config_missing && !explicit_sheet
 }
 
 fn parse_sheet_arg(flag: &str, value: &str) -> anyhow::Result<ipc::SheetTarget> {
     ipc::SheetTarget::parse(value).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown sheet `{value}` for --{flag} (try launcher, atlas, dashboard, quick-settings, \
-             notifications, sound, connections, power, tools, tray, settings or windows)"
+             notifications, sound, connections, power, tools, tray, settings, wallpaper or windows)"
         )
     })
 }
@@ -265,6 +274,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    // First login: no config file yet (live sessions only; demo/preview
+    // never write one, so they must not trigger the setup sheet either).
+    let first_run = !cli.demo && !cli.preview && !hyprlume_services::config::config_path().exists();
+
     let config = match Config::load(None) {
         Ok(config) => config,
         Err(error) => {
@@ -300,6 +313,13 @@ async fn main() -> Result<()> {
         cli.reduced_effects || appearance.reduced_effects,
         appearance.app_color != hyprlume_services::config::AppColor::Light,
     );
+    // Keep exported app themes in step with the seeded palette (no-op
+    // unless the user opted in). Runs before the UI exists, off-thread.
+    if !cli.demo {
+        if let Err(error) = theme_export::export_all(&theme) {
+            tracing::warn!("app theme export: {error}");
+        }
+    }
 
     let (comp, apps) = if cli.demo {
         (CompState::sample(), sample_apps())
@@ -329,6 +349,17 @@ async fn main() -> Result<()> {
     shell_state.night_light = config.preferences.night_light.clone();
     if !cli.demo {
         shell_state.quick_settings.night_light_available = backends::night_light_tool().is_some();
+    }
+    shell_state.wallpaper_rotation_minutes = config.preferences.desktop.wallpaper_rotation_minutes;
+    shell_state.export_app_theme = config.preferences.desktop.export_app_theme;
+    shell_state.input = config.preferences.input.clone();
+    shell_state.clipboard_enabled = config.preferences.services.clipboard_history;
+    shell_state.clipboard_retention = config.preferences.services.clipboard_retention;
+    if !cli.demo && shell_state.prune_clipboard(crate::launch_history::now_secs()) {
+        if let Err(error) = clipboard_store::save(&shell_state.overlays.tools.clipboard) {
+            tracing::warn!("clipboard history prune save: {error}");
+        }
+        shell_state.launcher.clipboard = shell_state.overlays.tools.clipboard.clone();
     }
     if let Some(command) = startup_command {
         match command {
@@ -362,8 +393,12 @@ async fn main() -> Result<()> {
             "tools" | "storage" => shell_state.open_sheet(ActiveSheet::Tools),
             "tray" => shell_state.open_sheet(ActiveSheet::Tray),
             "settings" => shell_state.open_sheet(ActiveSheet::Settings),
+            "wallpaper" | "wallpapers" => shell_state.open_sheet(ActiveSheet::Wallpaper),
             _ => {}
         }
+    }
+    if first_run_setup_needed(first_run, startup_command.is_some() || cli.open.is_some()) {
+        shell_state.open_sheet(overlays::ActiveSheet::Setup);
     }
 
     if cli.check {
@@ -436,6 +471,20 @@ mod tests {
     }
 
     #[test]
+    fn first_run_setup_opens_only_without_config_or_explicit_sheet() {
+        assert!(first_run_setup_needed(true, false));
+        assert!(
+            !first_run_setup_needed(true, true),
+            "--open wins over setup"
+        );
+        assert!(
+            !first_run_setup_needed(false, false),
+            "existing config: never"
+        );
+        assert!(!first_run_setup_needed(false, true));
+    }
+
+    #[test]
     fn every_sheet_target_maps_onto_the_in_process_router() {
         for name in [
             "quick-settings",
@@ -450,6 +499,7 @@ mod tests {
             "tools",
             "tray",
             "settings",
+            "wallpaper",
         ] {
             let target = ipc::SheetTarget::parse(name).unwrap();
             let sheet = active_sheet_for(target);
@@ -465,6 +515,8 @@ mod tests {
                 overlays::ActiveSheet::Tools => "tools",
                 overlays::ActiveSheet::Tray => "tray",
                 overlays::ActiveSheet::Settings => "settings",
+                overlays::ActiveSheet::Wallpaper => "wallpaper",
+                overlays::ActiveSheet::Setup => "setup",
                 overlays::ActiveSheet::WindowMenu => "window-menu",
             };
             let expected = if name == "windows" { "launcher" } else { name };

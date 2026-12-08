@@ -16,11 +16,11 @@ use crate::overlays::{
 };
 use crate::state::{OsdFeedback, ShellState};
 use gpui::{
-    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
+    div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Styled,
 };
 use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
-use hyprlume_services::config::Accent;
+use hyprlume_services::config::{Accent, ClipboardRetention, Input};
 use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
@@ -145,6 +145,96 @@ fn mutate_cc_tiles(
             )),
         },
     );
+}
+
+/// Toggle the app-theme export opt-in; when switching on, regenerate the
+/// GTK/foot/kitty files for the current palette right away.
+fn toggle_app_theme_export(model: &Entity<ShellModel>, cx: &mut gpui::App) {
+    let (demo, enabled, theme) = model.update(cx, |m, cx| {
+        m.state.export_app_theme = !m.state.export_app_theme;
+        cx.notify();
+        (
+            m.state.demo,
+            m.state.export_app_theme,
+            m.state.theme.clone(),
+        )
+    });
+    ShellModel::show_osd(
+        model,
+        OsdFeedback::show(
+            "App theme",
+            if enabled {
+                "Exporting palette to GTK, foot and kitty"
+            } else {
+                "App theme export off (files kept, no longer updated)"
+            },
+            "settings",
+            None,
+        ),
+        cx,
+    );
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || {
+            crate::backends::persist_app_theme_export(enabled)?;
+            if enabled {
+                crate::theme_export::export_all(&theme).map(|_| ())
+            } else {
+                Ok(())
+            }
+        },
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "App theme failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
+/// Apply one `[preferences.input]` change in memory, persist it off the UI
+/// thread, and report it in the OSD. Hyprlume never edits the compositor's
+/// own input/gesture config; these stored preferences are the shell-side
+/// record (see docs/input.md).
+fn update_input(
+    model: &Entity<ShellModel>,
+    cx: &mut gpui::App,
+    label: &str,
+    mutate: impl FnOnce(&mut Input),
+) {
+    let (demo, input) = model.update(cx, |m, cx| {
+        mutate(&mut m.state.input);
+        cx.notify();
+        (m.state.demo, m.state.input.clone())
+    });
+    ShellModel::show_osd(
+        model,
+        OsdFeedback::show("Touchpad", label.to_owned(), "settings", None),
+        cx,
+    );
+    if !demo {
+        spawn_backend(
+            model.clone(),
+            cx,
+            move || crate::backends::persist_input(input),
+            |_model, result| match result {
+                Ok(()) => None,
+                Err(error) => Some(OsdFeedback::show(
+                    "Touchpad failed",
+                    error,
+                    "settings",
+                    None,
+                )),
+            },
+        );
+    }
 }
 
 /// Width shared by every side sheet, so drawers line up as they swap.
@@ -1911,7 +2001,7 @@ pub fn render_window_menu(
 pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
     let theme = &state.theme;
-    let clip_items = state.overlays.tools.clipboard_history.clone();
+    let clip_items = state.overlays.tools.clipboard.clone();
     let drives = state.overlays.tools.drives.clone();
     let ocr_available = state.overlays.tools.ocr_available;
     let empty_hint = |glyph: &'static str, text: &'static str| empty_state(theme, glyph, text);
@@ -1923,10 +2013,56 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let model_ocr = model.clone();
 
     let mut clip_list = div().flex().flex_col().gap(px(6.0));
-    for entry in clip_items.into_iter().take(4) {
+    for entry in clip_items.into_iter().take(6) {
         let model_copy = model.clone();
-        let preview = entry.clone();
+        let preview = entry.preview();
+        let is_image = entry.is_image();
         let entry_copy = entry;
+        let body = if is_image {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(32.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(theme.control))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(theme.ink))
+                        .child(icon(theme, icons::IMAGE, 15.0)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(theme.ink))
+                                .child(preview.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child("Click to copy the image back"),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .font_family(theme.typography.mono)
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_dim))
+                .child(preview)
+                .into_any_element()
+        };
         clip_list = clip_list.child(
             caldera_card(theme, false)
                 .px(px(12.0))
@@ -1942,11 +2078,14 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         );
                         return;
                     }
-                    let text = entry_copy.clone();
+                    let entry = entry_copy.clone();
                     spawn_backend(
                         model_copy.clone(),
                         cx,
-                        move || crate::backends::write_clipboard(&text),
+                        move || match &entry.text {
+                            Some(text) => crate::backends::write_clipboard(text),
+                            None => crate::backends::write_clipboard_image(&entry.image_bytes),
+                        },
                         |_model, result| match result {
                             Ok(()) => Some(OsdFeedback::show(
                                 "Clipboard",
@@ -1960,21 +2099,22 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         },
                     );
                 })
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.caption))
-                        .text_color(color(theme.ink_dim))
-                        .child(preview),
-                ),
+                .child(body),
         );
     }
 
     if clip_empty {
         clip_list = clip_list.child(empty_hint(
             icons::CLIPBOARD,
-            "Nothing copied yet. Text you copy shows up here.",
+            "Nothing copied yet. Enable history in Settings → Clipboard, then copied text and images show up here.",
         ));
+    } else {
+        clip_list = clip_list.child(
+            div()
+                .text_size(px(theme.typography.micro))
+                .text_color(color(theme.ink_faint))
+                .child("Search everything with >clip in the launcher."),
+        );
     }
 
     let mut drive_list = div().flex().flex_col().gap(px(6.0));
@@ -2495,6 +2635,449 @@ pub fn render_tray(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) 
         .child(list)
 }
 
+/// Wallpaper picker: thumbnail grid over the configured folders, plus the
+/// automatic-rotation interval. Candidates and previews are scanned and
+/// decoded off the UI thread (see `ShellModel::sync_sheet_window`).
+pub fn render_wallpaper(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+    let (current, candidates, thumbs, loading, rotation) = {
+        let m = model.read(cx);
+        (
+            m.wallpaper.clone(),
+            m.wallpaper_candidates.clone(),
+            m.wallpaper_thumbs.clone(),
+            m.wallpaper_loading,
+            m.state.wallpaper_rotation_minutes,
+        )
+    };
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+
+    let mut grid = div().flex().flex_wrap().gap(px(10.0));
+    for candidate in &candidates {
+        let selected = current == candidate.to_string_lossy();
+        let name = candidate
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let model_tile = model.clone();
+        let path_string = candidate.to_string_lossy().into_owned();
+        let tile = caldera_card(theme, selected)
+            .w(px(144.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if model_tile.read(cx).state.demo {
+                    model_tile.update(cx, |m, cx| {
+                        m.wallpaper = path_string.clone();
+                        m.wallpaper_rotated_at = Some(std::time::Instant::now());
+                        m.state.refresh_theme();
+                        cx.notify();
+                    });
+                    return;
+                }
+                crate::gpui_app::set_wallpaper(&model_tile, path_string.clone(), true, cx);
+            })
+            .child(match thumbs.get(candidate) {
+                Some(thumb) => gpui::img(thumb.clone())
+                    .w(px(132.0))
+                    .h(px(84.0))
+                    .flex_none()
+                    .into_any_element(),
+                None => div()
+                    .w(px(132.0))
+                    .h(px(84.0))
+                    .flex_none()
+                    .rounded(px(8.0))
+                    .bg(color(theme.control))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(color(theme.ink_faint))
+                    .child(icon(theme, icons::IMAGE, 22.0))
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .text_size(px(theme.typography.micro))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(if selected {
+                        theme.on_accent_container
+                    } else {
+                        theme.ink_dim
+                    }))
+                    .truncate()
+                    .child(name),
+            );
+        grid = grid.child(tile);
+    }
+
+    let mut rotation_row = div().flex().flex_wrap().gap(px(8.0));
+    for (minutes, label) in [
+        (0_u32, "Off"),
+        (30, "30 min"),
+        (60, "Hourly"),
+        (360, "6 hours"),
+        (720, "12 hours"),
+        (1440, "Daily"),
+    ] {
+        let model_rot = model.clone();
+        rotation_row = rotation_row.child(chip(theme, label, rotation == minutes).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, minutes) = model_rot.update(cx, |m, cx| {
+                    m.state.wallpaper_rotation_minutes = minutes;
+                    cx.notify();
+                    (m.state.demo, m.state.wallpaper_rotation_minutes)
+                });
+                ShellModel::show_osd(
+                    &model_rot,
+                    OsdFeedback::show(
+                        "Rotation",
+                        if minutes == 0 {
+                            "Off".into()
+                        } else {
+                            format!("Every {minutes} minutes")
+                        },
+                        "settings",
+                        None,
+                    ),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        model_rot.clone(),
+                        cx,
+                        move || crate::backends::persist_wallpaper_rotation(minutes),
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => Some(OsdFeedback::show(
+                                "Rotation failed",
+                                error,
+                                "settings",
+                                None,
+                            )),
+                        },
+                    );
+                }
+            },
+        ));
+    }
+
+    let body = if candidates.is_empty() {
+        div().flex().flex_col().gap(px(6.0)).child(empty_state(
+            theme,
+            icons::IMAGE,
+            if loading {
+                "Loading wallpapers…"
+            } else {
+                "No wallpapers found. Add images to ~/Pictures/Wallpapers or list folders in [preferences.desktop]."
+            },
+        ))
+    } else {
+        grid
+    };
+
+    glass_surface(theme)
+        .w(px(500.0))
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(sheet_header(
+            model,
+            cx,
+            "Wallpapers",
+            "PREVIEWS · ROTATION".into(),
+            true,
+        ))
+        .child(body)
+        .child(section_divider(theme))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("ROTATE AUTOMATICALLY"),
+                )
+                .child(rotation_row),
+        )
+}
+
+/// First-login setup: wallpaper, accent, touchpad natural scroll and a
+/// keyboard-layout hint. Every choice persists immediately; Finish writes
+/// the config once more so the sheet never appears again.
+pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
+    let (current_wallpaper, candidates, loading) = {
+        let m = model.read(cx);
+        (
+            m.wallpaper.clone(),
+            m.wallpaper_candidates.clone(),
+            m.wallpaper_loading,
+        )
+    };
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let accent = theme.accent_kind;
+    let natural_scroll = state.input.touchpad_natural_scroll;
+    let layouts = state.input.layouts.clone();
+
+    let mut walls = div().flex().flex_wrap().gap(px(8.0));
+    for candidate in candidates.iter().take(6) {
+        let model_w = model.clone();
+        let path_string = candidate.to_string_lossy().into_owned();
+        let label = candidate
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        walls = walls.child(
+            chip(
+                theme,
+                label,
+                current_wallpaper == candidate.to_string_lossy(),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if model_w.read(cx).state.demo {
+                    model_w.update(cx, |m, cx| {
+                        m.wallpaper = path_string.clone();
+                        m.state.refresh_theme();
+                        cx.notify();
+                    });
+                    return;
+                }
+                crate::gpui_app::set_wallpaper(&model_w, path_string.clone(), true, cx);
+            }),
+        );
+    }
+    if candidates.is_empty() {
+        walls = walls.child(
+            div()
+                .text_size(px(theme.typography.micro))
+                .text_color(color(theme.ink_faint))
+                .child(if loading {
+                    "Loading wallpapers…"
+                } else {
+                    "Using the shipped Caldera wallpaper."
+                }),
+        );
+    }
+    let model_more = model.clone();
+    walls = walls.child(chip(theme, "More wallpapers…", false).on_mouse_down(
+        MouseButton::Left,
+        move |_, _, cx| {
+            model_more.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Wallpaper);
+                cx.notify();
+            });
+            ShellModel::sync_sheet_window(&model_more, cx);
+        },
+    ));
+
+    let mut accents = div().flex().gap(px(8.0));
+    for (kind, label) in [
+        (Accent::Dynamic, "Wallpaper"),
+        (Accent::Blue, "Blue"),
+        (Accent::Cyan, "Cyan"),
+        (Accent::Violet, "Violet"),
+        (Accent::Mint, "Mint"),
+    ] {
+        let model_a = model.clone();
+        accents = accents.child(chip(theme, label, accent == kind).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, accent, reduced, high_contrast, scale) = model_a.update(cx, |m, cx| {
+                    m.state.set_accent(kind);
+                    cx.notify();
+                    (
+                        m.state.demo,
+                        m.state.theme.accent_kind,
+                        m.state.theme.reduced_effects,
+                        m.state.theme.high_contrast,
+                        m.state.theme.scale,
+                    )
+                });
+                if !demo {
+                    persist_appearance(model_a.clone(), accent, reduced, high_contrast, scale, cx);
+                }
+            },
+        ));
+    }
+
+    let model_pad = model.clone();
+    let model_finish = model.clone();
+    let section = |title: &'static str| {
+        div()
+            .font_family(theme.typography.mono)
+            .text_size(px(theme.typography.micro))
+            .text_color(color(theme.ink_faint))
+            .child(title)
+    };
+
+    glass_surface(theme)
+        .w(px(SHEET_WIDTH))
+        .p(px(18.0))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(sheet_header(
+            model,
+            cx,
+            "Welcome to Hyprlume",
+            "FIRST LOGIN SETUP".into(),
+            true,
+        ))
+        .child(div().flex().flex_col().gap(px(8.0)).child(section("WALLPAPER")).child(walls))
+        .child(div().flex().flex_col().gap(px(8.0)).child(section("ACCENT")).child(accents))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section("TOUCHPAD"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if natural_scroll {
+                                    "Natural scroll · On"
+                                } else {
+                                    "Natural scroll · Off"
+                                },
+                                natural_scroll,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let (demo, input) = model_pad.update(cx, |m, cx| {
+                                    m.state.input.touchpad_natural_scroll =
+                                        !m.state.input.touchpad_natural_scroll;
+                                    cx.notify();
+                                    (m.state.demo, m.state.input.clone())
+                                });
+                                ShellModel::show_osd(
+                                    &model_pad,
+                                    OsdFeedback::show(
+                                        "Touchpad",
+                                        if input.touchpad_natural_scroll {
+                                            "Natural scroll on"
+                                        } else {
+                                            "Natural scroll off"
+                                        },
+                                        "settings",
+                                        None,
+                                    ),
+                                    cx,
+                                );
+                                if !demo {
+                                    spawn_backend(
+                                        model_pad.clone(),
+                                        cx,
+                                        move || crate::backends::persist_input(input),
+                                        |_model, result| match result {
+                                            Ok(()) => None,
+                                            Err(error) => Some(OsdFeedback::show(
+                                                "Touchpad failed",
+                                                error,
+                                                "settings",
+                                                None,
+                                            )),
+                                        },
+                                    );
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Saved in Hyprlume settings; your compositor's input section still applies and Hyprlume never edits it.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(section("KEYBOARD"))
+                .child(
+                    div()
+                        .text_size(px(theme.typography.body))
+                        .child(format!("Keyboard layout: {layouts}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(
+                            "Layouts come from your compositor config; switch them from the bar.",
+                        ),
+                ),
+        )
+        .child(
+            caldera_button(theme, "Finish setup", true).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    let (demo, accent, reduced, high_contrast, scale, input) =
+                        model_finish.update(cx, |m, cx| {
+                            let values = (
+                                m.state.demo,
+                                m.state.theme.accent_kind,
+                                m.state.theme.reduced_effects,
+                                m.state.theme.high_contrast,
+                                m.state.theme.scale,
+                                m.state.input.clone(),
+                            );
+                            m.state.close_all_sheets();
+                            cx.notify();
+                            values
+                        });
+                    ShellModel::sync_sheet_window(&model_finish, cx);
+                    ShellModel::show_osd(
+                        &model_finish,
+                        OsdFeedback::show("Welcome", "Hyprlume is set up", "settings", None),
+                        cx,
+                    );
+                    if !demo {
+                        spawn_backend(
+                            model_finish.clone(),
+                            cx,
+                            move || {
+                                crate::backends::persist_appearance(
+                                    accent,
+                                    reduced,
+                                    high_contrast,
+                                    scale,
+                                )?;
+                                crate::backends::persist_input(input)
+                            },
+                            |_model, result| match result {
+                                Ok(()) => None,
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Setup failed",
+                                    error,
+                                    "settings",
+                                    None,
+                                )),
+                            },
+                        );
+                    }
+                },
+            ),
+        )
+}
+
 /// Settings overlay (Caldera Prism accent, Liquid Glass / Reduced Effects, High Contrast, UI Scale).
 pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gpui::Div {
     let state = &model.read(cx).state;
@@ -2540,7 +3123,12 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     }
 
     let mut scales = div().flex().gap(px(8.0));
-    for (val, label) in [(0.90_f32, "90%"), (1.00, "100%"), (1.10, "110%")] {
+    for (val, label) in [
+        (0.90_f32, "90%"),
+        (1.00, "100%"),
+        (1.10, "110%"),
+        (1.20, "120%"),
+    ] {
         let model_s = model.clone();
         let active = (scale - val).abs() < 0.03;
         scales = scales.child(chip(theme, label, active).on_mouse_down(
@@ -2630,6 +3218,211 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
 
     let model_fx = model.clone();
     let model_hc = model.clone();
+    let model_wall = model.clone();
+    let model_theme = model.clone();
+    let model_text = model.clone();
+    let model_input = model.clone();
+    let (natural_scroll, tap_to_click, disable_while_typing, pointer_speed, layouts) = {
+        let i = &model.read(cx).state.input;
+        (
+            i.touchpad_natural_scroll,
+            i.tap_to_click,
+            i.disable_while_typing,
+            i.pointer_speed,
+            i.layouts.clone(),
+        )
+    };
+    let mut touchpad_row = div().flex().flex_wrap().gap(px(8.0));
+    {
+        let m = model_input.clone();
+        touchpad_row = touchpad_row.child(
+            chip(
+                theme,
+                if natural_scroll {
+                    "Natural scroll · On"
+                } else {
+                    "Natural scroll · Off"
+                },
+                natural_scroll,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                update_input(
+                    &m,
+                    cx,
+                    if natural_scroll {
+                        "Natural scroll off"
+                    } else {
+                        "Natural scroll on"
+                    },
+                    |i| i.touchpad_natural_scroll = !i.touchpad_natural_scroll,
+                )
+            }),
+        );
+    }
+    {
+        let m = model_input.clone();
+        touchpad_row = touchpad_row.child(
+            chip(
+                theme,
+                if tap_to_click {
+                    "Tap to click · On"
+                } else {
+                    "Tap to click · Off"
+                },
+                tap_to_click,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                update_input(
+                    &m,
+                    cx,
+                    if tap_to_click {
+                        "Tap to click off"
+                    } else {
+                        "Tap to click on"
+                    },
+                    |i| i.tap_to_click = !i.tap_to_click,
+                )
+            }),
+        );
+    }
+    {
+        let m = model_input.clone();
+        touchpad_row = touchpad_row.child(
+            chip(
+                theme,
+                if disable_while_typing {
+                    "Disable while typing · On"
+                } else {
+                    "Disable while typing · Off"
+                },
+                disable_while_typing,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                update_input(
+                    &m,
+                    cx,
+                    if disable_while_typing {
+                        "Disable while typing off"
+                    } else {
+                        "Disable while typing on"
+                    },
+                    |i| i.disable_while_typing = !i.disable_while_typing,
+                )
+            }),
+        );
+    }
+    let mut speed_row = div().flex().gap(px(8.0));
+    for (value, label) in [(-0.5_f32, "Slow"), (0.0, "Default"), (0.5, "Fast")] {
+        let m = model_input.clone();
+        speed_row = speed_row.child(
+            chip(theme, label, (pointer_speed - value).abs() < 0.01).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    update_input(&m, cx, "Pointer speed saved", |i| i.pointer_speed = value)
+                },
+            ),
+        );
+    }
+
+    let (clip_enabled, clip_retention) = {
+        let s = &model.read(cx).state;
+        (s.clipboard_enabled, s.clipboard_retention)
+    };
+    let mut clip_row = div().flex().flex_wrap().gap(px(8.0));
+    {
+        let m = model.clone();
+        clip_row = clip_row.child(
+            chip(
+                theme,
+                if clip_enabled {
+                    "History · On"
+                } else {
+                    "History · Off"
+                },
+                clip_enabled,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                let (demo, enabled, retention) = m.update(cx, |m, cx| {
+                    m.state.clipboard_enabled = !m.state.clipboard_enabled;
+                    cx.notify();
+                    (
+                        m.state.demo,
+                        m.state.clipboard_enabled,
+                        m.state.clipboard_retention,
+                    )
+                });
+                ShellModel::show_osd(
+                    &m,
+                    OsdFeedback::show(
+                        "Clipboard history",
+                        if enabled { "On" } else { "Off" },
+                        "settings",
+                        None,
+                    ),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        m.clone(),
+                        cx,
+                        move || crate::backends::persist_clipboard_history(enabled, retention),
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => Some(OsdFeedback::show(
+                                "Clipboard failed",
+                                error,
+                                "settings",
+                                None,
+                            )),
+                        },
+                    );
+                }
+            }),
+        );
+    }
+    for retention in ClipboardRetention::ALL {
+        let m = model.clone();
+        clip_row = clip_row.child(
+            chip(theme, retention.label(), clip_retention == retention).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    let (demo, enabled, retention, entries) = m.update(cx, |m, cx| {
+                        m.state.clipboard_retention = retention;
+                        let changed = m.state.prune_clipboard(crate::launch_history::now_secs());
+                        if changed {
+                            m.state.launcher.clipboard = m.state.overlays.tools.clipboard.clone();
+                        }
+                        cx.notify();
+                        (
+                            m.state.demo,
+                            m.state.clipboard_enabled,
+                            m.state.clipboard_retention,
+                            m.state.overlays.tools.clipboard.clone(),
+                        )
+                    });
+                    if !demo {
+                        spawn_backend(
+                            m.clone(),
+                            cx,
+                            move || {
+                                crate::backends::persist_clipboard_history(enabled, retention)?;
+                                crate::clipboard_store::save(&entries)
+                            },
+                            |_model, result| match result {
+                                Ok(()) => None,
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Clipboard failed",
+                                    error,
+                                    "settings",
+                                    None,
+                                )),
+                            },
+                        );
+                    }
+                },
+            ),
+        );
+    }
 
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
@@ -2657,6 +3450,70 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("ACCENT"),
                 )
                 .child(accents),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("WALLPAPER"),
+                )
+                .child(chip(theme, "Choose wallpaper…", false).on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        model_wall.update(cx, |m, cx| {
+                            m.state.open_sheet(ActiveSheet::Wallpaper);
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_wall, cx);
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("APP THEME"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if state.export_app_theme {
+                                    "Export palette to apps · On"
+                                } else {
+                                    "Export palette to apps · Off"
+                                },
+                                state.export_app_theme,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                toggle_app_theme_export(&model_theme, cx)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Writes Hyprlume-owned GTK, foot and kitty files; your own configs are never overwritten.",
+                                ),
+                        ),
+                ),
         )
         .child(
             div()
@@ -2793,6 +3650,266 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("INTERFACE SCALE"),
                 )
                 .child(scales),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("ACCESSIBILITY"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if scale >= 1.18 {
+                                    "Larger text · On (120%)"
+                                } else {
+                                    "Larger text · Off"
+                                },
+                                scale >= 1.18,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let model_t = model_text.clone();
+                                let (demo, accent, reduced, high_contrast, scale) =
+                                    model_t.update(cx, |m, cx| {
+                                        let next = if m.state.theme.scale >= 1.18 {
+                                            1.0
+                                        } else {
+                                            1.20
+                                        };
+                                        m.state.set_scale(next);
+                                        cx.notify();
+                                        (
+                                            m.state.demo,
+                                            m.state.theme.accent_kind,
+                                            m.state.theme.reduced_effects,
+                                            m.state.theme.high_contrast,
+                                            m.state.theme.scale,
+                                        )
+                                    });
+                                ShellModel::show_osd(
+                                    &model_t,
+                                    OsdFeedback::show(
+                                        "Text size",
+                                        if scale >= 1.18 {
+                                            "Larger text on (120%)"
+                                        } else {
+                                            "Text size 100%"
+                                        },
+                                        "settings",
+                                        None,
+                                    ),
+                                    cx,
+                                );
+                                if !demo {
+                                    persist_appearance(
+                                        model_t.clone(),
+                                        accent,
+                                        reduced,
+                                        high_contrast,
+                                        scale,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Grayscale and colour-blind filters need compositor support; hyprlume-comp does not expose them yet. High contrast is under Motion & Contrast.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("TOUCHPAD & GESTURES"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(touchpad_row)
+                        .child(speed_row)
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_dim))
+                                .child(format!("Keyboard layouts: {layouts}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Stored in Hyprlume settings; your compositor's input section still applies. Finger gestures and hot corners live in its gestures config — Hyprlume never edits it.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("SETTINGS BACKUP"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.0))
+                                .child({
+                                    let model_exp = model.clone();
+                                    chip(theme, "Export settings…", false).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            if model_exp.read(cx).state.demo {
+                                                ShellModel::show_osd(
+                                                    &model_exp,
+                                                    OsdFeedback::show(
+                                                        "Settings backup",
+                                                        "Unavailable in demo",
+                                                        "settings",
+                                                        None,
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            spawn_backend(
+                                                model_exp.clone(),
+                                                cx,
+                                                crate::backends::export_settings,
+                                                |_model, result| match result {
+                                                    Ok(path) => Some(OsdFeedback::show(
+                                                        "Settings backup",
+                                                        format!("Saved {}", path.display()),
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                    Err(error) => Some(OsdFeedback::show(
+                                                        "Export failed",
+                                                        error,
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                },
+                                            );
+                                        },
+                                    )
+                                })
+                                .child({
+                                    let model_imp = model.clone();
+                                    chip(theme, "Import settings…", false).on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, _, cx| {
+                                            if model_imp.read(cx).state.demo {
+                                                ShellModel::show_osd(
+                                                    &model_imp,
+                                                    OsdFeedback::show(
+                                                        "Settings backup",
+                                                        "Unavailable in demo",
+                                                        "settings",
+                                                        None,
+                                                    ),
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            spawn_backend(
+                                                model_imp.clone(),
+                                                cx,
+                                                crate::backends::import_settings,
+                                                |_model, result| match result {
+                                                    Ok(backup) => Some(OsdFeedback::show(
+                                                        "Settings imported",
+                                                        format!(
+                                                            "Previous settings backed up at {}",
+                                                            backup.display()
+                                                        ),
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                    Err(error) => Some(OsdFeedback::show(
+                                                        "Import failed",
+                                                        error,
+                                                        "settings",
+                                                        None,
+                                                    )),
+                                                },
+                                            );
+                                        },
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "~/Downloads/hyprlume-settings.tar.gz · import backs up current settings first and rejects unsafe archives.",
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("CLIPBOARD"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(clip_row)
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Opt-in history for copied text and images. Turning it off stops collection; existing entries stay until they age out.",
+                                ),
+                        ),
+                ),
         )
 }
 
@@ -4127,7 +5244,12 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
     }
 
     let mut scales = div().flex().gap(px(8.0));
-    for (value, label) in [(0.90_f32, "90%"), (1.00, "100%"), (1.10, "110%")] {
+    for (value, label) in [
+        (0.90_f32, "90%"),
+        (1.00, "100%"),
+        (1.10, "110%"),
+        (1.20, "120%"),
+    ] {
         let model_scale = model.clone();
         let active = (scale - value).abs() < 0.03;
         scales = scales.child(chip(&theme, label, active).on_mouse_down(

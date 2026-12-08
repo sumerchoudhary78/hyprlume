@@ -58,11 +58,11 @@ impl CommandOutput {
 fn spawn_command(
     program: &str,
     args: &[&str],
-    stdin_text: Option<&str>,
+    stdin_bytes: Option<&[u8]>,
     capture: bool,
 ) -> Result<Child, String> {
     let mut command = Command::new(program);
-    command.args(args).stdin(if stdin_text.is_some() {
+    command.args(args).stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -76,9 +76,9 @@ fn spawn_command(
     let mut child = command
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
-    if let Some(text) = stdin_text {
+    if let Some(bytes) = stdin_bytes {
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(text.as_bytes())
+            pipe.write_all(bytes)
                 .map_err(|error| format!("{program}: {error}"))?;
         }
     }
@@ -113,6 +113,12 @@ fn read_pipe(mut pipe: impl Read) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+fn read_pipe_bytes(mut pipe: impl Read) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let _ = pipe.read_to_end(&mut buffer);
+    buffer
+}
+
 /// Run a command, capturing stdout/stderr, with a hard timeout.
 fn run(
     program: &str,
@@ -120,13 +126,29 @@ fn run(
     stdin_text: Option<&str>,
     timeout: Duration,
 ) -> Result<CommandOutput, String> {
-    let mut child = spawn_command(program, args, stdin_text, true)?;
+    let mut child = spawn_command(program, args, stdin_text.map(str::as_bytes), true)?;
     let status = wait_with_timeout(&mut child, program, timeout)?;
     Ok(CommandOutput {
         success: status.success(),
         stdout: child.stdout.take().map(read_pipe).unwrap_or_default(),
         stderr: child.stderr.take().map(read_pipe).unwrap_or_default(),
     })
+}
+
+/// Like [`run`] but stdout is kept as raw bytes (clipboard images).
+fn run_bytes(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>, String), String> {
+    let mut child = spawn_command(program, args, stdin_bytes, true)?;
+    let status = wait_with_timeout(&mut child, program, timeout)?;
+    Ok((
+        status.success(),
+        child.stdout.take().map(read_pipe_bytes).unwrap_or_default(),
+        child.stderr.take().map(read_pipe).unwrap_or_default(),
+    ))
 }
 
 /// Run a command whose output is irrelevant, with a hard timeout.
@@ -136,7 +158,17 @@ fn run_quiet(
     stdin_text: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut child = spawn_command(program, args, stdin_text, false)?;
+    run_quiet_bytes(program, args, stdin_text.map(str::as_bytes), timeout)
+}
+
+/// [`run_quiet`] with raw stdin bytes (clipboard images).
+fn run_quiet_bytes(
+    program: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut child = spawn_command(program, args, stdin_bytes, false)?;
     let status = wait_with_timeout(&mut child, program, timeout)?;
     if status.success() {
         Ok(())
@@ -842,6 +874,91 @@ pub fn write_clipboard(text: &str) -> Result<(), String> {
     run_quiet("wl-copy", &[], Some(text), QUICK_TIMEOUT)
 }
 
+/// Largest clipboard PNG kept in history.
+const CLIPBOARD_IMAGE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Read a PNG from the selection when one is offered (`image/png` in
+/// `wl-paste --list-types`). Bounded; `None` for text selections, other
+/// image types, oversized or unreadable selections.
+pub fn read_clipboard_image() -> Option<Vec<u8>> {
+    let types = run("wl-paste", &["--list-types"], None, QUICK_TIMEOUT).ok()?;
+    if !types.success {
+        return None;
+    }
+    if !types
+        .stdout
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("image/png"))
+    {
+        return None;
+    }
+    let (success, bytes, _stderr) = run_bytes(
+        "wl-paste",
+        &["--type", "image/png", "--no-newline"],
+        None,
+        QUICK_TIMEOUT,
+    )
+    .ok()?;
+    if !success || bytes.is_empty() || bytes.len() > CLIPBOARD_IMAGE_LIMIT {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Copy PNG bytes back to the selection as `image/png`.
+pub fn write_clipboard_image(bytes: &[u8]) -> Result<(), String> {
+    run_quiet_bytes(
+        "wl-copy",
+        &["--type", "image/png"],
+        Some(bytes),
+        QUICK_TIMEOUT,
+    )
+}
+
+/// Copy a stored clipboard PNG file back to the selection.
+pub fn write_clipboard_image_path(path: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    write_clipboard_image(&bytes)
+}
+
+/// `(width, height)` from a PNG's IHDR chunk, validating the signature.
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() < 24 || bytes[0..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let be32 =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let (width, height) = (be32(16), be32(20));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// FNV-1a 64-bit hash for stable cache/commit file names.
+pub(crate) fn stable_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Persist the clipboard-history opt-in and retention window.
+pub fn persist_clipboard_history(
+    enabled: bool,
+    retention: hyprlume_services::config::ClipboardRetention,
+) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.services.clipboard_history = enabled;
+    config.preferences.services.clipboard_retention = retention;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid clipboard preferences: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
 // ---------------------------------------------------------------------------
 // Removable drives (lsblk + UDisks2)
 // ---------------------------------------------------------------------------
@@ -1040,7 +1157,116 @@ pub fn wallpaper_candidates() -> Vec<std::path::PathBuf> {
     if let Some(home) = &home {
         roots.push((home.join("Pictures"), false));
     }
+    scan_wallpaper_roots(roots)
+}
 
+/// Images offered by the wallpaper picker: the folders configured in
+/// `[preferences.desktop] wallpaper_folders` when set (searched a level
+/// deep, after the shipped backgrounds), else the `>wall` defaults.
+pub fn wallpaper_candidates_configured() -> Vec<std::path::PathBuf> {
+    let folders: Vec<String> = Config::load(None)
+        .map(|config| config.preferences.desktop.wallpaper_folders.clone())
+        .unwrap_or_default();
+    let folders: Vec<std::path::PathBuf> = folders
+        .iter()
+        .filter(|folder| !folder.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    if folders.is_empty() {
+        return wallpaper_candidates();
+    }
+    let mut roots: Vec<(std::path::PathBuf, bool)> =
+        vec![("/usr/share/hyprlume/backgrounds".into(), false)];
+    roots.extend(folders.into_iter().map(|folder| (folder, true)));
+    roots.push(("/usr/share/backgrounds".into(), true));
+    scan_wallpaper_roots(roots)
+}
+
+/// The wallpaper after `current` in rotation order, wrapping at the end.
+/// An unknown current wallpaper starts at the first candidate.
+pub fn next_in_rotation(
+    candidates: &[std::path::PathBuf],
+    current: &str,
+) -> Option<std::path::PathBuf> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let index = candidates
+        .iter()
+        .position(|path| path.to_string_lossy() == current)
+        .map(|index| (index + 1) % candidates.len())
+        .unwrap_or(0);
+    candidates.get(index).cloned()
+}
+
+/// The next wallpaper to rotate to, from the configured folders.
+pub fn next_wallpaper_after(current: &str) -> Option<std::path::PathBuf> {
+    next_in_rotation(&wallpaper_candidates_configured(), current)
+}
+
+/// Rotation interval from config, or `None` when rotation is off.
+pub fn rotation_interval() -> Option<Duration> {
+    let minutes = Config::load(None)
+        .ok()?
+        .preferences
+        .desktop
+        .wallpaper_rotation_minutes;
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Persist the rotation interval (0 = off) to the desktop preferences.
+pub fn persist_wallpaper_rotation(minutes: u32) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.desktop.wallpaper_rotation_minutes = minutes;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid rotation: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+/// Cache file for a candidate's picker thumbnail: a stable hash of the
+/// source path inside `data_dir()/wallpaper-thumbs/`, so regenerated
+/// thumbnails land in the same place and stale ones are overwritten.
+pub fn thumbnail_cache_path(source: &std::path::Path) -> std::path::PathBuf {
+    let hash = stable_hash(source.to_string_lossy().as_bytes());
+    hyprlume_services::config::data_dir()
+        .join("wallpaper-thumbs")
+        .join(format!("{hash:016x}.png"))
+}
+
+/// Decode (off the UI thread) and cache a preview for `source`, reusing the
+/// cached file when one already exists. Returns the thumbnail path.
+pub fn make_thumbnail(source: &std::path::Path) -> Option<std::path::PathBuf> {
+    let target = thumbnail_cache_path(source);
+    if target.exists() {
+        return Some(target);
+    }
+    let png = hyprlume_ui::palette::thumbnail_png(source, 480)?;
+    let parent = target.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let temporary = parent.join(format!(".{}-{}.tmp", std::process::id(), {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }));
+    std::fs::write(&temporary, png).ok()?;
+    std::fs::rename(&temporary, &target).ok()?;
+    Some(target)
+}
+
+/// Thumbnails for every candidate that decodes, in candidate order.
+/// Blocking (directory scans + image decode): background thread only.
+pub fn wallpaper_thumbnails(
+    candidates: &[std::path::PathBuf],
+) -> std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf> {
+    candidates
+        .iter()
+        .filter_map(|candidate| make_thumbnail(candidate).map(|thumb| (candidate.clone(), thumb)))
+        .collect()
+}
+
+fn scan_wallpaper_roots(roots: Vec<(std::path::PathBuf, bool)>) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for (root, recurse) in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
@@ -1415,6 +1641,185 @@ pub fn persist_control_center(tiles: Vec<CcTile>) -> Result<(), String> {
     config
         .save()
         .map_err(|error| format!("Save config: {error}"))
+}
+
+/// Persist the app-theme export opt-in (`export_app_theme`).
+pub fn persist_app_theme_export(enabled: bool) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.desktop.export_app_theme = enabled;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid opt-in: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+/// Persist the keyboard/pointer preferences (`[preferences.input]`).
+pub fn persist_input(input: hyprlume_services::config::Input) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.input = input;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid input preferences: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+// ---------------------------------------------------------------------------
+// Settings backup (export / import ~/.config/hyprlume as .tar.gz)
+// ---------------------------------------------------------------------------
+
+/// Well-known backup location: `~/Downloads/hyprlume-settings.tar.gz`.
+pub fn settings_archive_path() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    home.join("Downloads/hyprlume-settings.tar.gz")
+}
+
+/// Validate the plain `tar -tzf` listing before any extraction: every entry
+/// must live under a top-level `hyprlume/` directory, with no absolute
+/// paths and no `..` components that could escape the config home.
+pub fn validate_archive_names(listing: &str) -> Result<(), String> {
+    let mut any = false;
+    for line in listing.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        any = true;
+        if entry.starts_with('/') || entry.starts_with('\\') {
+            return Err(format!("archive entry escapes the config folder: {entry}"));
+        }
+        let mut components = entry.split('/');
+        if components.next() != Some("hyprlume") {
+            return Err(format!("archive entry is outside hyprlume/: {entry}"));
+        }
+        if entry.split('/').any(|part| part == "..") {
+            return Err(format!("archive entry escapes the config folder: {entry}"));
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err("archive is empty".into())
+    }
+}
+
+/// True when a verbose `tar -tvzf` listing contains symlink/hardlink
+/// entries, which could point outside the extraction directory.
+pub fn archive_has_link_entries(verbose_listing: &str) -> bool {
+    verbose_listing
+        .lines()
+        .any(|line| matches!(line.chars().next(), Some('l' | 'h')))
+}
+
+/// Export `~/.config/hyprlume` to the well-known archive path. Blocking
+/// (tar subprocess): background thread only.
+pub fn export_settings() -> Result<std::path::PathBuf, String> {
+    let config_home = hyprlume_services::config::config_dir();
+    let source = config_home.join("hyprlume");
+    if !source.exists() {
+        return Err("No settings folder to export yet (setup creates it on first change)".into());
+    }
+    let archive = settings_archive_path();
+    if let Some(parent) = archive.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    let output = run(
+        "tar",
+        &[
+            "-czf",
+            &archive.to_string_lossy(),
+            "-C",
+            &config_home.to_string_lossy(),
+            "hyprlume",
+        ],
+        None,
+        ACTION_TIMEOUT,
+    )?;
+    if output.success {
+        Ok(archive)
+    } else {
+        Err(format!("tar export failed: {}", output.diagnostic()))
+    }
+}
+
+/// Import the well-known archive after validating its listing. The current
+/// settings folder is moved aside first and restored if extraction fails;
+/// on success its backup path is returned. Blocking: background only.
+pub fn import_settings() -> Result<std::path::PathBuf, String> {
+    let archive = settings_archive_path();
+    if !archive.exists() {
+        return Err(format!(
+            "No backup found at {} — export settings first",
+            archive.display()
+        ));
+    }
+    let names = run(
+        "tar",
+        &["-tzf", &archive.to_string_lossy()],
+        None,
+        QUICK_TIMEOUT,
+    )?;
+    if !names.success {
+        return Err(format!("could not read archive: {}", names.diagnostic()));
+    }
+    validate_archive_names(&names.stdout)?;
+    let verbose = run(
+        "tar",
+        &["-tvzf", &archive.to_string_lossy()],
+        None,
+        QUICK_TIMEOUT,
+    )?;
+    if archive_has_link_entries(&verbose.stdout) {
+        return Err("archive contains symlinks and was rejected".into());
+    }
+    let config_home = hyprlume_services::config::config_dir();
+    std::fs::create_dir_all(&config_home)
+        .map_err(|error| format!("create {}: {error}", config_home.display()))?;
+    let current = config_home.join("hyprlume");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = config_home.join(format!("hyprlume-backup-{stamp}"));
+    let had_current = current.exists();
+    if had_current {
+        std::fs::rename(&current, &backup)
+            .map_err(|error| format!("back up current settings: {error}"))?;
+    }
+    let extract = run(
+        "tar",
+        &[
+            "-xzf",
+            &archive.to_string_lossy(),
+            "-C",
+            &config_home.to_string_lossy(),
+        ],
+        None,
+        ACTION_TIMEOUT,
+    );
+    match extract {
+        Ok(output) if output.success => Ok(if had_current {
+            backup.clone()
+        } else {
+            config_home
+        }),
+        Ok(output) => Err(format!("tar import failed: {}", output.diagnostic())),
+        Err(error) => Err(error),
+    }
+    .inspect_err(|_error| {
+        // Restore the previous settings so a failed import never leaves
+        // the user without a configuration.
+        if had_current && backup.exists() {
+            let _ = std::fs::remove_dir_all(&current);
+            let _ = std::fs::rename(&backup, &current);
+        }
+    })
 }
 
 /// Persist the top bar's module layout.
@@ -1932,6 +2337,110 @@ Audio
             stderr: String::new(),
         };
         assert_eq!(ensure_command(&empty, "wpctl"), Err("wpctl failed".into()));
+    }
+
+    #[test]
+    fn png_dimensions_read_ihdr_and_reject_other_bytes() {
+        let mut png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&800_u32.to_be_bytes());
+        png.extend_from_slice(&600_u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((800, 600)));
+        assert_eq!(png_dimensions(b"not a png at all, nope"), None);
+        assert_eq!(png_dimensions(&png[..10]), None);
+        let mut zero = png.clone();
+        zero[16..20].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(png_dimensions(&zero), None, "zero width is not an image");
+    }
+
+    #[test]
+    fn rotation_advances_wraps_and_starts_at_the_first_candidate() {
+        let candidates: Vec<std::path::PathBuf> = ["/walls/a.jpg", "/walls/b.jpg", "/walls/c.jpg"]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        assert_eq!(
+            next_in_rotation(&candidates, "/walls/a.jpg")
+                .unwrap()
+                .to_string_lossy(),
+            "/walls/b.jpg"
+        );
+        assert_eq!(
+            next_in_rotation(&candidates, "/walls/c.jpg")
+                .unwrap()
+                .to_string_lossy(),
+            "/walls/a.jpg",
+            "the last wallpaper wraps to the first"
+        );
+        assert_eq!(
+            next_in_rotation(&candidates, "/elsewhere.jpg")
+                .unwrap()
+                .to_string_lossy(),
+            "/walls/a.jpg",
+            "an unknown current wallpaper starts at the first candidate"
+        );
+        assert_eq!(next_in_rotation(&[], "/walls/a.jpg"), None);
+    }
+
+    #[test]
+    fn thumbnail_cache_paths_are_stable_and_distinct() {
+        let a = thumbnail_cache_path(std::path::Path::new("/walls/a.jpg"));
+        assert_eq!(
+            a,
+            thumbnail_cache_path(std::path::Path::new("/walls/a.jpg"))
+        );
+        assert_ne!(
+            a,
+            thumbnail_cache_path(std::path::Path::new("/walls/b.jpg"))
+        );
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(
+            a.parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy()),
+            Some(std::borrow::Cow::Borrowed("wallpaper-thumbs"))
+        );
+    }
+
+    #[test]
+    fn settings_archive_validation_rejects_escapes_and_foreign_entries() {
+        assert!(validate_archive_names("hyprlume/\nhyprlume/config.toml\n").is_ok());
+        assert!(validate_archive_names("hyprlume/config.toml").is_ok());
+        assert!(validate_archive_names("/etc/passwd").is_err());
+        assert!(validate_archive_names("hyprlume/../../etc/passwd").is_err());
+        assert!(validate_archive_names("hyprlume/../escape").is_err());
+        assert!(validate_archive_names("other/config.toml").is_err());
+        assert!(validate_archive_names("").is_err());
+        assert!(validate_archive_names("hyprlume/\n/etc/shadow").is_err());
+    }
+
+    #[test]
+    fn verbose_listings_expose_link_entries() {
+        let verbose = "\
+-rw------- 1000/users 42 2026-12-09 10:00 hyprlume/config.toml
+drwx------ 1000/users 0 2026-12-09 10:00 hyprlume/
+";
+        assert!(!archive_has_link_entries(verbose));
+        let linked = "\
+lrwxrwxrwx 1000/users 0 2026-12-09 10:00 hyprlume/evil -> /etc
+";
+        assert!(archive_has_link_entries(linked));
+    }
+
+    #[test]
+    fn settings_archive_lives_in_downloads() {
+        let path = settings_archive_path();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("hyprlume-settings.tar.gz")
+        );
+        assert_eq!(
+            path.parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy()),
+            Some(std::borrow::Cow::Borrowed("Downloads"))
+        );
     }
 
     #[test]

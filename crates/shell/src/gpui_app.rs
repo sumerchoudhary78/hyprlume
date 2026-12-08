@@ -104,6 +104,8 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
         ActiveSheet::Tools => gpui::size(px(480.0), px(492.0)),
         ActiveSheet::Tray => gpui::size(px(424.0), px(258.0)),
         ActiveSheet::Settings => gpui::size(px(480.0), px(690.0)),
+        ActiveSheet::Wallpaper => gpui::size(px(524.0), px(600.0)),
+        ActiveSheet::Setup => gpui::size(px(500.0), px(560.0)),
         ActiveSheet::WindowMenu => gpui::size(px(gpui_overlays::WINDOW_MENU_WIDTH), px(420.0)),
     }
 }
@@ -118,6 +120,14 @@ pub struct ShellModel {
     pub sheet_requested_at: Option<Instant>,
     /// Wallpaper currently shown (and seeding the color scheme).
     pub wallpaper: String,
+    /// Wallpaper-picker candidates, scanned lazily the first time it opens.
+    pub wallpaper_candidates: Vec<std::path::PathBuf>,
+    /// Decoded picker thumbnails (candidate -> cache PNG), filled off-thread.
+    pub wallpaper_thumbs: std::collections::BTreeMap<std::path::PathBuf, std::path::PathBuf>,
+    /// Whether a candidate/thumbnail scan is already running.
+    pub wallpaper_loading: bool,
+    /// When the last automatic rotation happened (drives the next one).
+    pub wallpaper_rotated_at: Option<Instant>,
     /// Desktop notification daemon (`org.freedesktop.Notifications`).
     pub notifications: Option<Arc<NotifyController>>,
     /// Newest notification awaiting a toast, and the toast surface.
@@ -156,6 +166,41 @@ impl ShellModel {
                 m.visualizer = None;
             }
         });
+
+        // Wallpaper picker: scan the configured folders and decode previews
+        // off the UI thread, once, the first time the sheet opens.
+        if matches!(
+            target_sheet,
+            Some(ActiveSheet::Wallpaper) | Some(ActiveSheet::Setup)
+        ) {
+            let needs_load = entity.read(cx).wallpaper_candidates.is_empty()
+                && !entity.read(cx).wallpaper_loading;
+            if needs_load {
+                entity.update(cx, |m, _| m.wallpaper_loading = true);
+                let load_model = entity.clone();
+                cx.spawn(async move |cx| {
+                    let (candidates, thumbs) = cx
+                        .background_executor()
+                        .spawn(async {
+                            let candidates = crate::backends::wallpaper_candidates_configured();
+                            let shown: Vec<std::path::PathBuf> =
+                                candidates.iter().take(18).cloned().collect();
+                            let thumbs = crate::backends::wallpaper_thumbnails(&shown);
+                            (shown, thumbs)
+                        })
+                        .await;
+                    cx.update(|cx| {
+                        load_model.update(cx, |m, cx| {
+                            m.wallpaper_candidates = candidates;
+                            m.wallpaper_thumbs = thumbs;
+                            m.wallpaper_loading = false;
+                            cx.notify();
+                        })
+                    });
+                })
+                .detach();
+            }
+        }
 
         // The workspace overview is niri's own live, zoomed-out desktop.
         if target_sheet == Some(ActiveSheet::Atlas) {
@@ -2004,6 +2049,8 @@ impl Render for SheetHostView {
             ActiveSheet::Tools => gpui_overlays::render_tools(&self.model, cx),
             ActiveSheet::Tray => gpui_overlays::render_tray(&self.model, cx),
             ActiveSheet::Settings => gpui_overlays::render_settings(&self.model, cx),
+            ActiveSheet::Wallpaper => gpui_overlays::render_wallpaper(&self.model, cx),
+            ActiveSheet::Setup => gpui_overlays::render_setup(&self.model, cx),
             ActiveSheet::WindowMenu => gpui_overlays::render_window_menu(&self.model, cx),
         };
 
@@ -2586,6 +2633,15 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                 cx.notify();
             });
         }
+        LauncherItem::Command {
+            command: LauncherCommand::OpenWallpaperPicker,
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.open_sheet(ActiveSheet::Wallpaper);
+                cx.notify();
+            });
+        }
         other => {
             model.update(cx, |m, cx| {
                 m.state.close_all_sheets();
@@ -2706,6 +2762,26 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     }
                 }
                 LauncherItem::Command {
+                    command: LauncherCommand::CopyClipboard(entry),
+                    ..
+                } => {
+                    let shown = entry.title();
+                    gpui_overlays::spawn_backend(
+                        model.clone(),
+                        cx,
+                        move || match &entry.text {
+                            Some(text) => crate::backends::write_clipboard(text),
+                            None => crate::backends::write_clipboard_image(&entry.image_bytes),
+                        },
+                        move |_, result| {
+                            Some(match result {
+                                Ok(()) => OsdFeedback::show("Copied", shown, "clip", None),
+                                Err(error) => OsdFeedback::show("Copy failed", error, "clip", None),
+                            })
+                        },
+                    );
+                }
+                LauncherItem::Command {
                     command: LauncherCommand::SetWallpaper(path),
                     ..
                 } => set_wallpaper(model, path.display().to_string(), true, cx),
@@ -2720,7 +2796,7 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
 
 /// Show `path`, regenerate the color scheme from it and (when `persist`)
 /// save it as the configured wallpaper. Decoding runs off the UI thread.
-fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: bool, cx: &mut App) {
+pub(crate) fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: bool, cx: &mut App) {
     let model = model.clone();
     cx.spawn(async move |cx| {
         let task_path = path.clone();
@@ -2743,9 +2819,31 @@ fn set_wallpaper(model: &Entity<ShellModel>, path: String, persist: bool, cx: &m
                 }
                 model.update(cx, |m, cx| {
                     m.wallpaper = path;
+                    m.wallpaper_rotated_at = Some(Instant::now());
                     m.state.refresh_theme();
                     cx.notify();
                 });
+                // Regenerate the exported app themes for the new palette.
+                let (demo, enabled, theme) = {
+                    let m = model.read(cx);
+                    (
+                        m.state.demo,
+                        m.state.export_app_theme,
+                        m.state.theme.clone(),
+                    )
+                };
+                if !demo && enabled {
+                    cx.spawn(async move |cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { crate::theme_export::export_all(&theme) })
+                            .await;
+                        if let Err(error) = result {
+                            tracing::warn!("app theme export: {error}");
+                        }
+                    })
+                    .detach();
+                }
             }
             Err(error) => {
                 ShellModel::show_osd(
@@ -2980,6 +3078,10 @@ pub fn run(
             osd_active: osd_active.clone(),
             sheet_requested_at: None,
             wallpaper,
+            wallpaper_candidates: Vec::new(),
+            wallpaper_thumbs: std::collections::BTreeMap::new(),
+            wallpaper_loading: false,
+            wallpaper_rotated_at: None,
             notifications: None,
             toast: None,
             toast_window: None,
@@ -3252,17 +3354,54 @@ pub fn run(
 
             // Follow wallpaper changes made outside the launcher (config edits,
             // the settings app): re-show and recolor within a few seconds.
+            // The same tick drives automatic rotation: when the configured
+            // interval has elapsed since the last change, advance to the
+            // next candidate and persist it, so restarts resume mid-rotation.
             let wall_model = model.clone();
             cx.spawn(async move |cx| loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
-                let configured = cx
+                let (configured, interval) = cx
                     .background_executor()
-                    .spawn(async { crate::backends::configured_wallpaper() })
+                    .spawn(async {
+                        (
+                            crate::backends::configured_wallpaper(),
+                            crate::backends::rotation_interval(),
+                        )
+                    })
                     .await;
                 cx.update(|cx| {
-                    let current = wall_model.read(cx).wallpaper.clone();
+                    let (current, last_rotated) = {
+                        let m = wall_model.read(cx);
+                        (m.wallpaper.clone(), m.wallpaper_rotated_at)
+                    };
+                    wall_model.update(cx, |m, _| {
+                        m.state.wallpaper_rotation_minutes =
+                            interval.map(|d| (d.as_secs() / 60) as u32).unwrap_or(0);
+                        if m.wallpaper_rotated_at.is_none() {
+                            m.wallpaper_rotated_at = Some(Instant::now());
+                        }
+                    });
                     if current != configured {
                         set_wallpaper(&wall_model, configured.clone(), false, cx);
+                        return;
+                    }
+                    let due =
+                        interval.is_some_and(|d| last_rotated.is_some_and(|t| t.elapsed() >= d));
+                    if due {
+                        let next_model = wall_model.clone();
+                        let cur = current.clone();
+                        cx.spawn(async move |cx| {
+                            let next = cx
+                                .background_executor()
+                                .spawn(async move { crate::backends::next_wallpaper_after(&cur) })
+                                .await;
+                            if let Some(next) = next {
+                                cx.update(|cx| {
+                                    set_wallpaper(&next_model, next.display().to_string(), true, cx)
+                                });
+                            }
+                        })
+                        .detach();
                     }
                 });
             })

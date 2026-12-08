@@ -129,6 +129,18 @@ pub fn seed_from_pixels(pixels: impl Iterator<Item = [u8; 3]>) -> Option<Seed> {
     })
 }
 
+/// Decode `path`, shrink it to fit `max_dimension` and re-encode as PNG
+/// bytes, for wallpaper-picker thumbnails generated off the UI thread.
+/// Returns `None` when the image cannot be decoded or encoded.
+pub fn thumbnail_png(path: &Path, max_dimension: u32) -> Option<Vec<u8>> {
+    use std::io::Cursor;
+    let image = image::open(path).ok()?;
+    let small = image.thumbnail(max_dimension.max(1), max_dimension.max(1));
+    let mut bytes = Cursor::new(Vec::new());
+    small.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+    Some(bytes.into_inner())
+}
+
 /// Decode `path`, downsample it and extract its seed color.
 pub fn seed_from_image(path: &Path) -> Option<Seed> {
     let image = image::open(path).ok()?;
@@ -264,6 +276,23 @@ mod tests {
 
         let grey = std::iter::repeat_n([128, 128, 128], 500);
         assert_eq!(seed_from_pixels(grey), None);
+    }
+
+    #[test]
+    fn thumbnail_png_shrinks_and_rejects_undecodable_images() {
+        assert_eq!(
+            thumbnail_png(Path::new("/nonexistent/hyprlume.jpg"), 64),
+            None
+        );
+        let dir = std::env::temp_dir().join(format!("hyprlume-thumb-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.png");
+        let image = image::RgbaImage::new(64, 48);
+        image.save(&path).unwrap();
+        let thumb = thumbnail_png(&path, 16).expect("thumbnail");
+        let decoded = image::load_from_memory(&thumb).unwrap();
+        assert!(decoded.width() <= 16 && decoded.height() <= 16);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

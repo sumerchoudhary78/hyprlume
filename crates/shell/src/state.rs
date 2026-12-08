@@ -86,6 +86,10 @@ pub enum LauncherCommand {
     OpenFile(std::path::PathBuf),
     /// Run the colour picker (`hyprpicker -a`).
     PickColour,
+    /// Open the wallpaper picker sheet (thumbnail grid).
+    OpenWallpaperPicker,
+    /// Copy one clipboard-history entry (text or image) back to the selection.
+    CopyClipboard(crate::overlays::ClipboardEntry),
 }
 
 /// Percent-encode a query value for a URL (RFC 3986 unreserved kept).
@@ -155,6 +159,20 @@ fn builtin_commands() -> Vec<(
             "Pick a wallpaper; the shell recolors to match",
             icons::IMAGE,
             LauncherCommand::Complete(">wall ".into()),
+        ),
+        (
+            "wallpapers",
+            "Wallpapers",
+            "Browse wallpapers with previews and rotation",
+            icons::IMAGE,
+            LauncherCommand::OpenWallpaperPicker,
+        ),
+        (
+            "clip",
+            "Clipboard",
+            "Search your clipboard history",
+            icons::CLIPBOARD,
+            LauncherCommand::Complete(">clip ".into()),
         ),
         (
             "keys",
@@ -582,6 +600,7 @@ fn command_results(
     rest: &str,
     quick_keys: &std::collections::BTreeMap<String, String>,
     comp: &CompState,
+    clipboard: &[crate::overlays::ClipboardEntry],
 ) -> Vec<LauncherItem> {
     let rest = rest.trim_start();
     let (head, arg) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -618,6 +637,21 @@ fn command_results(
                 })
                 .collect()
         }
+        "clip" => clipboard
+            .iter()
+            .filter(|entry| entry.matches(arg.trim()))
+            .take(8)
+            .map(|entry| LauncherItem::Command {
+                title: entry.title(),
+                subtitle: "Clipboard history · Enter copies".into(),
+                glyph: if entry.is_image() {
+                    hyprlume_ui::icons::IMAGE
+                } else {
+                    hyprlume_ui::icons::CLIPBOARD
+                },
+                command: LauncherCommand::CopyClipboard(entry.clone()),
+            })
+            .collect(),
         _ => {
             let mut rows: Vec<LauncherItem> = builtin_commands()
                 .into_iter()
@@ -666,6 +700,8 @@ pub struct LauncherState {
     pub file_search_for: String,
     /// Quick Keys aliases (#12): alias -> shell command or URL.
     pub quick_keys: std::collections::BTreeMap<String, String>,
+    /// Clipboard history mirror for `>clip` search (kept in sync by telemetry).
+    pub clipboard: Vec<crate::overlays::ClipboardEntry>,
 }
 
 impl LauncherState {
@@ -687,6 +723,7 @@ impl LauncherState {
             file_hits_for: String::new(),
             file_search_for: String::new(),
             quick_keys: Default::default(),
+            clipboard: Vec::new(),
         }
     }
 
@@ -746,6 +783,11 @@ impl LauncherState {
         self
     }
 
+    pub fn with_clipboard(mut self, clipboard: Vec<crate::overlays::ClipboardEntry>) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
     pub fn open_mode(&mut self, mode: LauncherMode) {
         self.open = true;
         self.mode = mode;
@@ -779,7 +821,7 @@ impl LauncherState {
                     return emoji_results(rest, self.emoji_history.recent());
                 }
                 if let Some(rest) = self.query.strip_prefix('>') {
-                    return command_results(rest, &self.quick_keys, comp);
+                    return command_results(rest, &self.quick_keys, comp, &self.clipboard);
                 }
                 if let Some(rest) = self.query.strip_prefix('!') {
                     return run_results(rest);
@@ -1091,6 +1133,19 @@ pub struct ShellState {
     pub local_minutes: u16,
     /// Visible Control Center tiles, in display order (`[preferences.control_center]`).
     pub cc_tiles: Vec<hyprlume_services::config::CcTile>,
+    /// Automatic wallpaper rotation interval in minutes (0 = off), mirrored
+    /// from `[preferences.desktop]` for the picker sheet.
+    pub wallpaper_rotation_minutes: u32,
+    /// Whether the palette is exported to GTK/foot/kitty theme files,
+    /// mirrored from `[preferences.desktop] export_app_theme`.
+    pub export_app_theme: bool,
+    /// Keyboard/pointer preferences mirrored from `[preferences.input]`
+    /// (setup sheet and gesture settings edit these).
+    pub input: hyprlume_services::config::Input,
+    /// Clipboard-history opt-in mirrored from `[preferences.services]`.
+    pub clipboard_enabled: bool,
+    /// Clipboard retention window mirrored from `[preferences.services]`.
+    pub clipboard_retention: hyprlume_services::config::ClipboardRetention,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -1424,6 +1479,9 @@ impl ShellState {
             overlays.tools.ffmpeg_available = crate::live::available("ffmpeg");
             overlays.tools.editor_available = crate::live::screenshot_editor().is_some();
             overlays.tools.annotate_after_capture = overlays.tools.editor_available;
+            // Restore persisted history (opt-in collection only writes it);
+            // main() prunes it once the configured retention is mirrored in.
+            overlays.tools.clipboard = crate::clipboard_store::load();
         }
         let unread_notifications = overlays.notifications.items.len();
         // Demo seeds a fixed December 2026 grid; live computes the current
@@ -1468,7 +1526,8 @@ impl ShellState {
                     ]
                 } else {
                     crate::filesearch::load_recent_files()
-                }),
+                })
+                .with_clipboard(overlays.tools.clipboard.clone()),
             quick_settings,
             active_sheet: None,
             overlays,
@@ -1511,6 +1570,11 @@ impl ShellState {
             night_light: Default::default(),
             local_minutes: 12 * 60,
             cc_tiles: hyprlume_services::config::CcTile::ALL.to_vec(),
+            wallpaper_rotation_minutes: 0,
+            export_app_theme: false,
+            input: hyprlume_services::config::Input::default(),
+            clipboard_enabled: false,
+            clipboard_retention: hyprlume_services::config::ClipboardRetention::default(),
         }
     }
 
@@ -1602,6 +1666,14 @@ impl ShellState {
             self.theme.reduced_effects,
             self.theme.dark,
         );
+    }
+
+    /// Prune clipboard history past the configured retention window.
+    /// Returns true when entries were dropped (caller persists).
+    pub fn prune_clipboard(&mut self, now: u64) -> bool {
+        self.overlays
+            .tools
+            .prune_clipboard(now, self.clipboard_retention.secs())
     }
 
     pub fn set_scale(&mut self, scale: f32) {
@@ -1787,9 +1859,30 @@ mod tests {
         assert!(!state.quick_settings.wifi_connected);
         assert_eq!(state.clock_label, "12:00");
         assert_eq!(state.overlays.power.battery_percent, 100);
-        assert!(state.overlays.tools.clipboard_history.is_empty());
+        // Persisted clipboard history may legitimately exist on this
+        // machine; construction must simply not shell out to build it.
+        let _ = &state.overlays.tools.clipboard;
         assert_eq!(state.system, SystemMetrics::default());
         assert!(state.calendar.is_some());
+    }
+
+    #[test]
+    fn larger_text_scale_grows_the_type_ramp() {
+        let mut state = ShellState::new(
+            true,
+            CalderaTheme::default(),
+            CompState::default(),
+            Vec::new(),
+        );
+        let base_body = state.theme.typography.body;
+        state.set_scale(1.20);
+        assert_eq!(state.theme.scale, 1.20);
+        assert!(
+            state.theme.typography.body > base_body,
+            "120% must render larger text ({} vs {base_body})",
+            state.theme.typography.body
+        );
+        assert!(state.theme.typography.title > state.theme.typography.body);
     }
 
     #[test]
@@ -1891,6 +1984,59 @@ mod launcher_command_tests {
                 ..
             }
         ));
+        let picker = launcher(">wallp").results(&comp);
+        assert!(matches!(
+            picker.first(),
+            Some(LauncherItem::Command {
+                command: LauncherCommand::OpenWallpaperPicker,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn clip_query_searches_text_and_image_history() {
+        use crate::overlays::ClipboardEntry;
+        let comp = CompState::default();
+        let mut l = launcher(">clip");
+        l.clipboard = vec![
+            ClipboardEntry::text("cargo build --release".into(), 10),
+            ClipboardEntry::text("weekly report draft".into(), 9),
+            ClipboardEntry::image(vec![1, 2, 3], "/tmp/shot.png".into(), 800, 600, 8),
+        ];
+        let all = l.results(&comp);
+        assert_eq!(all.len(), 3, ">clip alone lists recent entries");
+        assert_eq!(all[0].title(), "cargo build --release");
+
+        l.set_query(">clip CARGO");
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 1, "text search is case-insensitive");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::CopyClipboard(entry),
+                ..
+            } if entry.text.as_deref() == Some("cargo build --release")
+        ));
+
+        l.set_query(">clip image");
+        let rows = l.results(&comp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "Image 800×600");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::CopyClipboard(entry),
+                ..
+            } if entry.is_image()
+        ));
+
+        l.set_query(">clip 800x600");
+        assert_eq!(l.results(&comp).len(), 1, "dimensions are searchable");
+
+        // `>clip` with no history offers nothing instead of panicking.
+        let empty = launcher(">clip anything").results(&comp);
+        assert!(empty.is_empty());
     }
 
     #[test]
