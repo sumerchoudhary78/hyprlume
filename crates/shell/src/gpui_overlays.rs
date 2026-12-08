@@ -2337,7 +2337,12 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     }
 
     let mut scales = div().flex().gap(px(8.0));
-    for (val, label) in [(0.90_f32, "90%"), (1.00, "100%"), (1.10, "110%")] {
+    for (val, label) in [
+        (0.90_f32, "90%"),
+        (1.00, "100%"),
+        (1.10, "110%"),
+        (1.20, "120%"),
+    ] {
         let model_s = model.clone();
         let active = (scale - val).abs() < 0.03;
         scales = scales.child(chip(theme, label, active).on_mouse_down(
@@ -2383,6 +2388,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     let model_hc = model.clone();
     let model_wall = model.clone();
     let model_theme = model.clone();
+    let model_text = model.clone();
 
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
@@ -2596,6 +2602,88 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("INTERFACE SCALE"),
                 )
                 .child(scales),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("ACCESSIBILITY"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            chip(
+                                theme,
+                                if scale >= 1.18 {
+                                    "Larger text · On (120%)"
+                                } else {
+                                    "Larger text · Off"
+                                },
+                                scale >= 1.18,
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let model_t = model_text.clone();
+                                let (demo, accent, reduced, high_contrast, scale) =
+                                    model_t.update(cx, |m, cx| {
+                                        let next = if m.state.theme.scale >= 1.18 {
+                                            1.0
+                                        } else {
+                                            1.20
+                                        };
+                                        m.state.set_scale(next);
+                                        cx.notify();
+                                        (
+                                            m.state.demo,
+                                            m.state.theme.accent_kind,
+                                            m.state.theme.reduced_effects,
+                                            m.state.theme.high_contrast,
+                                            m.state.theme.scale,
+                                        )
+                                    });
+                                ShellModel::show_osd(
+                                    &model_t,
+                                    OsdFeedback::show(
+                                        "Text size",
+                                        if scale >= 1.18 {
+                                            "Larger text on (120%)"
+                                        } else {
+                                            "Text size 100%"
+                                        },
+                                        "settings",
+                                        None,
+                                    ),
+                                    cx,
+                                );
+                                if !demo {
+                                    persist_appearance(
+                                        model_t.clone(),
+                                        accent,
+                                        reduced,
+                                        high_contrast,
+                                        scale,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(
+                                    "Grayscale and colour-blind filters need compositor support; hyprlume-comp does not expose them yet. High contrast is under Motion & Contrast.",
+                                ),
+                        ),
+                ),
         )
 }
 
@@ -3705,7 +3793,12 @@ fn appearance_panel(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> 
     }
 
     let mut scales = div().flex().gap(px(8.0));
-    for (value, label) in [(0.90_f32, "90%"), (1.00, "100%"), (1.10, "110%")] {
+    for (value, label) in [
+        (0.90_f32, "90%"),
+        (1.00, "100%"),
+        (1.10, "110%"),
+        (1.20, "120%"),
+    ] {
         let model_scale = model.clone();
         let active = (scale - value).abs() < 0.03;
         scales = scales.child(chip(&theme, label, active).on_mouse_down(

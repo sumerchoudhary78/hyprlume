@@ -1112,6 +1112,25 @@ mod tests {
     }
 
     #[test]
+    fn larger_text_scale_grows_the_type_ramp() {
+        let mut state = ShellState::new(
+            true,
+            CalderaTheme::default(),
+            CompState::default(),
+            Vec::new(),
+        );
+        let base_body = state.theme.typography.body;
+        state.set_scale(1.20);
+        assert_eq!(state.theme.scale, 1.20);
+        assert!(
+            state.theme.typography.body > base_body,
+            "120% must render larger text ({} vs {base_body})",
+            state.theme.typography.body
+        );
+        assert!(state.theme.typography.title > state.theme.typography.body);
+    }
+
+    #[test]
     fn system_metrics_default_and_sample_are_sane() {
         let default = SystemMetrics::default();
         assert_eq!(default.memory_used_mib, 0);
