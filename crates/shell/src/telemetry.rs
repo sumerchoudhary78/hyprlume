@@ -157,9 +157,10 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
     if let Some(brightness) = snapshot.brightness {
         state.quick_settings.set_brightness(brightness);
     }
-    if let Some(profile) = snapshot.power_profile {
-        state.overlays.power.profile = profile;
-    }
+    state
+        .overlays
+        .power
+        .apply_profile_snapshot(snapshot.power_profile);
     if let Some((used_mib, total_mib, percent)) = snapshot.memory {
         state.system.memory_used_mib = used_mib;
         state.system.memory_total_mib = total_mib;
@@ -311,6 +312,7 @@ mod tests {
         assert!(!state.overlays.power.charging);
         assert_eq!(state.quick_settings.brightness_percent, 55);
         assert_eq!(state.overlays.power.profile, PowerProfileKind::Performance);
+        assert!(state.overlays.power.profile_available);
 
         assert!(state.overlays.connections.wifi_enabled);
         assert_eq!(state.overlays.connections.networks.len(), 1);
@@ -358,6 +360,10 @@ mod tests {
         assert_eq!(state.overlays.power.battery_percent, 84);
         assert_eq!(state.quick_settings.brightness_percent, 55);
         assert_eq!(state.overlays.power.profile, PowerProfileKind::Performance);
+        assert!(
+            !state.overlays.power.profile_available,
+            "a poll without a profile hides the control when the daemon is gone"
+        );
 
         // The Wi-Fi scan is authoritative, so stale networks disappear.
         assert!(state.overlays.connections.networks.is_empty());
