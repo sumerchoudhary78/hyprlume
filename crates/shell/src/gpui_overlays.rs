@@ -17,7 +17,7 @@ use crate::overlays::{
 use crate::state::{OsdFeedback, ShellState};
 use gpui::{
     div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Styled,
+    ParentElement, StatefulInteractiveElement, Styled,
 };
 use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
 use hyprlume_services::config::{Accent, ClipboardRetention};
@@ -198,6 +198,10 @@ fn toggle_app_theme_export(model: &Entity<ShellModel>, cx: &mut gpui::App) {
         },
     );
 }
+
+/// Tallest the Settings body gets before it scrolls (fits a 1080p screen
+/// under the bar with the header).
+pub(crate) const SETTINGS_BODY_MAX_HEIGHT: f32 = 820.0;
 
 /// Width shared by every side sheet, so drawers line up as they swap.
 const SHEET_WIDTH: f32 = 460.0;
@@ -3233,6 +3237,15 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
             "CALDERA PRISM".into(),
             true,
         ))
+        // Settings outgrew the screen: everything under the header scrolls.
+        .child(
+            div()
+                .id("settings-body")
+                .overflow_y_scroll()
+                .max_h(px(SETTINGS_BODY_MAX_HEIGHT))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
         .child(
             div()
                 .flex()
@@ -3671,6 +3684,7 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                                 ),
                         ),
                 ),
+        )
         )
 }
 
