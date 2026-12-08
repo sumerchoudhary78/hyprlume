@@ -89,7 +89,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
     match sheet {
         ActiveSheet::Atlas => gpui::size(px(888.0), px(264.0)),
         ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
-        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(540.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(610.0)),
         ActiveSheet::Dashboard(tab) => match tab {
             DashboardTab::Dashboard => gpui::size(px(760.0), px(520.0)),
             DashboardTab::Media => gpui::size(px(700.0), px(500.0)),
@@ -126,6 +126,10 @@ pub struct ShellModel {
     pub visualizer: Option<crate::visualizer::Visualizer>,
     /// Which readings the bar modules need; the bar workers follow it.
     pub bar_wants: tokio::sync::watch::Sender<crate::bar_status::Wants>,
+    /// Night Light gamma daemon, alive only while the tile is on.
+    pub night_light_child: Option<std::process::Child>,
+    /// `systemd-inhibit` helper, alive only while Keep Awake is on.
+    pub keep_awake_child: Option<std::process::Child>,
 }
 
 impl ShellModel {
@@ -2482,6 +2486,8 @@ pub fn run(
             toast_window: None,
             visualizer: None,
             bar_wants,
+            night_light_child: None,
+            keep_awake_child: None,
         });
 
         // Bar modules: fast readings (graphs, privacy, Caps Lock) and the

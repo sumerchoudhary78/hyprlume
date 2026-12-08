@@ -375,6 +375,67 @@ pub fn toggle_bluetooth(model: &Entity<ShellModel>, cx: &mut App) {
     );
 }
 
+/// Toggle Night Light. Optimistic like the power profile: the tile flips at
+/// once, the gamma daemon starts/stops off-thread (its `Child` is kept in the
+/// model while on), and a spawn failure reverts the tile with an OSD.
+pub fn toggle_night_light(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, turning_on, schedule) = model.update(cx, |m, cx| {
+        m.state.quick_settings.night_light = !m.state.quick_settings.night_light;
+        cx.notify();
+        (
+            m.state.demo,
+            m.state.quick_settings.night_light,
+            m.state.night_light.clone(),
+        )
+    });
+    if demo {
+        return;
+    }
+    if !turning_on {
+        let child = model.update(cx, |m, _| m.night_light_child.take());
+        match child {
+            Some(child) => spawn_backend(
+                model.clone(),
+                cx,
+                move || crate::backends::terminate_child(child),
+                |_m, ()| None,
+            ),
+            None => {}
+        }
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Night light", "Off", "display", None),
+            cx,
+        );
+        return;
+    }
+    let window = schedule.window_label();
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || {
+            let tool = crate::backends::night_light_tool()
+                .ok_or_else(|| "Install wlsunset or gammastep to use Night Light".to_owned())?;
+            crate::backends::start_night_light(tool, &schedule)
+        },
+        move |m, result| match result {
+            Ok(child) => {
+                m.night_light_child = Some(child);
+                Some(OsdFeedback::show("Night light", window, "display", None))
+            }
+            Err(error) => {
+                m.state.quick_settings.night_light = false;
+                Some(OsdFeedback::show(
+                    "Night light failed",
+                    error,
+                    "display",
+                    None,
+                ))
+            }
+        },
+    );
+}
+
 /// Focus (do not disturb): silence notification toasts.
 pub fn toggle_focus(model: &Entity<ShellModel>, cx: &mut App) {
     model.update(cx, |m, cx| {

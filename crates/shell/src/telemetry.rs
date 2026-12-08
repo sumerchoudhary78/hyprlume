@@ -45,6 +45,8 @@ pub struct LiveTelemetrySnapshot {
     pub load_1m: Option<String>,
     /// Current-month grid for the dashboard calendar.
     pub calendar: Option<crate::live::MonthCalendar>,
+    /// Local minutes since midnight, for the Night Light schedule detail.
+    pub local_minutes: Option<u16>,
 }
 
 /// Requests the UI can send to the telemetry worker.
@@ -142,6 +144,7 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         uptime_label: crate::live::read_proc_uptime(),
         load_1m: crate::live::read_proc_loadavg(),
         calendar: Some(crate::live::current_month_calendar()),
+        local_minutes: Some(crate::live::local_minutes_now()),
     }
 }
 
@@ -176,6 +179,9 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
     }
     if let Some(calendar) = snapshot.calendar {
         state.calendar = Some(calendar);
+    }
+    if let Some(minutes) = snapshot.local_minutes {
+        state.local_minutes = minutes;
     }
 
     // The scan is authoritative: an empty list clears stale networks, and an
@@ -298,6 +304,7 @@ mod tests {
             uptime_label: Some("2h 14m".into()),
             load_1m: Some("0.42".into()),
             calendar: Some(crate::live::build_month_calendar(2026, 12, Some(7)).unwrap()),
+            local_minutes: Some(22 * 60 + 5),
         }
     }
 
@@ -360,6 +367,7 @@ mod tests {
             (calendar.year, calendar.month, calendar.today),
             (2026, 12, Some(7))
         );
+        assert_eq!(state.local_minutes, 22 * 60 + 5);
     }
 
     #[test]

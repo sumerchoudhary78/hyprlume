@@ -361,6 +361,36 @@ pub fn build_month_calendar(year: i32, month: u32, today: Option<u32>) -> Option
     })
 }
 
+/// Parse `date "+%H %M"` output into minutes since local midnight.
+pub fn parse_local_minutes(hour_raw: &str, minute_raw: &str) -> Option<u16> {
+    let hour: u16 = hour_raw.trim().parse().ok()?;
+    let minute: u16 = minute_raw.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+/// Local minutes since midnight via `date`, falling back to UTC epoch minutes.
+pub fn local_minutes_now() -> u16 {
+    if let Ok(out) = Command::new("date").args(["+%H", "+%M"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(hour), Some(minute)) = (parts.next(), parts.next()) {
+                if let Some(minutes) = parse_local_minutes(hour, minute) {
+                    return minutes;
+                }
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs / 60) % 1440) as u16
+}
+
 /// Today's local date, via `date` when available and UTC epoch days otherwise.
 pub fn local_today() -> (i32, u32, u32) {
     if let Ok(out) = Command::new("date").arg("+%Y %m %d").output() {
@@ -559,6 +589,17 @@ no:Plain Network:48:--
         assert_eq!(nets[2].ssid, "Plain Network");
         assert_eq!(nets[2].signal, 48);
         assert!(!nets[2].secured);
+    }
+
+    #[test]
+    fn parses_local_minutes_since_midnight() {
+        assert_eq!(parse_local_minutes("07", "05"), Some(425));
+        assert_eq!(parse_local_minutes("0", "0"), Some(0));
+        assert_eq!(parse_local_minutes("23", "59"), Some(1439));
+        assert_eq!(parse_local_minutes("24", "00"), None);
+        assert_eq!(parse_local_minutes("12", "60"), None);
+        assert_eq!(parse_local_minutes("noon", "0"), None);
+        assert!((0..1440).contains(&local_minutes_now()));
     }
 
     #[test]

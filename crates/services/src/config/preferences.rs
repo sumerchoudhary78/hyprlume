@@ -11,6 +11,84 @@ pub struct Preferences {
     pub input: super::Input,
     pub desktop: super::DesktopPreferences,
     pub bar: Bar,
+    pub night_light: NightLight,
+}
+
+/// Fixed-time warm-colour schedule (`[preferences.night_light]`), applied by
+/// `wlsunset`/`gammastep` when the Night Light tile is on.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NightLight {
+    /// Evening switch to the warm temperature, `HH:MM` local time.
+    pub sunset: String,
+    /// Morning return to daylight, `HH:MM` local time.
+    pub sunrise: String,
+    /// Night colour temperature in Kelvin.
+    pub temperature: u16,
+}
+
+impl Default for NightLight {
+    fn default() -> Self {
+        Self {
+            sunset: "20:00".into(),
+            sunrise: "07:00".into(),
+            temperature: 3500,
+        }
+    }
+}
+
+/// Parse an `HH:MM` local time into minutes since midnight.
+pub fn parse_hhmm(value: &str) -> Option<u16> {
+    let (hour, minute) = value.trim().split_once(':')?;
+    let hour: u16 = hour.parse().ok()?;
+    let minute: u16 = minute.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+impl NightLight {
+    pub fn sunset_minutes(&self) -> Option<u16> {
+        parse_hhmm(&self.sunset)
+    }
+
+    pub fn sunrise_minutes(&self) -> Option<u16> {
+        parse_hhmm(&self.sunrise)
+    }
+
+    /// Whether `now_minutes` (since local midnight) falls in the night window
+    /// that wraps past midnight from sunset to sunrise. Equal times never
+    /// count as night.
+    pub fn is_night_at(&self, now_minutes: u16) -> bool {
+        let (Some(sunset), Some(sunrise)) = (self.sunset_minutes(), self.sunrise_minutes()) else {
+            return false;
+        };
+        let window = (i32::from(sunrise) - i32::from(sunset)).rem_euclid(1440);
+        let elapsed = (i32::from(now_minutes) - i32::from(sunset)).rem_euclid(1440);
+        window > 0 && elapsed < window
+    }
+
+    /// `20:00–07:00` window label for the tile detail.
+    pub fn window_label(&self) -> String {
+        format!("{}–{}", self.sunset, self.sunrise)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.sunset_minutes().is_some(),
+            "Night light sunset must be HH:MM"
+        );
+        ensure!(
+            self.sunrise_minutes().is_some(),
+            "Night light sunrise must be HH:MM"
+        );
+        ensure!(
+            (1000..=6500).contains(&self.temperature),
+            "Night light temperature must be 1000–6500 K"
+        );
+        Ok(())
+    }
 }
 
 /// A piece of the top bar.
@@ -233,6 +311,7 @@ impl Preferences {
         self.input.validate()?;
         self.desktop.validate()?;
         self.bar.validate()?;
+        self.night_light.validate()?;
         ensure!(
             self.appearance.scale.is_finite() && (0.85..=1.2).contains(&self.appearance.scale),
             "UI scale must be between 0.85 and 1.2"
@@ -318,6 +397,41 @@ mod bar_tests {
             right: Vec::new(),
         };
         assert!(bar.validate().is_err());
+    }
+
+    #[test]
+    fn night_light_schedule_validates_and_wraps_past_midnight() {
+        use super::NightLight;
+        let night = NightLight::default();
+        assert!(night.validate().is_ok());
+        assert_eq!(night.window_label(), "20:00–07:00");
+        // 20:00–07:00 window: evening and early morning are night, midday is not.
+        assert!(night.is_night_at(20 * 60));
+        assert!(night.is_night_at(23 * 60));
+        assert!(night.is_night_at(0));
+        assert!(night.is_night_at(6 * 60 + 59));
+        assert!(!night.is_night_at(7 * 60));
+        assert!(!night.is_night_at(12 * 60));
+        assert!(!night.is_night_at(19 * 60 + 59));
+
+        let mut bad = NightLight::default();
+        bad.sunset = "8pm".into();
+        assert!(bad.validate().is_err());
+        bad.sunset = "24:00".into();
+        assert!(bad.validate().is_err());
+        bad.sunset = "20:00".into();
+        bad.temperature = 900;
+        assert!(bad.validate().is_err());
+        bad.temperature = 3500;
+        bad.sunrise = bad.sunset.clone();
+        assert!(!bad.is_night_at(21 * 60), "equal times are never night");
+
+        let prefs: Preferences = toml::from_str(
+            "[night_light]\nsunset = \"21:30\"\nsunrise = \"06:45\"\ntemperature = 3000\n",
+        )
+        .expect("night light prefs");
+        assert_eq!(prefs.night_light.temperature, 3000);
+        assert!(prefs.night_light.is_night_at(22 * 60));
     }
 
     #[test]

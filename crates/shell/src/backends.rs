@@ -11,7 +11,7 @@
 
 use crate::overlays::{BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem};
 use hyprlume_services::audio::{parse_wpctl_volume, AppStream, AudioDevice, MediaPlayer};
-use hyprlume_services::config::{Accent, Config};
+use hyprlume_services::config::{Accent, Config, NightLight};
 use serde::Deserialize;
 use std::{
     io::{Read, Write},
@@ -1004,6 +1004,115 @@ pub fn persist_wallpaper(path: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Night Light (wlsunset / gammastep)
+// ---------------------------------------------------------------------------
+
+/// Gamma tool driving the Night Light tile, in preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NightLightTool {
+    WlSunset,
+    GammaStep,
+}
+
+impl NightLightTool {
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::WlSunset => "wlsunset",
+            Self::GammaStep => "gammastep",
+        }
+    }
+}
+
+/// Is `path` an executable regular file? (PATH probe without shelling out.)
+fn is_executable_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).map_or(false, |meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// First installed gamma tool on `PATH`, preferring `wlsunset` (it honours
+/// fixed sunset/sunrise times; `gammastep` needs a location/config for them).
+pub fn night_light_tool() -> Option<NightLightTool> {
+    night_light_tool_in(std::env::var_os("PATH").as_deref(), |dir, program| {
+        is_executable_file(&dir.join(program))
+    })
+}
+
+fn night_light_tool_in(
+    path_var: Option<&std::ffi::OsStr>,
+    mut exists: impl FnMut(&std::path::Path, &str) -> bool,
+) -> Option<NightLightTool> {
+    let path_var = path_var?;
+    for tool in [NightLightTool::WlSunset, NightLightTool::GammaStep] {
+        for dir in std::env::split_paths(path_var) {
+            if exists(&dir, tool.program()) {
+                return Some(tool);
+            }
+        }
+    }
+    None
+}
+
+/// Command line for the scheduled daemon. `wlsunset -s/-S` take the fixed
+/// config times; `gammastep` takes only temperatures on the CLI (custom
+/// times need its config file), so its schedule falls back to its default.
+pub fn night_light_args(tool: NightLightTool, schedule: &NightLight) -> Vec<String> {
+    match tool {
+        NightLightTool::WlSunset => vec![
+            "-s".into(),
+            schedule.sunrise.clone(),
+            "-S".into(),
+            schedule.sunset.clone(),
+            "-t".into(),
+            schedule.temperature.to_string(),
+            "-T".into(),
+            "6500".into(),
+        ],
+        NightLightTool::GammaStep => vec![
+            "-O".into(),
+            schedule.temperature.to_string(),
+            "-P".into(),
+            "6500".into(),
+        ],
+    }
+}
+
+/// Start the gamma daemon, returning the child the model must keep alive.
+/// The child runs in its own process group so stopping it never signals the
+/// shell; callers keep the handle and terminate it on toggle-off.
+pub fn start_night_light(tool: NightLightTool, schedule: &NightLight) -> Result<Child, String> {
+    let mut command = Command::new(tool.program());
+    command
+        .args(night_light_args(tool, schedule))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("{}: {error}", tool.program()))
+}
+
+/// Kill a long-lived helper child and reap it. Off-the-UI-thread work only.
+pub fn terminate_child(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// ---------------------------------------------------------------------------
 // Settings persistence
 // ---------------------------------------------------------------------------
 
@@ -1347,6 +1456,45 @@ Audio
         // Byte length is larger than the character cap: the slice stayed on a
         // UTF-8 boundary instead of panicking or truncating mid-character.
         assert_eq!(capped.len(), CLIPBOARD_LIMIT * 'é'.len_utf8());
+    }
+
+    #[test]
+    fn night_light_prefers_wlsunset_and_builds_scheduled_args() {
+        use hyprlume_services::config::NightLight;
+        let both = |dir: &std::path::Path, program: &str| {
+            dir.join(program).to_string_lossy().contains("wl") || program == "gammastep"
+        };
+        let path = std::env::temp_dir();
+        // Probe logic: wlsunset wins when both exist, gammastep is the fallback.
+        assert_eq!(
+            night_light_tool_in(Some(path.as_os_str()), both),
+            Some(NightLightTool::WlSunset)
+        );
+        let only_gamma = |_: &std::path::Path, program: &str| program == "gammastep";
+        assert_eq!(
+            night_light_tool_in(Some(path.as_os_str()), only_gamma),
+            Some(NightLightTool::GammaStep)
+        );
+        assert_eq!(
+            night_light_tool_in(Some(path.as_os_str()), |_, _| false),
+            None
+        );
+        assert_eq!(night_light_tool_in(None, both), None);
+
+        let schedule = NightLight {
+            sunset: "20:00".into(),
+            sunrise: "07:00".into(),
+            temperature: 3500,
+        };
+        assert_eq!(
+            night_light_args(NightLightTool::WlSunset, &schedule),
+            ["-s", "07:00", "-S", "20:00", "-t", "3500", "-T", "6500"]
+        );
+        assert_eq!(
+            night_light_args(NightLightTool::GammaStep, &schedule),
+            ["-O", "3500", "-P", "6500"]
+        );
+        assert_eq!(NightLightTool::WlSunset.program(), "wlsunset");
     }
 
     #[test]

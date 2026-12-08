@@ -226,6 +226,30 @@ fn side_tiles(model: &Entity<ShellModel>, cx: &App) -> gpui::Div {
         )
 }
 
+/// Row of system tiles under the top modules (Night Light for now; hidden as
+/// a whole when no tile applies, e.g. without a gamma tool installed).
+fn system_tiles(model: &Entity<ShellModel>, cx: &App) -> Option<gpui::Div> {
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let qs = &state.quick_settings;
+    if !qs.night_light_available {
+        return None;
+    }
+    let model_night = model.clone();
+    let tile = small_tile(
+        theme,
+        icons::SUN_MOON,
+        "Night light",
+        qs.night_light_detail(&state.night_light, state.local_minutes),
+        qs.night_light,
+    )
+    .flex_1()
+    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        controls::toggle_night_light(&model_night, cx);
+    });
+    Some(div().flex().gap(px(GAP)).child(tile))
+}
+
 fn slider_module(
     theme: &CalderaTheme,
     title: &'static str,
@@ -755,6 +779,7 @@ pub fn render(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gp
                 .child(connectivity_module(model, cx))
                 .child(side_tiles(model, cx)),
         )
+        .when_some(system_tiles(model, cx), |el, row| el.child(row))
         .child(slider_module(
             &theme,
             "Display",

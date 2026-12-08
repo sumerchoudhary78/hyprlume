@@ -602,6 +602,10 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// Fixed-time Night Light schedule from `[preferences.night_light]`.
+    pub night_light: hyprlume_services::config::NightLight,
+    /// Local minutes since midnight, refreshed by telemetry (720 = noon at boot).
+    pub local_minutes: u16,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -833,6 +837,8 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            night_light: Default::default(),
+            local_minutes: 12 * 60,
         }
     }
 
