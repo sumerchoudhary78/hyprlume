@@ -56,6 +56,7 @@ pub const SPARKLES: &str = "\u{e412}";
 pub const MUSIC: &str = "\u{e122}";
 pub const ZAP: &str = "\u{e1b4}";
 pub const GAUGE: &str = "\u{e1bf}";
+pub const LEAF: &str = "\u{e2de}";
 pub const MIC: &str = "\u{e118}";
 pub const MIC_OFF: &str = "\u{e119}";
 pub const HEADPHONES: &str = "\u{e0f1}";
@@ -133,6 +134,7 @@ mod tests {
             assert!(is_icon(icon), "{legacy}");
         }
         assert_eq!(resolve(X), Some(X));
+        assert_eq!(resolve(LEAF), Some(LEAF));
         assert_eq!(resolve("Apps"), None);
     }
 }

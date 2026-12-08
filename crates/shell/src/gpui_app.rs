@@ -87,7 +87,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
     match sheet {
         ActiveSheet::Atlas => gpui::size(px(888.0), px(264.0)),
         ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
-        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(440.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(540.0)),
         ActiveSheet::Dashboard(tab) => match tab {
             DashboardTab::Dashboard => gpui::size(px(760.0), px(520.0)),
             DashboardTab::Media => gpui::size(px(700.0), px(500.0)),

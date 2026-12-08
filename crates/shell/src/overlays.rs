@@ -331,11 +331,33 @@ pub enum PowerProfileKind {
 }
 
 impl PowerProfileKind {
+    /// Every profile, in segmented-control order.
+    pub const ALL: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::PowerSaver => "Power saver",
             Self::Balanced => "Balanced",
             Self::Performance => "Performance",
+        }
+    }
+
+    /// Name power-profiles-daemon uses for this profile (`powerprofilesctl set`).
+    pub const fn daemon_name(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    /// Parse a daemon-reported profile name, tolerating case and spacing.
+    pub fn from_daemon_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "power-saver" | "power_saver" | "power saver" => Some(Self::PowerSaver),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            _ => None,
         }
     }
 }
@@ -421,6 +443,9 @@ pub struct PowerOverlayState {
     pub battery_percent: u8,
     pub charging: bool,
     pub profile: PowerProfileKind,
+    /// Whether power-profiles-daemon answered the last read. The segmented
+    /// profile control hides entirely while this is false.
+    pub profile_available: bool,
     pub pending_confirm: Option<PendingPowerAction>,
 }
 
@@ -430,6 +455,7 @@ impl Default for PowerOverlayState {
             battery_percent: 100,
             charging: true,
             profile: PowerProfileKind::Balanced,
+            profile_available: false,
             pending_confirm: None,
         }
     }
@@ -441,7 +467,39 @@ impl PowerOverlayState {
             battery_percent: 84,
             charging: false,
             profile: PowerProfileKind::Balanced,
+            profile_available: true,
             pending_confirm: None,
+        }
+    }
+
+    /// Fold one daemon reading into the state: `Some` marks the daemon
+    /// available and selects its active profile; `None` hides the control but
+    /// keeps the last known profile, so a transient read failure does not
+    /// rewrite history.
+    pub fn apply_profile_snapshot(&mut self, profile: Option<PowerProfileKind>) {
+        self.profile_available = profile.is_some();
+        if let Some(profile) = profile {
+            self.profile = profile;
+        }
+    }
+
+    /// Optimistically select `next`, returning the profile it replaced so a
+    /// failed daemon write can revert to it.
+    pub fn begin_profile_change(&mut self, next: PowerProfileKind) -> PowerProfileKind {
+        let previous = self.profile;
+        self.profile = next;
+        previous
+    }
+
+    /// Undo the optimistic `attempted` selection, unless a newer click has
+    /// already moved the profile on.
+    pub fn revert_profile_change(
+        &mut self,
+        attempted: PowerProfileKind,
+        previous: PowerProfileKind,
+    ) {
+        if self.profile == attempted {
+            self.profile = previous;
         }
     }
 }
@@ -718,5 +776,70 @@ mod tests {
             [(1, false), (2, false), (3, false), (4, true)]
         );
         assert_eq!(workspace_chips(&[]), [(1, true)]);
+    }
+
+    #[test]
+    fn power_profile_daemon_names_round_trip() {
+        for profile in PowerProfileKind::ALL {
+            assert_eq!(
+                PowerProfileKind::from_daemon_name(profile.daemon_name()),
+                Some(profile),
+                "{}",
+                profile.label()
+            );
+        }
+        assert_eq!(
+            PowerProfileKind::from_daemon_name(" Power-Saver\n"),
+            Some(PowerProfileKind::PowerSaver)
+        );
+        assert_eq!(
+            PowerProfileKind::from_daemon_name("power_saver"),
+            Some(PowerProfileKind::PowerSaver)
+        );
+        assert_eq!(
+            PowerProfileKind::from_daemon_name("power saver"),
+            Some(PowerProfileKind::PowerSaver)
+        );
+        assert_eq!(PowerProfileKind::from_daemon_name("turbo"), None);
+        assert_eq!(PowerProfileKind::from_daemon_name(""), None);
+        assert_eq!(PowerProfileKind::from_daemon_name("performance-mode"), None);
+    }
+
+    #[test]
+    fn power_profile_availability_follows_the_last_daemon_reading() {
+        assert!(PowerOverlayState::sample().profile_available);
+
+        let mut power = PowerOverlayState::default();
+        assert!(!power.profile_available);
+
+        power.apply_profile_snapshot(Some(PowerProfileKind::Performance));
+        assert!(power.profile_available);
+        assert_eq!(power.profile, PowerProfileKind::Performance);
+
+        power.apply_profile_snapshot(None);
+        assert!(!power.profile_available);
+        assert_eq!(
+            power.profile,
+            PowerProfileKind::Performance,
+            "the last known profile survives a failed reading"
+        );
+    }
+
+    #[test]
+    fn optimistic_profile_change_reverts_only_its_own_attempt() {
+        let mut power = PowerOverlayState::sample();
+        let previous = power.begin_profile_change(PowerProfileKind::Performance);
+        assert_eq!(previous, PowerProfileKind::Balanced);
+        assert_eq!(power.profile, PowerProfileKind::Performance);
+
+        power.revert_profile_change(PowerProfileKind::Performance, previous);
+        assert_eq!(power.profile, PowerProfileKind::Balanced);
+
+        // A newer click supersedes an older in-flight attempt: its late
+        // failure must not clobber the newer selection.
+        let first_previous = power.begin_profile_change(PowerProfileKind::Performance);
+        power.begin_profile_change(PowerProfileKind::PowerSaver);
+        power.revert_profile_change(PowerProfileKind::Performance, first_previous);
+        assert_eq!(power.profile, PowerProfileKind::PowerSaver);
     }
 }

@@ -514,12 +514,7 @@ pub fn read_player() -> Option<MediaPlayer> {
 // ---------------------------------------------------------------------------
 
 fn parse_power_profile(raw: &str) -> Option<PowerProfileKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "power-saver" | "power_saver" | "power saver" => Some(PowerProfileKind::PowerSaver),
-        "balanced" => Some(PowerProfileKind::Balanced),
-        "performance" => Some(PowerProfileKind::Performance),
-        _ => None,
-    }
+    PowerProfileKind::from_daemon_name(raw)
 }
 
 pub fn read_power_profile() -> Option<PowerProfileKind> {
@@ -531,12 +526,12 @@ pub fn read_power_profile() -> Option<PowerProfileKind> {
 }
 
 pub fn set_power_profile(profile: PowerProfileKind) -> Result<(), String> {
-    let value = match profile {
-        PowerProfileKind::PowerSaver => "power-saver",
-        PowerProfileKind::Balanced => "balanced",
-        PowerProfileKind::Performance => "performance",
-    };
-    let output = run("powerprofilesctl", &["set", value], None, QUICK_TIMEOUT)?;
+    let output = run(
+        "powerprofilesctl",
+        &["set", profile.daemon_name()],
+        None,
+        QUICK_TIMEOUT,
+    )?;
     ensure_command(&output, "powerprofilesctl set")
 }
 
