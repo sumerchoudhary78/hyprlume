@@ -157,12 +157,22 @@ pub struct BluetoothDeviceItem {
     pub battery: Option<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnConnectionItem {
+    pub name: String,
+    /// NetworkManager connection type (`wireguard`, `openvpn`, `vpn`, …).
+    pub kind: String,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionsOverlayState {
     pub wifi_enabled: bool,
     pub bluetooth_enabled: bool,
     pub networks: Vec<WifiNetworkItem>,
     pub bluetooth_devices: Vec<BluetoothDeviceItem>,
+    /// NetworkManager VPN connections (`nmcli connection show`).
+    pub vpn_connections: Vec<VpnConnectionItem>,
 }
 
 impl Default for ConnectionsOverlayState {
@@ -172,6 +182,7 @@ impl Default for ConnectionsOverlayState {
             bluetooth_enabled: true,
             networks: Vec::new(),
             bluetooth_devices: Vec::new(),
+            vpn_connections: Vec::new(),
         }
     }
 }
@@ -224,6 +235,18 @@ impl ConnectionsOverlayState {
                     battery: Some(61),
                 },
             ],
+            vpn_connections: vec![
+                VpnConnectionItem {
+                    name: "Caldera VPN".into(),
+                    kind: "wireguard".into(),
+                    active: true,
+                },
+                VpnConnectionItem {
+                    name: "Office".into(),
+                    kind: "openvpn".into(),
+                    active: false,
+                },
+            ],
         }
     }
 
@@ -258,6 +281,56 @@ impl ConnectionsOverlayState {
         for net in &mut self.networks {
             net.connected = net.ssid == ssid;
         }
+    }
+
+    /// Right-hand status for one Bluetooth row in Connections: battery stays
+    /// visible for paired (disconnected) devices too, not only while connected.
+    pub fn bluetooth_status_label(&self, device: &BluetoothDeviceItem) -> String {
+        if device.connected && self.bluetooth_enabled {
+            match device.battery {
+                Some(battery) => format!("Connected · {battery}%"),
+                None => "Connected".into(),
+            }
+        } else {
+            match device.battery {
+                Some(battery) => format!("{battery}% · Paired"),
+                None => "Paired".into(),
+            }
+        }
+    }
+
+    /// Control Center Bluetooth summary: radio state, else the connected
+    /// device with its battery when known (`AirPods Pro · 88%`).
+    pub fn connected_bluetooth_summary(&self) -> String {
+        if !self.bluetooth_enabled {
+            return "Off".into();
+        }
+        match self.bluetooth_devices.iter().find(|d| d.connected) {
+            Some(device) => match device.battery {
+                Some(battery) => format!("{} · {battery}%", device.name),
+                None => device.name.clone(),
+            },
+            None => "On".into(),
+        }
+    }
+
+    /// Replace the VPN list from a fresh `nmcli` scan (authoritative, like Wi-Fi).
+    pub fn apply_vpn_connections(&mut self, vpn_connections: Vec<VpnConnectionItem>) {
+        self.vpn_connections = vpn_connections;
+    }
+
+    pub fn active_vpn_name(&self) -> Option<&str> {
+        self.vpn_connections
+            .iter()
+            .find(|vpn| vpn.active)
+            .map(|vpn| vpn.name.as_str())
+    }
+
+    /// Flip one VPN connection optimistically; returns its new active state.
+    pub fn toggle_vpn(&mut self, name: &str) -> Option<bool> {
+        let vpn = self.vpn_connections.iter_mut().find(|v| v.name == name)?;
+        vpn.active = !vpn.active;
+        Some(vpn.active)
     }
 
     pub fn toggle_bluetooth_device(&mut self, address: &str) -> Option<bool> {
@@ -534,6 +607,22 @@ pub struct PowerOverlayState {
     /// profile control hides entirely while this is false.
     pub profile_available: bool,
     pub pending_confirm: Option<PendingPowerAction>,
+    /// Current `charge_control_end_threshold` (`100` = charge fully); `None`
+    /// until read. The section hides while `charge_limit_supported` is false.
+    pub charge_limit: Option<u8>,
+    pub charge_limit_supported: bool,
+    /// The threshold file is writable without root; otherwise read-only.
+    pub charge_limit_writable: bool,
+}
+
+/// Human label for a charge-limit reading.
+pub fn charge_limit_label(value: Option<u8>) -> String {
+    match value {
+        Some(100) => "No limit".into(),
+        Some(0) => "Disabled".into(),
+        Some(v) => format!("Stops at {v}%"),
+        None => "Unknown".into(),
+    }
 }
 
 impl Default for PowerOverlayState {
@@ -544,6 +633,9 @@ impl Default for PowerOverlayState {
             profile: PowerProfileKind::Balanced,
             profile_available: false,
             pending_confirm: None,
+            charge_limit: None,
+            charge_limit_supported: false,
+            charge_limit_writable: false,
         }
     }
 }
@@ -556,6 +648,41 @@ impl PowerOverlayState {
             profile: PowerProfileKind::Balanced,
             profile_available: true,
             pending_confirm: None,
+            charge_limit: Some(100),
+            charge_limit_supported: true,
+            charge_limit_writable: true,
+        }
+    }
+
+    /// Fold one sysfs reading in: `Some((value, writable))` marks support;
+    /// `None` (no battery/threshold file) hides the section entirely.
+    pub fn apply_charge_limit_snapshot(&mut self, reading: Option<(Option<u8>, bool)>) {
+        match reading {
+            Some((value, writable)) => {
+                self.charge_limit_supported = true;
+                self.charge_limit = value;
+                self.charge_limit_writable = writable;
+            }
+            None => {
+                self.charge_limit_supported = false;
+                self.charge_limit = None;
+                self.charge_limit_writable = false;
+            }
+        }
+    }
+
+    /// Optimistically set the end threshold, returning the previous value so
+    /// a failed sysfs write can revert to it.
+    pub fn begin_charge_limit_change(&mut self, next: u8) -> Option<u8> {
+        let previous = self.charge_limit;
+        self.charge_limit = Some(next);
+        previous
+    }
+
+    /// Undo the optimistic `attempted` threshold unless a newer click moved on.
+    pub fn revert_charge_limit_change(&mut self, attempted: u8, previous: Option<u8>) {
+        if self.charge_limit == Some(attempted) {
+            self.charge_limit = previous;
         }
     }
 
@@ -849,6 +976,62 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_battery_shows_connected_and_paired_and_in_control_center() {
+        let mut conn = ConnectionsOverlayState::sample();
+        let airpods = conn.bluetooth_devices[0].clone();
+        let mouse = conn.bluetooth_devices[2].clone();
+
+        // Connected headphones surface battery in both places.
+        assert_eq!(conn.bluetooth_status_label(&airpods), "Connected · 88%");
+        assert_eq!(conn.connected_bluetooth_summary(), "AirPods Pro · 88%");
+
+        // Paired-but-disconnected mouse still reports its last battery.
+        assert_eq!(conn.bluetooth_status_label(&mouse), "61% · Paired");
+
+        // No battery reading yet: plain states, no fabricated percentages.
+        let mut bare = airpods.clone();
+        bare.battery = None;
+        assert_eq!(conn.bluetooth_status_label(&bare), "Connected");
+        bare.connected = false;
+        assert_eq!(conn.bluetooth_status_label(&bare), "Paired");
+
+        // Radio off wins over device state in the summary.
+        conn.bluetooth_enabled = false;
+        assert_eq!(conn.connected_bluetooth_summary(), "Off");
+        assert_eq!(conn.bluetooth_status_label(&airpods), "88% · Paired");
+
+        // Nothing connected: bare "On".
+        conn.bluetooth_enabled = true;
+        for device in &mut conn.bluetooth_devices {
+            device.connected = false;
+        }
+        assert_eq!(conn.connected_bluetooth_summary(), "On");
+    }
+
+    #[test]
+    fn vpn_connections_toggle_and_replace_like_wifi() {
+        let mut conn = ConnectionsOverlayState::sample();
+        assert_eq!(conn.active_vpn_name(), Some("Caldera VPN"));
+        assert_eq!(conn.toggle_vpn("Office"), Some(true));
+        assert_eq!(conn.toggle_vpn("Caldera VPN"), Some(false));
+        assert_eq!(conn.active_vpn_name(), Some("Office"));
+        assert_eq!(conn.toggle_vpn("missing"), None);
+
+        conn.apply_vpn_connections(vec![VpnConnectionItem {
+            name: "Home".into(),
+            kind: "wireguard".into(),
+            active: false,
+        }]);
+        assert_eq!(conn.vpn_connections.len(), 1);
+        assert_eq!(conn.active_vpn_name(), None);
+        conn.apply_vpn_connections(Vec::new());
+        assert!(
+            conn.vpn_connections.is_empty(),
+            "empty scan clears stale VPNs"
+        );
+    }
+
+    #[test]
     fn dashboard_tabs_roundtrip_and_route_like_sheets() {
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
             assert_eq!(tab.index(), index);
@@ -970,6 +1153,40 @@ mod tests {
             PowerProfileKind::Performance,
             "the last known profile survives a failed reading"
         );
+    }
+
+    #[test]
+    fn charge_limit_labels_snapshots_and_optimistic_revert() {
+        assert_eq!(charge_limit_label(Some(100)), "No limit");
+        assert_eq!(charge_limit_label(Some(80)), "Stops at 80%");
+        assert_eq!(charge_limit_label(Some(0)), "Disabled");
+        assert_eq!(charge_limit_label(None), "Unknown");
+
+        let mut power = PowerOverlayState::default();
+        assert!(!power.charge_limit_supported);
+        power.apply_charge_limit_snapshot(Some((Some(80), false)));
+        assert!(power.charge_limit_supported);
+        assert!(
+            !power.charge_limit_writable,
+            "root-owned sysfs stays read-only"
+        );
+        assert_eq!(power.charge_limit, Some(80));
+
+        let previous = power.begin_charge_limit_change(100);
+        assert_eq!(previous, Some(80));
+        power.revert_charge_limit_change(100, previous);
+        assert_eq!(power.charge_limit, Some(80));
+
+        // A newer click supersedes an older in-flight attempt.
+        let first = power.begin_charge_limit_change(100);
+        power.begin_charge_limit_change(80);
+        power.revert_charge_limit_change(100, first);
+        assert_eq!(power.charge_limit, Some(80));
+
+        power.apply_charge_limit_snapshot(None);
+        assert!(!power.charge_limit_supported);
+        assert_eq!(power.charge_limit, None);
+        assert!(PowerOverlayState::sample().charge_limit_writable);
     }
 
     #[test]

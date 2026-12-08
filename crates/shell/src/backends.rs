@@ -9,9 +9,11 @@
 
 #![allow(dead_code)]
 
-use crate::overlays::{BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem};
-use hyprlume_services::audio::{parse_wpctl_volume, AudioDevice, MediaPlayer};
-use hyprlume_services::config::{Accent, Config};
+use crate::overlays::{
+    BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem, VpnConnectionItem,
+};
+use hyprlume_services::audio::{parse_wpctl_volume, AppStream, AudioDevice, MediaPlayer};
+use hyprlume_services::config::{Accent, AppColor, CcTile, Config, NightLight};
 use serde::Deserialize;
 use std::{
     io::{Read, Write},
@@ -254,6 +256,52 @@ fn bluetooth_kind(icon: &str) -> &'static str {
     }
 }
 
+/// Parse `upower -e` output (one device path per line).
+fn parse_upower_device_paths(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("/org/freedesktop/UPower/devices/"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a UPower device path belongs to a Bluetooth MAC: paths encode
+/// `bluetooth_A4_83_E7_...`, the MAC uses colons.
+fn upower_path_matches_address(path: &str, address: &str) -> bool {
+    let wanted = address.trim().to_ascii_uppercase().replace(':', "_");
+    !wanted.is_empty()
+        && path
+            .trim_end_matches('/')
+            .to_ascii_uppercase()
+            .ends_with(&wanted)
+}
+
+/// Parse `percentage:` from `upower -i <device>` (e.g. `percentage: 72%`).
+fn parse_upower_percentage(stdout: &str) -> Option<u8> {
+    stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("percentage:")?.trim();
+        let value = value.trim_end_matches('%').trim();
+        value
+            .parse::<f32>()
+            .ok()
+            .map(|v| v.round().clamp(0.0, 100.0) as u8)
+    })
+}
+
+/// Battery fallback for devices where BlueZ reports no `Battery Percentage`:
+/// UPower exposes the same hardware as `bluetooth_<MAC>` devices.
+fn upower_battery_for(address: &str, paths: &[String]) -> Option<u8> {
+    let path = paths
+        .iter()
+        .find(|path| upower_path_matches_address(path, address))?;
+    let output = run("upower", &["-i", path], None, QUICK_TIMEOUT).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_upower_percentage(&output.stdout)
+}
+
 pub fn read_bluetooth() -> BluetoothSnapshot {
     let Ok(show) = run("bluetoothctl", &["show"], None, BLUETOOTH_TIMEOUT) else {
         return BluetoothSnapshot::default();
@@ -265,18 +313,36 @@ pub fn read_bluetooth() -> BluetoothSnapshot {
     let mut devices = Vec::new();
     if let Ok(list) = run("bluetoothctl", &["devices"], None, BLUETOOTH_TIMEOUT) {
         if list.success {
+            // UPower paths fetched lazily, only if some device lacks a
+            // BlueZ battery reading.
+            let mut upower_paths: Option<Vec<String>> = None;
             for (address, listed_name) in parse_bluetooth_devices(&list.stdout) {
                 let info = run("bluetoothctl", &["info", &address], None, BLUETOOTH_TIMEOUT)
                     .ok()
                     .filter(|output| output.success)
                     .map(|output| parse_bluetooth_info(&output.stdout))
                     .unwrap_or_default();
+                let battery = match info.battery {
+                    Some(battery) => Some(battery),
+                    None => {
+                        if upower_paths.is_none() {
+                            upower_paths = Some(
+                                run("upower", &["-e"], None, QUICK_TIMEOUT)
+                                    .ok()
+                                    .filter(|output| output.success)
+                                    .map(|output| parse_upower_device_paths(&output.stdout))
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        upower_battery_for(&address, upower_paths.as_deref().unwrap_or(&[]))
+                    }
+                };
                 devices.push(BluetoothDeviceItem {
                     address,
                     name: info.name.unwrap_or(listed_name),
                     kind: bluetooth_kind(info.icon.as_deref().unwrap_or("")).to_owned(),
                     connected: info.connected,
-                    battery: info.battery,
+                    battery,
                 });
             }
         }
@@ -345,6 +411,66 @@ pub fn connect_wifi(ssid: &str) -> Result<(), String> {
     } else {
         format!("Could not connect to {ssid}: {text}")
     })
+}
+
+/// Connection types NetworkManager reports for VPNs (`nmcli -f TYPE`).
+fn is_vpn_type(kind: &str) -> bool {
+    let kind = kind.trim().to_ascii_lowercase();
+    kind.contains("vpn") || kind.contains("wireguard") || kind.contains("openvpn")
+}
+
+/// Parse `nmcli -t -f NAME,TYPE,ACTIVE connection show`, keeping only VPNs.
+/// Escaped colons in names (`Home\:VPN`) stay intact via the shared splitter.
+fn parse_nmcli_vpn(stdout: &str) -> Vec<VpnConnectionItem> {
+    let mut seen = std::collections::HashSet::new();
+    let mut vpns = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts = crate::live::split_nmcli_fields(trimmed, 3);
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim();
+        let kind = parts[1].trim();
+        if name.is_empty() || !is_vpn_type(kind) || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        vpns.push(VpnConnectionItem {
+            name: name.to_owned(),
+            kind: kind.to_ascii_lowercase(),
+            active: parts[2].trim() == "yes",
+        });
+    }
+    vpns.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    vpns
+}
+
+pub fn read_vpn_connections() -> Vec<VpnConnectionItem> {
+    let Ok(output) = run(
+        "nmcli",
+        &["-t", "-f", "NAME,TYPE,ACTIVE", "connection", "show"],
+        None,
+        QUICK_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    if !output.success {
+        return Vec::new();
+    }
+    parse_nmcli_vpn(&output.stdout)
+}
+
+pub fn set_vpn_connection(name: &str, active: bool) -> Result<(), String> {
+    let output = run(
+        "nmcli",
+        &["connection", if active { "up" } else { "down" }, name],
+        None,
+        ACTION_TIMEOUT,
+    )?;
+    ensure_command(&output, "nmcli connection")
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +617,150 @@ fn parse_player_metadata(stdout: &str) -> Option<MediaPlayer> {
     })
 }
 
+/// Parse `pw-dump` JSON into per-application output streams.
+///
+/// Only `Stream/Output/Audio` nodes are kept: sinks, sources and WirePlumber
+/// internals are filtered out. The display name is `application.name`, then
+/// `media.name`, then `node.name`. Volume/mute come from the first `Props`
+/// param's `channelVolumes[0]` / `mute`, clamped to 0.0..=1.0 (the mixer
+/// never boosts past 100% per app).
+fn parse_pw_dump_streams(json: &str) -> Vec<AppStream> {
+    let Ok(serde_json::Value::Array(nodes)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    let mut streams = Vec::new();
+    for node in &nodes {
+        let info = node.get("info").and_then(|info| info.as_object());
+        let Some(info) = info else { continue };
+        let props = info.get("props").and_then(|props| props.as_object());
+        let Some(props) = props else { continue };
+        if props.get("media.class").and_then(|v| v.as_str()) != Some("Stream/Output/Audio") {
+            continue;
+        }
+        let Some(id) = node.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let prop_str = |key: &str| {
+            props
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let name = prop_str("application.name")
+            .or_else(|| prop_str("media.name"))
+            .or_else(|| prop_str("node.name"))
+            .unwrap_or("Audio stream")
+            .to_owned();
+        let stream_props = info
+            .get("params")
+            .and_then(|params| params.get("Props"))
+            .and_then(|arr| arr.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|first| first.as_object());
+        let (volume, muted) = match stream_props {
+            Some(params) => {
+                let volume = params
+                    .get("channelVolumes")
+                    .and_then(|v| v.as_array())
+                    .and_then(|channels| channels.first())
+                    .and_then(|v| v.as_f64())
+                    .map(|v| (v as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let muted = params
+                    .get("mute")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                (volume, muted)
+            }
+            None => (0.0, false),
+        };
+        streams.push(AppStream {
+            id: id as u32,
+            name,
+            volume,
+            muted,
+        });
+    }
+    streams.sort_by_key(|s| s.id);
+    streams
+}
+
+/// Parse one `wpctl status` sink-input line such as `*   60. Firefox`.
+fn parse_wpctl_stream_line(line: &str) -> Option<(u32, String)> {
+    let line = line.trim_start().trim_start_matches('*').trim_start();
+    let (id, rest) = line.split_once('.')?;
+    let id: u32 = id.trim().parse().ok()?;
+    let name = rest.split('[').next().unwrap_or(rest).trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((id, name.to_owned()))
+}
+
+/// Parse the `Audio → Sink Inputs:` section of `wpctl status`.
+fn parse_wpctl_streams(stdout: &str) -> Vec<(u32, String)> {
+    let mut in_inputs = false;
+    let mut streams = Vec::new();
+    for line in stdout.lines() {
+        let rest = strip_tree(line).trim_end();
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.ends_with(':') {
+            in_inputs = rest.eq_ignore_ascii_case("Sink Inputs:");
+            continue;
+        }
+        if in_inputs {
+            if let Some(stream) = parse_wpctl_stream_line(rest) {
+                streams.push(stream);
+            }
+        }
+    }
+    streams
+}
+
+/// Live per-application streams: `pw-dump` first, `wpctl status` (enriched
+/// with `wpctl get-volume <id>`) when PipeWire's dump is unavailable.
+pub fn read_app_streams() -> Vec<AppStream> {
+    if let Ok(output) = run("pw-dump", &[], None, QUICK_TIMEOUT) {
+        if output.success {
+            let streams = parse_pw_dump_streams(&output.stdout);
+            if !streams.is_empty() {
+                return streams;
+            }
+        }
+    }
+    let Ok(status) = run("wpctl", &["status"], None, QUICK_TIMEOUT) else {
+        return Vec::new();
+    };
+    if !status.success {
+        return Vec::new();
+    }
+    parse_wpctl_streams(&status.stdout)
+        .into_iter()
+        .map(|(id, name)| {
+            let (volume, muted) = run(
+                "wpctl",
+                &["get-volume", &id.to_string()],
+                None,
+                QUICK_TIMEOUT,
+            )
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| parse_wpctl_volume(&output.stdout))
+            .map(|(value, muted)| (value.clamp(0.0, 1.0), muted))
+            .unwrap_or((0.0, false));
+            AppStream {
+                id,
+                name,
+                volume,
+                muted,
+            }
+        })
+        .collect()
+}
+
 pub fn read_player() -> Option<MediaPlayer> {
     let output = run(
         "playerctl",
@@ -523,6 +793,18 @@ pub fn read_power_profile() -> Option<PowerProfileKind> {
         return None;
     }
     parse_power_profile(&output.stdout)
+}
+
+/// Write `pct` to a charge-threshold file directly (never via sudo). Caller
+/// checks writability first and surfaces permission errors honestly.
+fn write_charge_limit_to(path: &std::path::Path, pct: u8) -> Result<(), String> {
+    std::fs::write(path, format!("{pct}\n")).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn set_charge_limit(pct: u8) -> Result<(), String> {
+    let path = crate::live::find_charge_limit_path(std::path::Path::new("/sys/class/power_supply"))
+        .ok_or_else(|| "No battery charge limit control found".to_owned())?;
+    write_charge_limit_to(&path, pct)
 }
 
 pub fn set_power_profile(profile: PowerProfileKind) -> Result<(), String> {
@@ -860,6 +1142,162 @@ pub fn persist_wallpaper(path: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Night Light (wlsunset / gammastep)
+// ---------------------------------------------------------------------------
+
+/// Gamma tool driving the Night Light tile, in preference order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NightLightTool {
+    WlSunset,
+    GammaStep,
+}
+
+impl NightLightTool {
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::WlSunset => "wlsunset",
+            Self::GammaStep => "gammastep",
+        }
+    }
+}
+
+/// Is `path` an executable regular file? (PATH probe without shelling out.)
+fn is_executable_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// First installed gamma tool on `PATH`, preferring `wlsunset` (it honours
+/// fixed sunset/sunrise times; `gammastep` needs a location/config for them).
+pub fn night_light_tool() -> Option<NightLightTool> {
+    night_light_tool_in(std::env::var_os("PATH").as_deref(), |dir, program| {
+        is_executable_file(&dir.join(program))
+    })
+}
+
+fn night_light_tool_in(
+    path_var: Option<&std::ffi::OsStr>,
+    mut exists: impl FnMut(&std::path::Path, &str) -> bool,
+) -> Option<NightLightTool> {
+    let path_var = path_var?;
+    for tool in [NightLightTool::WlSunset, NightLightTool::GammaStep] {
+        for dir in std::env::split_paths(path_var) {
+            if exists(&dir, tool.program()) {
+                return Some(tool);
+            }
+        }
+    }
+    None
+}
+
+/// Command line for the scheduled daemon. `wlsunset -s/-S` take the fixed
+/// config times; `gammastep` takes only temperatures on the CLI (custom
+/// times need its config file), so its schedule falls back to its default.
+pub fn night_light_args(tool: NightLightTool, schedule: &NightLight) -> Vec<String> {
+    match tool {
+        NightLightTool::WlSunset => vec![
+            "-s".into(),
+            schedule.sunrise.clone(),
+            "-S".into(),
+            schedule.sunset.clone(),
+            "-t".into(),
+            schedule.temperature.to_string(),
+            "-T".into(),
+            "6500".into(),
+        ],
+        NightLightTool::GammaStep => vec![
+            "-O".into(),
+            schedule.temperature.to_string(),
+            "-P".into(),
+            "6500".into(),
+        ],
+    }
+}
+
+/// Start the gamma daemon, returning the child the model must keep alive.
+/// The child runs in its own process group so stopping it never signals the
+/// shell; callers keep the handle and terminate it on toggle-off.
+pub fn start_night_light(tool: NightLightTool, schedule: &NightLight) -> Result<Child, String> {
+    let mut command = Command::new(tool.program());
+    command
+        .args(night_light_args(tool, schedule))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("{}: {error}", tool.program()))
+}
+
+/// `systemd-inhibit` argv holding idle+sleep inhibition while `sleep` runs.
+pub fn keep_awake_args() -> Vec<String> {
+    [
+        "--what=idle:sleep",
+        "--who=hyprlume-shell",
+        "--why=Keep awake",
+        "--",
+        "sleep",
+        "infinity",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Hold idle/sleep inhibition for as long as the returned child lives. The
+/// `Child` MUST be kept by the caller and terminated on toggle-off — unlike
+/// fire-and-forget helpers this one is deliberately not reaped early.
+pub fn start_keep_awake() -> Result<Child, String> {
+    let mut command = Command::new("systemd-inhibit");
+    command
+        .args(keep_awake_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("systemd-inhibit: {error}"))
+}
+
+/// Kill a long-lived helper child and reap it. Off-the-UI-thread work only.
+/// Helpers run in their own process group, so signal the group first: that
+/// also stops grandchildren (e.g. `sleep infinity` under `systemd-inhibit`)
+/// instead of orphaning them.
+pub fn terminate_child(mut child: Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// ---------------------------------------------------------------------------
 // Settings persistence
 // ---------------------------------------------------------------------------
 
@@ -879,6 +1317,101 @@ pub fn persist_appearance(
     config
         .validate()
         .map_err(|error| format!("Invalid appearance: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+/// `gsettings` color-scheme value for the mode (`prefer-dark`/`default`).
+pub fn color_scheme_value(dark: bool) -> &'static str {
+    if dark {
+        "prefer-dark"
+    } else {
+        "default"
+    }
+}
+
+/// GTK theme name carrying the mode variant, when the configured theme
+/// already encodes one (`Adwaita:dark`, `Yaru-dark`). A bare name is left
+/// alone: appending `-dark` to a theme without that variant would point GTK
+/// at a missing theme, while `color-scheme` still reaches portal-aware apps.
+pub fn gtk_theme_for_mode(dark: bool, configured: &str) -> Option<String> {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let variant = if dark { "dark" } else { "light" };
+    if let Some((base, _)) = configured.split_once(':') {
+        return Some(format!("{base}:{variant}"));
+    }
+    for suffix in ["-dark", "-light"] {
+        if let Some(base) = configured.strip_suffix(suffix) {
+            return Some(
+                if suffix == "-dark" && dark || suffix == "-light" && !dark {
+                    configured.to_owned()
+                } else {
+                    format!("{base}-{variant}")
+                },
+            );
+        }
+    }
+    None
+}
+
+/// Full `gsettings set …` argv lists for syncing GTK/Qt/portal apps to the
+/// shell mode. Pure so the command shape is testable without gsettings.
+pub fn app_color_gsettings_commands(dark: bool, gtk_theme: &str) -> Vec<Vec<String>> {
+    let mut commands = vec![vec![
+        "set".into(),
+        "org.gnome.desktop.interface".into(),
+        "color-scheme".into(),
+        color_scheme_value(dark).into(),
+    ]];
+    if let Some(theme) = gtk_theme_for_mode(dark, gtk_theme) {
+        commands.push(vec![
+            "set".into(),
+            "org.gnome.desktop.interface".into(),
+            "gtk-theme".into(),
+            theme,
+        ]);
+    }
+    commands
+}
+
+/// Persist dark/light as `appearance.app_color` (which also feeds the
+/// appearance portal), then mirror it into `gsettings` for GTK/Qt apps.
+/// The config write happens first; a `gsettings` failure is still reported
+/// so the caller can revert the optimistic shell flip honestly.
+pub fn persist_dark_mode(dark: bool) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.appearance.app_color = if dark {
+        AppColor::Dark
+    } else {
+        AppColor::Light
+    };
+    config
+        .validate()
+        .map_err(|error| format!("Invalid appearance: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))?;
+
+    let gtk_theme = config.preferences.desktop.gtk_theme.clone();
+    for argv in app_color_gsettings_commands(dark, &gtk_theme) {
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let output = run("gsettings", &args, None, QUICK_TIMEOUT)?;
+        ensure_command(&output, "gsettings set")?;
+    }
+    Ok(())
+}
+
+/// Persist the Control Center tile list (visibility and order).
+pub fn persist_control_center(tiles: Vec<CcTile>) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.control_center.tiles = tiles;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid control center: {error}"))?;
     config
         .save()
         .map_err(|error| format!("Save config: {error}"))
@@ -974,6 +1507,30 @@ Device A4:83:E7:20:11:09 (public)
     }
 
     #[test]
+    fn parses_upower_bluetooth_battery_fallback() {
+        let paths = parse_upower_device_paths(
+            "/org/freedesktop/UPower/devices/DisplayDevice\n\
+             /org/freedesktop/UPower/devices/bluetooth_A4_83_E7_20_11_09\n\
+             /org/freedesktop/UPower/devices/battery_BAT0\n\
+             not-a-path\n",
+        );
+        assert_eq!(paths.len(), 3);
+        assert!(upower_path_matches_address(&paths[1], "A4:83:E7:20:11:09"));
+        assert!(upower_path_matches_address(&paths[1], "a4:83:e7:20:11:09"));
+        assert!(!upower_path_matches_address(&paths[1], "D8:3A:DD:91:44:12"));
+        assert!(!upower_path_matches_address(&paths[2], ""));
+
+        let info = "\
+  native-path:          A4-83-E7-20-11-09
+  percentage:           72%
+  state:                discharging
+";
+        assert_eq!(parse_upower_percentage(info), Some(72));
+        assert_eq!(parse_upower_percentage("percentage: 33.6%\n"), Some(34));
+        assert_eq!(parse_upower_percentage("no battery here"), None);
+    }
+
+    #[test]
     fn maps_bluetooth_icons_to_friendly_kinds() {
         assert_eq!(bluetooth_kind("audio-headphones"), "Audio");
         assert_eq!(bluetooth_kind("input-keyboard"), "Keyboard");
@@ -982,6 +1539,30 @@ Device A4:83:E7:20:11:09 (public)
         assert_eq!(bluetooth_kind("computer"), "Computer");
         assert_eq!(bluetooth_kind("printer"), "Other");
         assert_eq!(bluetooth_kind(""), "Other");
+    }
+
+    #[test]
+    fn parses_nmcli_vpn_connections_and_skips_plain_networks() {
+        let raw = "\
+Caldera VPN:wireguard:yes
+Office:openvpn:no
+Wired connection 1:802-3-ethernet:yes
+Home\\:VPN:vpn:no
+caldera vpn:wireguard:no
+Home wifi:802-11-wireless:yes
+";
+        let vpns = parse_nmcli_vpn(raw);
+        // Active first; ethernet/wifi skipped; duplicate name (any case) dropped.
+        assert_eq!(vpns.len(), 3);
+        assert_eq!(vpns[0].name, "Caldera VPN");
+        assert!(vpns[0].active);
+        assert_eq!(vpns[0].kind, "wireguard");
+        assert!(vpns.iter().any(|v| v.name == "Home:VPN" && !v.active));
+        assert!(vpns.iter().any(|v| v.name == "Office"));
+        assert!(is_vpn_type("WireGuard"));
+        assert!(!is_vpn_type("802-3-ethernet"));
+        assert!(parse_nmcli_vpn("").is_empty());
+        assert!(parse_nmcli_vpn("garbage line").is_empty());
     }
 
     #[test]
@@ -1031,6 +1612,65 @@ Audio
         assert!((sinks[1].volume - 0.25).abs() < f32::EPSILON);
         // Sources are never merged into outputs.
         assert!(sinks.iter().all(|sink| sink.id != 9));
+    }
+
+    #[test]
+    fn parses_pw_dump_output_streams_and_skips_other_nodes() {
+        let json = r#"[
+            {"id": 48, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Audio/Sink", "node.name": "Speakers"},
+                      "params": {}}},
+            {"id": 60, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Stream/Output/Audio",
+                                 "application.name": "Firefox",
+                                 "media.name": "AudioStream"},
+                      "params": {"Props": [{"channelVolumes": [0.64, 0.64], "mute": false}]}}},
+            {"id": 61, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Stream/Output/Audio",
+                                 "node.name": "spotify"},
+                      "params": {"Props": [{"channelVolumes": [0.32], "mute": true}]}}},
+            {"id": 62, "type": "PipeWire:Interface:Node",
+             "info": {"props": {"media.class": "Stream/Output/Audio"},
+                      "params": {}}}
+        ]"#;
+        let streams = parse_pw_dump_streams(json);
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].id, 60);
+        assert_eq!(streams[0].name, "Firefox");
+        assert!((streams[0].volume - 0.64).abs() < 0.001);
+        assert!(!streams[0].muted);
+        // No application.name: fall back to node.name.
+        assert_eq!(streams[1].name, "spotify");
+        assert!(streams[1].muted);
+        // No name and no Props: defaults, still listed.
+        assert_eq!(streams[2].name, "Audio stream");
+        assert_eq!(streams[2].volume, 0.0);
+        assert!(parse_pw_dump_streams("not json").is_empty());
+        assert!(parse_pw_dump_streams("{}").is_empty());
+    }
+
+    #[test]
+    fn parses_wpctl_sink_inputs_section_only() {
+        let status = "\
+Audio
+ ├─ Sinks:
+ │  *   48. Speakers                      [vol: 0.40]
+ ├─ Sink Inputs:
+ │      60. Firefox
+ │  *   61. Spotify                       [vol: 0.32]
+ ├─ Sources:
+ │      49. Microphone
+";
+        let streams = parse_wpctl_streams(status);
+        assert_eq!(
+            streams,
+            vec![(60, "Firefox".to_owned()), (61, "Spotify".to_owned())]
+        );
+        assert_eq!(parse_wpctl_stream_line("not a stream"), None);
+        assert_eq!(
+            parse_wpctl_stream_line("  *  7. mpv [vol: 0.10]"),
+            Some((7, "mpv".to_owned()))
+        );
     }
 
     #[test]
@@ -1117,6 +1757,17 @@ Audio
     }
 
     #[test]
+    fn writes_charge_limit_threshold_to_sysfs_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("charge_control_end_threshold");
+        std::fs::write(&path, "100\n").unwrap();
+        write_charge_limit_to(&path, 80).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "80\n");
+        // A missing directory is a reported error, not a silent pass.
+        assert!(write_charge_limit_to(&dir.path().join("nope/x"), 80).is_err());
+    }
+
+    #[test]
     fn maps_power_profiles() {
         assert_eq!(
             parse_power_profile("power-saver\n"),
@@ -1144,6 +1795,108 @@ Audio
         // Byte length is larger than the character cap: the slice stayed on a
         // UTF-8 boundary instead of panicking or truncating mid-character.
         assert_eq!(capped.len(), CLIPBOARD_LIMIT * 'é'.len_utf8());
+    }
+
+    #[test]
+    fn night_light_prefers_wlsunset_and_builds_scheduled_args() {
+        use hyprlume_services::config::NightLight;
+        let both = |dir: &std::path::Path, program: &str| {
+            dir.join(program).to_string_lossy().contains("wl") || program == "gammastep"
+        };
+        let path = std::env::temp_dir();
+        // Probe logic: wlsunset wins when both exist, gammastep is the fallback.
+        assert_eq!(
+            night_light_tool_in(Some(path.as_os_str()), both),
+            Some(NightLightTool::WlSunset)
+        );
+        let only_gamma = |_: &std::path::Path, program: &str| program == "gammastep";
+        assert_eq!(
+            night_light_tool_in(Some(path.as_os_str()), only_gamma),
+            Some(NightLightTool::GammaStep)
+        );
+        assert_eq!(
+            night_light_tool_in(Some(path.as_os_str()), |_, _| false),
+            None
+        );
+        assert_eq!(night_light_tool_in(None, both), None);
+
+        let schedule = NightLight {
+            sunset: "20:00".into(),
+            sunrise: "07:00".into(),
+            temperature: 3500,
+        };
+        assert_eq!(
+            night_light_args(NightLightTool::WlSunset, &schedule),
+            ["-s", "07:00", "-S", "20:00", "-t", "3500", "-T", "6500"]
+        );
+        assert_eq!(
+            night_light_args(NightLightTool::GammaStep, &schedule),
+            ["-O", "3500", "-P", "6500"]
+        );
+        assert_eq!(NightLightTool::WlSunset.program(), "wlsunset");
+    }
+
+    #[test]
+    fn app_color_sync_builds_gsettings_commands_with_variant_themes() {
+        assert_eq!(color_scheme_value(true), "prefer-dark");
+        assert_eq!(color_scheme_value(false), "default");
+
+        // Variant-encoded themes flip; bare names and empty stay untouched.
+        assert_eq!(
+            gtk_theme_for_mode(true, "Adwaita:light"),
+            Some("Adwaita:dark".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(false, "Adwaita:dark"),
+            Some("Adwaita:light".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(true, "Yaru-light"),
+            Some("Yaru-dark".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(false, "Yaru-dark"),
+            Some("Yaru-light".into())
+        );
+        assert_eq!(
+            gtk_theme_for_mode(true, "Yaru-dark"),
+            Some("Yaru-dark".into())
+        );
+        assert_eq!(gtk_theme_for_mode(true, "MyTheme"), None);
+        assert_eq!(gtk_theme_for_mode(false, "MyTheme"), None);
+        assert_eq!(gtk_theme_for_mode(true, ""), None);
+        assert_eq!(gtk_theme_for_mode(true, "  "), None);
+
+        let dark = app_color_gsettings_commands(true, "Adwaita:dark");
+        assert_eq!(dark.len(), 2);
+        assert_eq!(dark[0][3], "prefer-dark");
+        assert_eq!(dark[1][3], "Adwaita:dark");
+        let bare = app_color_gsettings_commands(false, "MyTheme");
+        assert_eq!(bare.len(), 1, "no gtk-theme override for a bare theme");
+        assert_eq!(bare[0][3], "default");
+    }
+
+    #[test]
+    fn keep_awake_holds_idle_and_sleep_inhibition() {
+        assert_eq!(
+            keep_awake_args(),
+            [
+                "--what=idle:sleep",
+                "--who=hyprlume-shell",
+                "--why=Keep awake",
+                "--",
+                "sleep",
+                "infinity"
+            ]
+        );
+        // Terminating an already-exited helper is a no-op, never a panic.
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("true spawns");
+        terminate_child(child);
     }
 
     #[test]

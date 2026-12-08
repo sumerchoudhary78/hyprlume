@@ -18,6 +18,12 @@ pub const WIFI_OFF: &str = "\u{e1af}";
 pub const BLUETOOTH: &str = "\u{e05c}";
 pub const BLUETOOTH_OFF: &str = "\u{e1b9}";
 pub const MOON: &str = "\u{e11e}";
+/// Lucide `sun-moon`: scheduled warm light (Night Light).
+pub const SUN_MOON: &str = "\u{e2b2}";
+/// Lucide `contrast`: half-filled circle for the dark/light toggle.
+pub const CONTRAST: &str = "\u{e09d}";
+/// Lucide `coffee`: staying awake (Keep Awake tile).
+pub const COFFEE: &str = "\u{e096}";
 pub const POWER: &str = "\u{e140}";
 pub const VOLUME: &str = "\u{e1ab}";
 pub const VOLUME_MUTED: &str = "\u{e1ac}";

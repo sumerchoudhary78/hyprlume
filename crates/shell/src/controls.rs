@@ -176,6 +176,42 @@ pub fn set_output_volume(model: &Entity<ShellModel>, fraction: f32, cx: &mut App
     }
 }
 
+/// Set one app stream to `fraction` (0..=1). Pushes to PipeWire only when the
+/// whole-percent value changes, like the master volume.
+pub fn set_stream_volume(model: &Entity<ShellModel>, id: u32, fraction: f32, cx: &mut App) {
+    let target = (fraction.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    let applied = model.update(cx, |m, cx| {
+        let current = m
+            .state
+            .audio
+            .streams
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.volume, s.muted))?;
+        if (current.0 - target).abs() < 0.005 && !current.1 {
+            return None;
+        }
+        let pct = m.state.audio.set_stream_volume(id, target)?;
+        cx.notify();
+        Some((m.state.demo, pct))
+    });
+    if let Some((false, pct)) = applied {
+        hyprlume_services::audio::apply_pipewire_stream_volume(id, pct as f32 / 100.0);
+    }
+}
+
+/// Toggle mute on one app stream.
+pub fn toggle_stream_mute(model: &Entity<ShellModel>, id: u32, cx: &mut App) {
+    let applied = model.update(cx, |m, cx| {
+        let muted = m.state.audio.toggle_stream_mute(id)?;
+        cx.notify();
+        Some((m.state.demo, muted))
+    });
+    if let Some((false, muted)) = applied {
+        hyprlume_services::audio::apply_pipewire_stream_mute(id, muted);
+    }
+}
+
 /// Set the backlight to `fraction` (0..=1), floored at 5% so the screen never
 /// goes black. Calls `brightnessctl` only when the whole percent changes.
 pub fn set_brightness(model: &Entity<ShellModel>, fraction: f32, cx: &mut App) {
@@ -335,6 +371,149 @@ pub fn toggle_bluetooth(model: &Entity<ShellModel>, cx: &mut App) {
                 None
             }
             Err(error) => Some(OsdFeedback::show("Bluetooth failed", error, "bt", None)),
+        },
+    );
+}
+
+/// Toggle Night Light. Optimistic like the power profile: the tile flips at
+/// once, the gamma daemon starts/stops off-thread (its `Child` is kept in the
+/// model while on), and a spawn failure reverts the tile with an OSD.
+pub fn toggle_night_light(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, turning_on, schedule) = model.update(cx, |m, cx| {
+        m.state.quick_settings.night_light = !m.state.quick_settings.night_light;
+        cx.notify();
+        (
+            m.state.demo,
+            m.state.quick_settings.night_light,
+            m.state.night_light.clone(),
+        )
+    });
+    if demo {
+        return;
+    }
+    if !turning_on {
+        let child = model.update(cx, |m, _| m.night_light_child.take());
+        if let Some(child) = child {
+            spawn_backend(
+                model.clone(),
+                cx,
+                move || crate::backends::terminate_child(child),
+                |_m, ()| None,
+            );
+        }
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Night light", "Off", "display", None),
+            cx,
+        );
+        return;
+    }
+    let window = schedule.window_label();
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || {
+            let tool = crate::backends::night_light_tool()
+                .ok_or_else(|| "Install wlsunset or gammastep to use Night Light".to_owned())?;
+            crate::backends::start_night_light(tool, &schedule)
+        },
+        move |m, result| match result {
+            Ok(child) => {
+                m.night_light_child = Some(child);
+                Some(OsdFeedback::show("Night light", window, "display", None))
+            }
+            Err(error) => {
+                m.state.quick_settings.night_light = false;
+                Some(OsdFeedback::show(
+                    "Night light failed",
+                    error,
+                    "display",
+                    None,
+                ))
+            }
+        },
+    );
+}
+
+/// Toggle dark/light for the shell and synced apps. Optimistic: the theme
+/// flips at once, `app_color` + `gsettings` persist off-thread, and a failure
+/// reverts the shell scheme with an OSD.
+pub fn toggle_dark_mode(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, dark) = model.update(cx, |m, cx| {
+        let dark = m.state.toggle_dark_mode();
+        cx.notify();
+        (m.state.demo, dark)
+    });
+    let label = if dark { "Dark" } else { "Light" };
+    if demo {
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Appearance", label, "settings", None),
+            cx,
+        );
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_dark_mode(dark),
+        move |m, result| match result {
+            Ok(()) => Some(OsdFeedback::show("Appearance", label, "settings", None)),
+            Err(error) => {
+                m.state.set_dark_mode(!dark);
+                Some(OsdFeedback::show(
+                    "Appearance failed",
+                    error,
+                    "settings",
+                    None,
+                ))
+            }
+        },
+    );
+}
+
+/// Toggle Keep Awake. Optimistic like Night Light: the tile flips at once,
+/// the `systemd-inhibit` child starts/stops off-thread (kept in the model
+/// while on so the inhibition survives), and a spawn failure reverts.
+pub fn toggle_keep_awake(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, turning_on) = model.update(cx, |m, cx| {
+        m.state.quick_settings.keep_awake = !m.state.quick_settings.keep_awake;
+        cx.notify();
+        (m.state.demo, m.state.quick_settings.keep_awake)
+    });
+    if demo {
+        return;
+    }
+    if !turning_on {
+        let child = model.update(cx, |m, _| m.keep_awake_child.take());
+        if let Some(child) = child {
+            spawn_backend(
+                model.clone(),
+                cx,
+                move || crate::backends::terminate_child(child),
+                |_m, ()| None,
+            );
+        }
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Keep awake", "Off", "power", None),
+            cx,
+        );
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        crate::backends::start_keep_awake,
+        move |m, result| match result {
+            Ok(child) => {
+                m.keep_awake_child = Some(child);
+                Some(OsdFeedback::show("Keep awake", "On", "power", None))
+            }
+            Err(error) => {
+                m.state.quick_settings.keep_awake = false;
+                Some(OsdFeedback::show("Keep awake failed", error, "power", None))
+            }
         },
     );
 }

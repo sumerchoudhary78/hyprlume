@@ -222,11 +222,12 @@ async fn main() -> Result<()> {
         );
         hyprlume_ui::palette::set_wallpaper_seed(seed);
     }
-    let theme = CalderaTheme::new(
+    let theme = CalderaTheme::with_mode(
         appearance.accent,
         appearance.scale,
         cli.high_contrast || appearance.high_contrast,
         cli.reduced_effects || appearance.reduced_effects,
+        appearance.app_color != hyprlume_services::config::AppColor::Light,
     );
 
     let (comp, apps) = if cli.demo {
@@ -250,6 +251,11 @@ async fn main() -> Result<()> {
     shell_state.launcher.quick_keys = config.preferences.quick_keys.clone();
     shell_state.notification_prefs = config.preferences.notifications.clone();
     shell_state.tz_offset_secs = live::local_utc_offset_secs();
+    shell_state.cc_tiles = config.preferences.control_center.tiles.clone();
+    shell_state.night_light = config.preferences.night_light.clone();
+    if !cli.demo {
+        shell_state.quick_settings.night_light_available = backends::night_light_tool().is_some();
+    }
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {

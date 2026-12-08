@@ -124,15 +124,7 @@ fn connectivity_module(model: &Entity<ShellModel>, cx: &App) -> gpui::Div {
     } else {
         "Not connected".to_owned()
     };
-    let bt_detail = if !conn.bluetooth_enabled {
-        "Off".to_owned()
-    } else {
-        conn.bluetooth_devices
-            .iter()
-            .find(|d| d.connected)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "On".to_owned())
-    };
+    let bt_detail = conn.connected_bluetooth_summary();
 
     module(theme)
         .flex_1()
@@ -187,43 +179,133 @@ pub fn small_tile(
         .child(two_line(theme, title, detail))
 }
 
+/// Focus/Capture column; tile order and visibility come from
+/// `[preferences.control_center]` (#18), so reordering in Settings shows here.
 fn side_tiles(model: &Entity<ShellModel>, cx: &App) -> gpui::Div {
+    use hyprlume_services::config::CcTile;
     let state = &model.read(cx).state;
     let theme = &state.theme;
     let dnd = state.dnd;
-    let model_focus = model.clone();
-    let model_tools = model.clone();
 
-    div()
+    let mut column = div()
         .w(px(150.0))
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(GAP))
-        .child(
-            small_tile(
-                theme,
-                icons::MOON,
-                "Focus",
-                if dnd { "On" } else { "Off" }.to_owned(),
-                dnd,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                controls::toggle_focus(&model_focus, cx);
-            }),
-        )
-        .child(
-            small_tile(
-                theme,
-                icons::CAMERA,
-                "Capture",
-                "Screenshots".to_owned(),
-                false,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                open_sheet(&model_tools, ActiveSheet::Tools, cx);
-            }),
-        )
+        .gap(px(GAP));
+    for tile in &state.cc_tiles {
+        match tile {
+            CcTile::Focus => {
+                let model_focus = model.clone();
+                column = column.child(
+                    small_tile(
+                        theme,
+                        icons::MOON,
+                        "Focus",
+                        if dnd { "On" } else { "Off" }.to_owned(),
+                        dnd,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        controls::toggle_focus(&model_focus, cx);
+                    }),
+                );
+            }
+            CcTile::Capture => {
+                let model_tools = model.clone();
+                column = column.child(
+                    small_tile(
+                        theme,
+                        icons::CAMERA,
+                        "Capture",
+                        "Screenshots".to_owned(),
+                        false,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        open_sheet(&model_tools, ActiveSheet::Tools, cx);
+                    }),
+                );
+            }
+            CcTile::NightLight | CcTile::KeepAwake | CcTile::DarkMode => {}
+        }
+    }
+    column
+}
+
+/// Row of system tiles under the top modules, in configured order (#18).
+/// Night Light additionally needs a gamma tool; the row hides when empty.
+fn system_tiles(model: &Entity<ShellModel>, cx: &App) -> Option<gpui::Div> {
+    use hyprlume_services::config::CcTile;
+    let state = &model.read(cx).state;
+    let theme = &state.theme;
+    let qs = &state.quick_settings;
+
+    let mut row = div().flex().gap(px(GAP));
+    let mut any = false;
+    for tile in &state.cc_tiles {
+        match tile {
+            CcTile::NightLight if qs.night_light_available => {
+                any = true;
+                let model_night = model.clone();
+                row = row.child(
+                    small_tile(
+                        theme,
+                        icons::SUN_MOON,
+                        "Night light",
+                        qs.night_light_detail(&state.night_light, state.local_minutes),
+                        qs.night_light,
+                    )
+                    .flex_1()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        controls::toggle_night_light(&model_night, cx);
+                    }),
+                );
+            }
+            CcTile::KeepAwake => {
+                any = true;
+                let model_awake = model.clone();
+                row = row.child(
+                    small_tile(
+                        theme,
+                        icons::COFFEE,
+                        "Keep awake",
+                        if qs.keep_awake {
+                            "On".into()
+                        } else {
+                            "Off".into()
+                        },
+                        qs.keep_awake,
+                    )
+                    .flex_1()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        controls::toggle_keep_awake(&model_awake, cx);
+                    }),
+                );
+            }
+            CcTile::DarkMode => {
+                any = true;
+                let model_dark = model.clone();
+                row = row.child(
+                    small_tile(
+                        theme,
+                        icons::CONTRAST,
+                        "Dark mode",
+                        if state.theme.dark {
+                            "Dark".into()
+                        } else {
+                            "Light".into()
+                        },
+                        state.theme.dark,
+                    )
+                    .flex_1()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        controls::toggle_dark_mode(&model_dark, cx);
+                    }),
+                );
+            }
+            CcTile::Focus | CcTile::Capture | CcTile::NightLight => {}
+        }
+    }
+    any.then_some(row)
 }
 
 fn slider_module(
@@ -755,6 +837,7 @@ pub fn render(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>) -> gp
                 .child(connectivity_module(model, cx))
                 .child(side_tiles(model, cx)),
         )
+        .when_some(system_tiles(model, cx), |el, row| el.child(row))
         .child(slider_module(
             &theme,
             "Display",

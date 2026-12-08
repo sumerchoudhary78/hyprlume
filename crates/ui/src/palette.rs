@@ -199,6 +199,32 @@ impl Scheme {
             outline_variant: oklch(0.36, 0.015, h),
         }
     }
+
+    /// Light tonal scheme from the same seed: surfaces descend from near-white
+    /// so cards still separate from the surface, text darkens, and the accent
+    /// deepens enough to carry white `on_primary` text and accent labels.
+    pub fn light(seed: Seed, high_contrast: bool) -> Self {
+        let h = seed.hue;
+        let tint = seed.chroma.clamp(0.0, 0.12) * 0.12;
+        let accent = seed.chroma.clamp(0.10, 0.17);
+        let press = if high_contrast { -0.05 } else { 0.0 };
+        Self {
+            surface_lowest: oklch(0.905 + press, tint * 0.8, h),
+            surface: oklch(0.97, tint, h),
+            container: oklch(0.94, tint * 1.1, h),
+            container_high: oklch(0.905 + press, tint * 1.2, h),
+            container_highest: oklch(0.865 + press, tint * 1.3, h),
+            primary: oklch(if high_contrast { 0.44 } else { 0.52 }, accent, h),
+            on_primary: oklch(0.99, 0.008, h),
+            primary_container: oklch(0.88, accent * 0.7, h),
+            on_primary_container: oklch(0.22, accent * 0.6, h),
+            tertiary: oklch(0.60, accent * 0.8, h + 70.0),
+            on_surface: oklch(if high_contrast { 0.12 } else { 0.17 }, 0.010, h),
+            on_surface_variant: oklch(if high_contrast { 0.26 } else { 0.34 }, 0.016, h),
+            outline: oklch(if high_contrast { 0.34 } else { 0.42 }, 0.018, h),
+            outline_variant: oklch(0.79, 0.015, h),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +287,47 @@ mod tests {
                 // Cards must visibly separate from the surface they sit on.
                 assert!(contrast(s.container, s.surface) >= 1.15, "hue {hue}");
                 assert!(contrast(s.primary, s.surface) >= 4.5, "hue {hue}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_hue_keeps_readable_text_on_light_surfaces() {
+        for hue in (0..360).step_by(15) {
+            for chroma in [0.02, 0.1, 0.25] {
+                let s = Scheme::light(
+                    Seed {
+                        hue: hue as f32,
+                        chroma,
+                    },
+                    false,
+                );
+                for surface in [
+                    s.surface,
+                    s.container,
+                    s.container_high,
+                    s.container_highest,
+                ] {
+                    assert!(contrast(s.on_surface, surface) >= 7.0, "hue {hue}");
+                    assert!(contrast(s.on_surface_variant, surface) >= 4.5, "hue {hue}");
+                    assert!(contrast(s.outline, surface) >= 4.5, "hue {hue}");
+                }
+                assert!(contrast(s.on_primary, s.primary) >= 4.5, "hue {hue}");
+                assert!(
+                    contrast(s.on_primary_container, s.primary_container) >= 4.5,
+                    "hue {hue}"
+                );
+                assert!(contrast(s.primary, s.surface) >= 4.5, "hue {hue}");
+                // Elevation still separates: each step is visibly darker.
+                assert!(luminance(s.surface) > luminance(s.container), "hue {hue}");
+                assert!(
+                    luminance(s.container) > luminance(s.container_high),
+                    "hue {hue}"
+                );
+                assert!(
+                    luminance(s.container_high) > luminance(s.container_highest),
+                    "hue {hue}"
+                );
             }
         }
     }

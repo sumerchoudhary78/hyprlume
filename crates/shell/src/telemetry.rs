@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use crate::overlays::PowerProfileKind;
 use crate::state::ShellState;
-use hyprlume_services::audio::{AudioDevice, MediaPlayer};
+use hyprlume_services::audio::{AppStream, AudioDevice, MediaPlayer};
 
 use crate::backends::BluetoothSnapshot;
-use crate::overlays::{RemovableDriveItem, WifiNetworkItem};
+use crate::overlays::{RemovableDriveItem, VpnConnectionItem, WifiNetworkItem};
 
 /// How often the worker re-polls the system when nobody asks for a refresh.
 pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(15);
@@ -32,6 +32,7 @@ pub struct LiveTelemetrySnapshot {
     pub wifi_radio: Option<bool>,
     pub bluetooth: BluetoothSnapshot,
     pub audio_outputs: Vec<AudioDevice>,
+    pub audio_streams: Vec<AppStream>,
     pub player: Option<MediaPlayer>,
     pub power_profile: Option<PowerProfileKind>,
     pub clipboard: Option<String>,
@@ -44,6 +45,13 @@ pub struct LiveTelemetrySnapshot {
     pub load_1m: Option<String>,
     /// Current-month grid for the dashboard calendar.
     pub calendar: Option<crate::live::MonthCalendar>,
+    /// Local minutes since midnight, for the Night Light schedule detail.
+    pub local_minutes: Option<u16>,
+    /// NetworkManager VPN connections for the Connections sheet.
+    pub vpn_connections: Vec<VpnConnectionItem>,
+    /// `(value, writable)` sysfs charge limit; `None` when unsupported (the
+    /// outer `Option` is the snapshot presence, inner value may be unread).
+    pub charge_limit: Option<(Option<u8>, bool)>,
 }
 
 /// Requests the UI can send to the telemetry worker.
@@ -129,6 +137,7 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         battery: crate::live::read_battery_sysfs(),
         brightness: crate::live::read_backlight_sysfs(),
         audio_outputs: crate::backends::read_wpctl_sinks(),
+        audio_streams: crate::backends::read_app_streams(),
         player: crate::backends::read_player(),
         wifi_networks: crate::live::read_nmcli_wifi(),
         wifi_radio: crate::live::read_nmcli_radio_wifi(),
@@ -140,6 +149,10 @@ pub fn collect_snapshot() -> LiveTelemetrySnapshot {
         uptime_label: crate::live::read_proc_uptime(),
         load_1m: crate::live::read_proc_loadavg(),
         calendar: Some(crate::live::current_month_calendar()),
+        local_minutes: Some(crate::live::local_minutes_now()),
+        vpn_connections: crate::backends::read_vpn_connections(),
+        charge_limit: crate::live::read_charge_limit_sysfs()
+            .map(|info| (info.value, info.writable)),
     }
 }
 
@@ -161,6 +174,10 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
         .overlays
         .power
         .apply_profile_snapshot(snapshot.power_profile);
+    state
+        .overlays
+        .power
+        .apply_charge_limit_snapshot(snapshot.charge_limit);
     if let Some((used_mib, total_mib, percent)) = snapshot.memory {
         state.system.memory_used_mib = used_mib;
         state.system.memory_total_mib = total_mib;
@@ -174,6 +191,9 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
     }
     if let Some(calendar) = snapshot.calendar {
         state.calendar = Some(calendar);
+    }
+    if let Some(minutes) = snapshot.local_minutes {
+        state.local_minutes = minutes;
     }
 
     // The scan is authoritative: an empty list clears stale networks, and an
@@ -192,6 +212,10 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
 
     state.overlays.connections.bluetooth_enabled = snapshot.bluetooth.powered;
     state.overlays.connections.bluetooth_devices = snapshot.bluetooth.devices;
+    state
+        .overlays
+        .connections
+        .apply_vpn_connections(snapshot.vpn_connections);
 
     // `wpctl` may be missing or PipeWire may be restarting: an empty poll must
     // not erase the outputs the UI is already showing.
@@ -199,6 +223,9 @@ pub fn apply_snapshot(state: &mut ShellState, snapshot: LiveTelemetrySnapshot) {
         state.audio.available = true;
         state.audio.outputs = snapshot.audio_outputs;
     }
+    // Streams are authoritative like the Wi-Fi scan: an app that stopped
+    // playing must leave the mixer, not linger at its last volume.
+    state.audio.streams = snapshot.audio_streams;
     state.audio.active_player = snapshot.player;
 
     if let Some(text) = snapshot.clipboard.filter(|text| !text.is_empty()) {
@@ -266,6 +293,12 @@ mod tests {
                 volume: 0.6,
                 muted: false,
             }],
+            audio_streams: vec![AppStream {
+                id: 60,
+                name: "Firefox".into(),
+                volume: 0.64,
+                muted: false,
+            }],
             player: Some(MediaPlayer {
                 bus_name: "org.mpris.MediaPlayer2.spotify".into(),
                 identity: "Spotify".into(),
@@ -287,6 +320,13 @@ mod tests {
             uptime_label: Some("2h 14m".into()),
             load_1m: Some("0.42".into()),
             calendar: Some(crate::live::build_month_calendar(2026, 12, Some(7)).unwrap()),
+            local_minutes: Some(22 * 60 + 5),
+            vpn_connections: vec![VpnConnectionItem {
+                name: "Caldera VPN".into(),
+                kind: "wireguard".into(),
+                active: true,
+            }],
+            charge_limit: Some((Some(80), false)),
         }
     }
 
@@ -324,6 +364,8 @@ mod tests {
 
         assert_eq!(state.audio.outputs.len(), 1);
         assert_eq!(state.audio.outputs[0].id, 7);
+        assert_eq!(state.audio.streams.len(), 1);
+        assert_eq!(state.audio.streams[0].name, "Firefox");
         assert!(state.audio.available);
         assert_eq!(
             state
@@ -347,6 +389,14 @@ mod tests {
             (calendar.year, calendar.month, calendar.today),
             (2026, 12, Some(7))
         );
+        assert_eq!(state.local_minutes, 22 * 60 + 5);
+        assert_eq!(
+            state.overlays.connections.active_vpn_name(),
+            Some("Caldera VPN")
+        );
+        assert!(state.overlays.power.charge_limit_supported);
+        assert_eq!(state.overlays.power.charge_limit, Some(80));
+        assert!(!state.overlays.power.charge_limit_writable);
     }
 
     #[test]

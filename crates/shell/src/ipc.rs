@@ -283,6 +283,23 @@ mod tests {
         }
     }
 
+    /// Wait (bounded) for a dropped listener to stop answering probes.
+    ///
+    /// Closing a listener with unaccepted probe connections queued can take
+    /// a moment to tear down under load, during which `connect` still
+    /// succeeds; asserting immediately after `drop` flakes in full-suite runs.
+    fn wait_until_stale(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while probe(path) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener at {} still answers probes after drop",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn canonical_sheet_names_roundtrip() {
         for &target in ALL_TARGETS {
@@ -392,9 +409,9 @@ mod tests {
         let listener = bind(socket.path()).expect("first bind");
         assert!(probe(socket.path()));
         drop(listener);
-        // The socket file survives its listener; it is stale now.
+        // The socket file survives its listener; it is stale once teardown settles.
         assert!(socket.path().exists());
-        assert!(!probe(socket.path()));
+        wait_until_stale(socket.path());
 
         let listener = bind(socket.path()).expect("rebind over stale socket");
         assert!(probe(socket.path()));
@@ -413,7 +430,8 @@ mod tests {
         assert!(probe(socket.path()));
 
         drop(listener);
-        // Once the owner is gone, recovery works again.
+        // Once the owner is gone (and teardown settles), recovery works again.
+        wait_until_stale(socket.path());
         let listener = bind(socket.path()).expect("rebind after owner exit");
         drop(listener);
     }

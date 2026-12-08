@@ -14,7 +14,7 @@ use crate::overlays::{
     workspace_chips, ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind,
     WindowMenuChoice,
 };
-use crate::state::OsdFeedback;
+use crate::state::{OsdFeedback, ShellState};
 use gpui::{
     div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
     ParentElement, Styled,
@@ -105,6 +105,36 @@ fn toggle_bar_module(
         model.clone(),
         cx,
         move || crate::backends::persist_bar(bar),
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "Settings failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
+/// Show/hide or reorder one Control Center tile, then save the layout.
+fn mutate_cc_tiles(
+    model: &Entity<ShellModel>,
+    mutate: impl FnOnce(&mut ShellState),
+    cx: &mut gpui::App,
+) {
+    let (demo, tiles) = model.update(cx, |m, cx| {
+        mutate(&mut m.state);
+        cx.notify();
+        (m.state.demo, m.state.cc_tiles.clone())
+    });
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_control_center(tiles),
         |_model, result| match result {
             Ok(()) => None,
             Err(error) => Some(OsdFeedback::show(
@@ -413,7 +443,7 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
-    card.child(
+    card = card.child(
         div()
             .flex()
             .flex_col()
@@ -426,7 +456,137 @@ pub fn render_sound(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                     .child("OUTPUT DEVICES"),
             )
             .child(out_list),
-    )
+    );
+
+    // Per-application mixer (#19): one pill per playing app. Pill ids must be
+    // 'static, so rows draw from a small fixed pool and the list is capped.
+    const STREAM_PILL_IDS: [&str; 12] = [
+        "stream-0",
+        "stream-1",
+        "stream-2",
+        "stream-3",
+        "stream-4",
+        "stream-5",
+        "stream-6",
+        "stream-7",
+        "stream-8",
+        "stream-9",
+        "stream-10",
+        "stream-11",
+    ];
+    let streams = state.audio.streams.clone();
+    if !streams.is_empty() {
+        let mut stream_list = div().flex().flex_col().gap(px(10.0)).w_full();
+        for (index, stream) in streams.iter().take(STREAM_PILL_IDS.len()).enumerate() {
+            let shown = if stream.muted {
+                0.0
+            } else {
+                stream.volume.clamp(0.0, 1.0)
+            };
+            let pct = (shown * 100.0).round() as u8;
+            let stream_id = stream.id;
+            let model_mute = model.clone();
+            let model_pill = model.clone();
+            stream_list = stream_list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme.typography.body))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(color(theme.ink))
+                                    .child(stream.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(color(if stream.muted {
+                                        theme.accent_tint
+                                    } else {
+                                        theme.control
+                                    }))
+                                    .hover(|s| s.bg(color(theme.control_hover)))
+                                    .text_color(color(if stream.muted {
+                                        theme.on_accent_container
+                                    } else {
+                                        theme.ink
+                                    }))
+                                    .child(icon(
+                                        theme,
+                                        if stream.muted {
+                                            icons::VOLUME_MUTED
+                                        } else {
+                                            icons::VOLUME
+                                        },
+                                        13.0,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::controls::toggle_stream_mute(
+                                            &model_mute,
+                                            stream_id,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    )
+                    .child(crate::controls::pill_slider(
+                        theme,
+                        crate::controls::PillSlider {
+                            id: STREAM_PILL_IDS[index],
+                            value: shown,
+                            glyph: if stream.muted || pct == 0 {
+                                icons::VOLUME_MUTED
+                            } else {
+                                icons::VOLUME
+                            },
+                            readout: if stream.muted {
+                                "Muted".into()
+                            } else {
+                                format!("{pct}%")
+                            },
+                            dimmed: stream.muted,
+                            enabled: true,
+                        },
+                        move |f, cx| {
+                            crate::controls::set_stream_volume(&model_pill, stream_id, f, cx)
+                        },
+                    )),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("APPLICATIONS"),
+                )
+                .child(stream_list),
+        );
+    }
+
+    card
 }
 
 /// Connections overlay (Wi-Fi networks + Bluetooth devices + radio toggles).
@@ -441,6 +601,8 @@ pub fn render_connections(
     let bt_on = conn.bluetooth_enabled;
     let networks = conn.networks.clone();
     let bt_devices = conn.bluetooth_devices.clone();
+    let vpn_connections = conn.vpn_connections.clone();
+    let vpn_active = conn.active_vpn_name().map(str::to_owned);
 
     let model_wifi = model.clone();
     let model_bt = model.clone();
@@ -531,6 +693,7 @@ pub fn render_connections(
 
     let mut bt_list = div().flex().flex_col().gap(px(6.0)).w_full();
     for dev in bt_devices {
+        let status = conn.bluetooth_status_label(&dev);
         let addr = dev.address.clone();
         let name = dev.name.clone();
         let model_dev = model.clone();
@@ -648,16 +811,12 @@ pub fn render_connections(
                         } else {
                             theme.ink_dim
                         }))
-                        .child(match (dev.connected && bt_on, dev.battery) {
-                            (true, Some(b)) => format!("Connected · {b}%"),
-                            (true, None) => "Connected".into(),
-                            (false, _) => "Paired".into(),
-                        }),
+                        .child(status),
                 ),
         );
     }
 
-    glass_surface(theme)
+    let mut sheet = glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
         .flex()
@@ -827,7 +986,146 @@ pub fn render_connections(
                         .child("BLUETOOTH DEVICES"),
                 )
                 .child(bt_list),
-        )
+        );
+
+    // VPN (#28): only when NetworkManager has VPN connections configured.
+    if !vpn_connections.is_empty() {
+        let mut vpn_list = div().flex().flex_col().gap(px(6.0)).w_full();
+        for vpn in vpn_connections {
+            let name = vpn.name.clone();
+            let model_vpn = model.clone();
+            vpn_list = vpn_list.child(
+                caldera_card(theme, vpn.active)
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let demo = model_vpn.read(cx).state.demo;
+                        if demo {
+                            let active = model_vpn.update(cx, |m, cx| {
+                                let active = m
+                                    .state
+                                    .overlays
+                                    .connections
+                                    .toggle_vpn(&name)
+                                    .unwrap_or(false);
+                                cx.notify();
+                                active
+                            });
+                            ShellModel::show_osd(
+                                &model_vpn,
+                                OsdFeedback::show(
+                                    "VPN",
+                                    format!(
+                                        "{} {}",
+                                        name,
+                                        if active { "connected" } else { "disconnected" }
+                                    ),
+                                    "wifi",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        let connect = !model_vpn
+                            .read(cx)
+                            .state
+                            .overlays
+                            .connections
+                            .vpn_connections
+                            .iter()
+                            .find(|v| v.name == name)
+                            .map(|v| v.active)
+                            .unwrap_or(false);
+                        let target_name = name.clone();
+                        let label = name.clone();
+                        spawn_backend(
+                            model_vpn.clone(),
+                            cx,
+                            move || {
+                                let result =
+                                    crate::backends::set_vpn_connection(&target_name, connect);
+                                let vpns = crate::backends::read_vpn_connections();
+                                (result, vpns)
+                            },
+                            move |m, (result, vpns)| match result {
+                                Ok(()) => {
+                                    if vpns.is_empty() {
+                                        let _ = m.state.overlays.connections.toggle_vpn(&label);
+                                    } else {
+                                        m.state.overlays.connections.apply_vpn_connections(vpns);
+                                    }
+                                    Some(OsdFeedback::show(
+                                        "VPN",
+                                        format!(
+                                            "{} {}",
+                                            label,
+                                            if connect { "connected" } else { "disconnected" }
+                                        ),
+                                        "wifi",
+                                        None,
+                                    ))
+                                }
+                                Err(error) => {
+                                    Some(OsdFeedback::show("VPN failed", error, "wifi", None))
+                                }
+                            },
+                        );
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(div().text_size(px(theme.typography.body)).child(vpn.name))
+                            .child(
+                                div()
+                                    .text_size(px(theme.typography.micro))
+                                    .text_color(color(theme.ink_faint))
+                                    .child(vpn.kind),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme.typography.mono)
+                            .text_size(px(theme.typography.caption))
+                            .text_color(color(if vpn.active {
+                                theme.accent
+                            } else {
+                                theme.ink_dim
+                            }))
+                            .child(if vpn.active {
+                                "Connected"
+                            } else {
+                                "Disconnected"
+                            }),
+                    ),
+            );
+        }
+        sheet = sheet.child(section_divider(theme)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(match &vpn_active {
+                            Some(name) => format!("VPN · {name}"),
+                            None => "VPN".into(),
+                        }),
+                )
+                .child(vpn_list),
+        );
+    }
+
+    sheet
 }
 
 /// One notification card. `extra_count` is set for the newest entry of a
@@ -1145,6 +1443,96 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
             );
     }
 
+    // Battery charge limit (#43): shown only when the battery exposes a
+    // threshold; chips only when writable without root, else read-only status.
+    let charge_section = if power.charge_limit_supported {
+        let current = power.charge_limit;
+        let mut limits = div().flex().gap(px(8.0));
+        if power.charge_limit_writable {
+            for limit in [80_u8, 100] {
+                let model_l = model.clone();
+                limits = limits.child(
+                    chip(
+                        theme,
+                        if limit == 100 { "Full" } else { "80%" },
+                        current == Some(limit),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let (demo, previous) = model_l.update(cx, |m, cx| {
+                            let previous = m.state.overlays.power.begin_charge_limit_change(limit);
+                            cx.notify();
+                            (m.state.demo, previous)
+                        });
+                        if demo {
+                            return;
+                        }
+                        spawn_backend(
+                            model_l.clone(),
+                            cx,
+                            move || crate::backends::set_charge_limit(limit),
+                            move |m, result| match result {
+                                Ok(()) => Some(OsdFeedback::show(
+                                    "Charge limit",
+                                    crate::overlays::charge_limit_label(Some(limit)),
+                                    "power",
+                                    None,
+                                )),
+                                Err(error) => {
+                                    m.state
+                                        .overlays
+                                        .power
+                                        .revert_charge_limit_change(limit, previous);
+                                    Some(OsdFeedback::show(
+                                        "Charge limit failed",
+                                        error,
+                                        "power",
+                                        None,
+                                    ))
+                                }
+                            },
+                        );
+                    }),
+                );
+            }
+        }
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(theme.typography.mono)
+                    .text_size(px(theme.typography.micro))
+                    .text_color(color(theme.ink_faint))
+                    .child("BATTERY CHARGE LIMIT"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(theme.typography.body))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(color(theme.ink))
+                            .child(crate::overlays::charge_limit_label(current)),
+                    )
+                    .when(power.charge_limit_writable, |el| el.child(limits)),
+            );
+        if !power.charge_limit_writable {
+            section = section.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_dim))
+                    .child("Read-only on this machine — changing it needs root."),
+            );
+        }
+        Some(section)
+    } else {
+        None
+    };
+
     let mut sheet = glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -1207,6 +1595,9 @@ pub fn render_power(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                 )
                 .child(profiles),
         )
+        .when_some(charge_section, |el, section| {
+            el.child(section_divider(theme)).child(section)
+        })
         .child(section_divider(theme))
         .child(
             div()
@@ -1981,6 +2372,52 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
         );
     }
 
+    // Control Center tiles (#18): toggle chips plus reorder arrows; the
+    // visible order is the order rows render here.
+    let mut cc_rows = div().flex().flex_col().gap(px(6.0));
+    for tile in hyprlume_services::config::CcTile::ALL {
+        let visible = state.cc_tile_visible(tile);
+        let model_t = model.clone();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .child(chip(theme, tile.label(), visible).on_mouse_down(
+                        MouseButton::Left,
+                        move |_, _, cx| {
+                            mutate_cc_tiles(
+                                &model_t,
+                                |s| {
+                                    let on = !s.cc_tile_visible(tile);
+                                    s.set_cc_tile(tile, on);
+                                },
+                                cx,
+                            );
+                        },
+                    )),
+            );
+        if visible {
+            let model_l = model.clone();
+            let model_r = model.clone();
+            row = row
+                .child(
+                    icon_button(theme, "‹").on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        mutate_cc_tiles(&model_l, |s| s.move_cc_tile(tile, -1), cx);
+                    }),
+                )
+                .child(icon_button(theme, "›").on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        mutate_cc_tiles(&model_r, |s| s.move_cc_tile(tile, 1), cx);
+                    },
+                ));
+        }
+        cc_rows = cc_rows.child(row);
+    }
+
     let model_fx = model.clone();
     let model_hc = model.clone();
 
@@ -2024,6 +2461,20 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("TOP BAR"),
                 )
                 .child(bar_modules),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("CONTROL CENTER"),
+                )
+                .child(cc_rows),
         )
         .child(
             div()

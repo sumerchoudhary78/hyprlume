@@ -89,20 +89,20 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
     match sheet {
         ActiveSheet::Atlas => gpui::size(px(888.0), px(264.0)),
         ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
-        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(540.0)),
+        ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(610.0)),
         ActiveSheet::Dashboard(tab) => match tab {
             DashboardTab::Dashboard => gpui::size(px(760.0), px(520.0)),
             DashboardTab::Media => gpui::size(px(700.0), px(500.0)),
             DashboardTab::Performance => gpui::size(px(720.0), px(480.0)),
             DashboardTab::System => gpui::size(px(760.0), px(540.0)),
         },
-        ActiveSheet::Sound => gpui::size(px(464.0), px(452.0)),
-        ActiveSheet::Connections => gpui::size(px(480.0), px(528.0)),
+        ActiveSheet::Sound => gpui::size(px(464.0), px(640.0)),
+        ActiveSheet::Connections => gpui::size(px(480.0), px(610.0)),
         ActiveSheet::Notifications => gpui::size(px(448.0), px(352.0)),
-        ActiveSheet::Power => gpui::size(px(448.0), px(316.0)),
+        ActiveSheet::Power => gpui::size(px(448.0), px(400.0)),
         ActiveSheet::Tools => gpui::size(px(480.0), px(492.0)),
         ActiveSheet::Tray => gpui::size(px(424.0), px(258.0)),
-        ActiveSheet::Settings => gpui::size(px(480.0), px(520.0)),
+        ActiveSheet::Settings => gpui::size(px(480.0), px(690.0)),
         ActiveSheet::WindowMenu => gpui::size(px(gpui_overlays::WINDOW_MENU_WIDTH), px(420.0)),
     }
 }
@@ -126,6 +126,10 @@ pub struct ShellModel {
     pub visualizer: Option<crate::visualizer::Visualizer>,
     /// Which readings the bar modules need; the bar workers follow it.
     pub bar_wants: tokio::sync::watch::Sender<crate::bar_status::Wants>,
+    /// Night Light gamma daemon, alive only while the tile is on.
+    pub night_light_child: Option<std::process::Child>,
+    /// `systemd-inhibit` helper, alive only while Keep Awake is on.
+    pub keep_awake_child: Option<std::process::Child>,
 }
 
 impl ShellModel {
@@ -2753,6 +2757,8 @@ pub fn run(
             toast_window: None,
             visualizer: None,
             bar_wants,
+            night_light_child: None,
+            keep_awake_child: None,
         });
 
         // Bar modules: fast readings (graphs, privacy, Caps Lock) and the

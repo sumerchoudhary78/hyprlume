@@ -79,6 +79,78 @@ pub fn parse_battery_reading(capacity_raw: &str, status_raw: &str) -> Option<(u8
     Some((pct, charging))
 }
 
+/// Battery charge-limit reading from sysfs `charge_control_end_threshold`:
+/// `value` is the current end threshold (`100` = charge fully), `writable`
+/// whether the current user may write it without root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargeLimitInfo {
+    pub value: Option<u8>,
+    pub writable: bool,
+}
+
+/// Parse a `charge_control_end_threshold` body (`80\n`); 0..=100 accepted
+/// (some drivers report 0 for "disabled"), anything else is junk.
+pub fn parse_charge_limit(raw: &str) -> Option<u8> {
+    let value: u32 = raw.trim().parse().ok()?;
+    u8::try_from(value).ok().filter(|v| *v <= 100)
+}
+
+/// Writable without root only when we own the file and it has an owner write
+/// bit. Sysfs thresholds are normally root-owned `0644`, i.e. read-only here.
+pub fn charge_limit_writable(mode: u32, owner_uid: u32, euid: u32) -> bool {
+    owner_uid == euid && mode & 0o200 != 0
+}
+
+/// First `BAT*/charge_control_end_threshold` under `root`, if any.
+pub fn find_charge_limit_path(root: &Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("BAT") {
+            continue;
+        }
+        let path = entry.path().join("charge_control_end_threshold");
+        if path.is_file() {
+            found = Some(path);
+            break;
+        }
+    }
+    found
+}
+
+pub fn read_charge_limit_from_dir(root: &Path) -> Option<ChargeLimitInfo> {
+    let path = find_charge_limit_path(root)?;
+    let value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| parse_charge_limit(&raw));
+    let writable = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    // SAFETY: geteuid takes no arguments and cannot fail.
+                    extern "C" {
+                        fn geteuid() -> u32;
+                    }
+                    let euid = unsafe { geteuid() };
+                    charge_limit_writable(meta.mode(), meta.uid(), euid)
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    Some(ChargeLimitInfo { value, writable })
+}
+
+pub fn read_charge_limit_sysfs() -> Option<ChargeLimitInfo> {
+    read_charge_limit_from_dir(Path::new("/sys/class/power_supply"))
+}
+
 /// Read display brightness percentage from Linux sysfs (`/sys/class/backlight/*`).
 pub fn read_backlight_sysfs() -> Option<u8> {
     read_backlight_from_dir(Path::new("/sys/class/backlight"))
@@ -184,7 +256,7 @@ pub fn parse_nmcli_radio_wifi(stdout: &str) -> Option<bool> {
 ///
 /// `nmcli -t` escapes colons and backslashes in values (SSIDs such as `5G:Home`),
 /// so a plain `splitn` would shift every following field.
-fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
+pub(crate) fn split_nmcli_fields(line: &str, max_fields: usize) -> Vec<String> {
     let mut fields = Vec::with_capacity(max_fields);
     let mut current = String::new();
     let mut chars = line.chars();
@@ -388,6 +460,36 @@ pub fn build_month_calendar(year: i32, month: u32, today: Option<u32>) -> Option
         cells,
         today: today.filter(|day| (1..=days).contains(day)),
     })
+}
+
+/// Parse `date "+%H %M"` output into minutes since local midnight.
+pub fn parse_local_minutes(hour_raw: &str, minute_raw: &str) -> Option<u16> {
+    let hour: u16 = hour_raw.trim().parse().ok()?;
+    let minute: u16 = minute_raw.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(hour * 60 + minute)
+}
+
+/// Local minutes since midnight via `date`, falling back to UTC epoch minutes.
+pub fn local_minutes_now() -> u16 {
+    if let Ok(out) = Command::new("date").args(["+%H", "+%M"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(hour), Some(minute)) = (parts.next(), parts.next()) {
+                if let Some(minutes) = parse_local_minutes(hour, minute) {
+                    return minutes;
+                }
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ((secs / 60) % 1440) as u16
 }
 
 /// Today's local date, via `date` when available and UTC epoch days otherwise.
@@ -598,6 +700,61 @@ no:Plain Network:48:--
         assert_eq!(nets[2].ssid, "Plain Network");
         assert_eq!(nets[2].signal, 48);
         assert!(!nets[2].secured);
+    }
+
+    #[test]
+    fn parses_local_minutes_since_midnight() {
+        assert_eq!(parse_local_minutes("07", "05"), Some(425));
+        assert_eq!(parse_local_minutes("0", "0"), Some(0));
+        assert_eq!(parse_local_minutes("23", "59"), Some(1439));
+        assert_eq!(parse_local_minutes("24", "00"), None);
+        assert_eq!(parse_local_minutes("12", "60"), None);
+        assert_eq!(parse_local_minutes("noon", "0"), None);
+        assert!((0..1440).contains(&local_minutes_now()));
+    }
+
+    #[test]
+    fn reads_charge_limit_from_sysfs_dir_and_its_writability() {
+        assert_eq!(parse_charge_limit("80\n"), Some(80));
+        assert_eq!(parse_charge_limit("100"), Some(100));
+        assert_eq!(parse_charge_limit("0"), Some(0));
+        assert_eq!(parse_charge_limit("101"), None);
+        assert_eq!(parse_charge_limit("full"), None);
+        assert_eq!(parse_charge_limit(""), None);
+
+        // Writable only for the owner with a write bit (root-owned 0644 is not).
+        assert!(charge_limit_writable(0o644, 1000, 1000));
+        assert!(!charge_limit_writable(0o644, 0, 1000));
+        assert!(!charge_limit_writable(0o444, 1000, 1000));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(read_charge_limit_from_dir(empty.path()), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let bat = dir.path().join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        let file = bat.join("charge_control_end_threshold");
+        std::fs::write(&file, "80\n").unwrap();
+        let reading = read_charge_limit_from_dir(dir.path()).unwrap();
+        assert_eq!(reading.value, Some(80));
+        assert!(reading.writable, "tempfile is owned by the test user");
+
+        // Read-only mode flips writability off without hiding the value.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let reading = read_charge_limit_from_dir(dir.path()).unwrap();
+            assert_eq!(reading.value, Some(80));
+            assert!(!reading.writable);
+        }
+
+        // Non-BAT entries never count; a threshold file must exist.
+        let other = tempfile::tempdir().unwrap();
+        let ac = other.path().join("AC0");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("charge_control_end_threshold"), "80").unwrap();
+        assert_eq!(read_charge_limit_from_dir(other.path()), None);
     }
 
     #[test]
