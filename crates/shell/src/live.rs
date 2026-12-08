@@ -112,9 +112,9 @@ pub fn parse_backlight_percent(current_raw: &str, max_raw: &str) -> Option<u8> {
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 pub fn apply_brightness_percent(percent: u8) {
     let clamped = percent.clamp(5, 100);
-    let _ = Command::new("brightnessctl")
-        .args(["set", &format!("{clamped}%")])
-        .spawn();
+    let _ = hyprlume_services::process::spawn_reaped(
+        Command::new("brightnessctl").args(["set", &format!("{clamped}%")]),
+    );
 }
 
 /// Query Wi-Fi networks via `nmcli` (`ACTIVE:SSID:SIGNAL:SECURITY`).

@@ -81,13 +81,15 @@ impl Typography {
             mono: "Inter",
             editorial: "Inter",
             icons: "lucide",
-            micro: (11.0 * s).round(),
-            caption: (12.0 * s).round(),
-            body: (13.0 * s).round(),
-            label: (15.0 * s).round(),
-            title: (17.0 * s).round(),
-            headline: (22.0 * s).round(),
-            editorial_sheet: (20.0 * s).round(),
+            // One step larger than before: Inter below 13 px renders thin and
+            // soft on dark surfaces with grayscale antialiasing.
+            micro: (12.0 * s).round(),
+            caption: (13.0 * s).round(),
+            body: (14.0 * s).round(),
+            label: (16.0 * s).round(),
+            title: (18.0 * s).round(),
+            headline: (24.0 * s).round(),
+            editorial_sheet: (21.0 * s).round(),
         }
     }
 }
@@ -120,8 +122,8 @@ impl Metrics {
     pub fn scaled(scale: f32) -> Self {
         let s = scale.clamp(0.85, 1.20);
         Self {
-            bar_height: (36.0 * s).round(),
-            island_height: (36.0 * s).round(),
+            bar_height: (40.0 * s).round(),
+            island_height: (40.0 * s).round(),
             bar_gap: 0.0,
             radius_panel: 22.0,
             radius_card: 14.0,

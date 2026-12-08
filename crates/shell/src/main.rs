@@ -7,6 +7,7 @@ mod calc;
 #[cfg(all(feature = "gpui-backend", target_os = "linux"))]
 mod gpu_select;
 mod ipc;
+mod launch_history;
 mod live;
 mod overlays;
 mod quick_settings;
@@ -16,6 +17,10 @@ mod telemetry;
 #[cfg(feature = "gpui-backend")]
 mod visualizer;
 
+#[cfg(feature = "gpui-backend")]
+mod control_center;
+#[cfg(feature = "gpui-backend")]
+mod controls;
 #[cfg(feature = "gpui-backend")]
 mod frame_bench;
 #[cfg(feature = "gpui-backend")]

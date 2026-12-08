@@ -196,6 +196,8 @@ pub struct LauncherState {
     pub query: String,
     pub selected: usize,
     pub apps: Vec<AppEntry>,
+    /// What was launched when, for ranking.
+    pub history: crate::launch_history::LaunchHistory,
 }
 
 impl LauncherState {
@@ -209,7 +211,36 @@ impl LauncherState {
             query: String::new(),
             selected: 0,
             apps,
+            history: Default::default(),
         }
+    }
+
+    /// Human name for a window's `app_id`: the matching desktop entry's name
+    /// (`google-chrome` -> "Google Chrome"), else the id's last segment with a
+    /// capital (`org.gnome.Nautilus` -> "Nautilus").
+    pub fn app_display_name(&self, app_id: &str) -> String {
+        let wanted = app_id.trim().to_ascii_lowercase();
+        let stem = |id: &str| id.trim_end_matches(".desktop").to_ascii_lowercase();
+        let last = |id: &str| id.rsplit('.').next().unwrap_or(id).to_owned();
+        if let Some(app) = self
+            .apps
+            .iter()
+            .find(|a| stem(&a.id) == wanted)
+            .or_else(|| self.apps.iter().find(|a| last(&stem(&a.id)) == wanted))
+        {
+            return app.name.clone();
+        }
+        let tail = last(app_id.trim());
+        let mut chars = tail.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        }
+    }
+
+    pub fn with_history(mut self, history: crate::launch_history::LaunchHistory) -> Self {
+        self.history = history;
+        self
     }
 
     pub fn open_mode(&mut self, mode: LauncherMode) {
@@ -231,6 +262,11 @@ impl LauncherState {
     }
 
     pub fn results(&self, comp: &CompState) -> Vec<LauncherItem> {
+        self.results_at(comp, crate::launch_history::now_secs())
+    }
+
+    /// Results ranked as of `now` (Unix seconds).
+    pub fn results_at(&self, comp: &CompState, now: u64) -> Vec<LauncherItem> {
         match self.mode {
             LauncherMode::Apps => {
                 if let Some(rest) = self.query.strip_prefix('>') {
@@ -239,24 +275,32 @@ impl LauncherState {
                 let calc = crate::calc::looks_like_math(&self.query)
                     .then(|| calc_item(&self.query))
                     .flatten();
-                let mut scored: Vec<(u32, &AppEntry)> = self
+                // Rank by how well the name matches, then by how often and how
+                // recently the app was opened, then alphabetically. With no query
+                // every app matches equally, so the apps you use come first.
+                let mut scored: Vec<(u32, f64, &AppEntry)> = self
                     .apps
                     .iter()
-                    .filter_map(|app| app.match_score(&self.query).map(|score| (score, app)))
+                    .filter_map(|app| {
+                        let score = app.match_score(&self.query)?;
+                        Some((score, self.history.score(&app.id, now), app))
+                    })
                     .collect();
                 scored.sort_by(|a, b| {
-                    b.0.cmp(&a.0).then_with(|| {
-                        a.1.name
-                            .to_ascii_lowercase()
-                            .cmp(&b.1.name.to_ascii_lowercase())
-                    })
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.total_cmp(&a.1))
+                        .then_with(|| {
+                            a.2.name
+                                .to_ascii_lowercase()
+                                .cmp(&b.2.name.to_ascii_lowercase())
+                        })
                 });
                 calc.into_iter()
                     .chain(
                         scored
                             .into_iter()
                             .take(24)
-                            .map(|(_, app)| LauncherItem::App {
+                            .map(|(_, _, app)| LauncherItem::App {
                                 id: app.id.clone(),
                                 title: app.name.clone(),
                                 subtitle: app.subtitle().to_owned(),
@@ -435,7 +479,11 @@ impl ShellState {
             theme,
             comp,
             audio,
-            launcher: LauncherState::new(apps),
+            launcher: LauncherState::new(apps).with_history(if demo {
+                Default::default()
+            } else {
+                crate::launch_history::LaunchHistory::load()
+            }),
             quick_settings,
             active_sheet: None,
             overlays,
@@ -575,6 +623,56 @@ mod tests {
             launcher.selected_item(&comp).unwrap().title(),
             "cargo test --workspace"
         );
+    }
+
+    #[test]
+    fn app_display_names_come_from_desktop_entries() {
+        let launcher = LauncherState::new(sample_apps());
+        assert_eq!(
+            launcher.app_display_name("com.mitchellh.ghostty"),
+            "Ghostty"
+        );
+        assert_eq!(launcher.app_display_name("firefox"), "Firefox");
+        assert_eq!(
+            launcher.app_display_name("org.example.someTool"),
+            "SomeTool"
+        );
+        assert_eq!(launcher.app_display_name("kitty"), "Kitty");
+        assert_eq!(launcher.app_display_name(""), "");
+    }
+
+    #[test]
+    fn launcher_ranks_used_apps_first_within_a_match_tier() {
+        let comp = CompState::default();
+        let mut launcher = LauncherState::new(sample_apps());
+        launcher.open_mode(LauncherMode::Apps);
+        let names = |l: &LauncherState| -> Vec<String> {
+            l.results_at(&comp, 1_000)
+                .iter()
+                .map(|i| i.title().to_owned())
+                .collect()
+        };
+        let alphabetical = names(&launcher);
+        let last = alphabetical.last().unwrap().clone();
+        let id = launcher
+            .apps
+            .iter()
+            .find(|a| a.name == last)
+            .unwrap()
+            .id
+            .clone();
+
+        launcher.history.record(&id, 900);
+        assert_eq!(
+            names(&launcher)[0],
+            last,
+            "a launched app leads the empty query"
+        );
+
+        // A better name match still beats usage.
+        let first = alphabetical[0].clone();
+        launcher.set_query(first.clone());
+        assert_eq!(names(&launcher)[0], first);
     }
 
     #[test]

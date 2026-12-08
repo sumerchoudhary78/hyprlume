@@ -176,25 +176,27 @@ pub struct Scheme {
 impl Scheme {
     pub fn dark(seed: Seed, high_contrast: bool) -> Self {
         let h = seed.hue;
-        // Surfaces carry a whisper of the hue; accents carry it fully.
-        let tint = seed.chroma.clamp(0.0, 0.12) * 0.22;
-        let accent = seed.chroma.clamp(0.07, 0.14);
+        // Surfaces are near-neutral graphite with only a trace of the hue, so
+        // the wallpaper color reads as an accent, not as mud over everything.
+        let tint = seed.chroma.clamp(0.0, 0.12) * 0.12;
+        let accent = seed.chroma.clamp(0.10, 0.17);
         let lift = if high_contrast { -0.04 } else { 0.0 };
         Self {
-            surface_lowest: oklch(0.14 + lift, tint * 0.8, h),
-            surface: oklch(0.185 + lift, tint, h),
-            container: oklch(0.225 + lift, tint * 1.1, h),
-            container_high: oklch(0.27 + lift, tint * 1.2, h),
-            container_highest: oklch(0.32 + lift, tint * 1.3, h),
-            primary: oklch(if high_contrast { 0.88 } else { 0.82 }, accent, h),
-            on_primary: oklch(0.25, accent * 0.6, h),
-            primary_container: oklch(0.36, accent * 0.75, h),
-            on_primary_container: oklch(0.93, accent * 0.4, h),
-            tertiary: oklch(0.82, accent * 0.8, h + 70.0),
-            on_surface: oklch(if high_contrast { 0.99 } else { 0.93 }, 0.012, h),
-            on_surface_variant: oklch(if high_contrast { 0.90 } else { 0.78 }, 0.025, h),
-            outline: oklch(if high_contrast { 0.75 } else { 0.58 }, 0.02, h),
-            outline_variant: oklch(0.34, 0.02, h),
+            surface_lowest: oklch(0.13 + lift, tint * 0.8, h),
+            surface: oklch(0.175 + lift, tint, h),
+            // Cards sit clearly above the surface (about 2 steps), controls above cards.
+            container: oklch(0.245 + lift, tint * 1.1, h),
+            container_high: oklch(0.30 + lift, tint * 1.2, h),
+            container_highest: oklch(0.355 + lift, tint * 1.3, h),
+            primary: oklch(if high_contrast { 0.86 } else { 0.78 }, accent, h),
+            on_primary: oklch(0.20, accent * 0.5, h),
+            primary_container: oklch(0.38, accent * 0.8, h),
+            on_primary_container: oklch(0.94, accent * 0.35, h),
+            tertiary: oklch(0.80, accent * 0.8, h + 70.0),
+            on_surface: oklch(if high_contrast { 0.99 } else { 0.965 }, 0.008, h),
+            on_surface_variant: oklch(if high_contrast { 0.92 } else { 0.84 }, 0.016, h),
+            outline: oklch(if high_contrast { 0.80 } else { 0.70 }, 0.018, h),
+            outline_variant: oklch(0.36, 0.015, h),
         }
     }
 }
@@ -252,8 +254,12 @@ mod tests {
                 for surface in [s.surface, s.container, s.container_high] {
                     assert!(contrast(s.on_surface, surface) >= 7.0, "hue {hue}");
                     assert!(contrast(s.on_surface_variant, surface) >= 4.5, "hue {hue}");
+                    // Captions and hints use `outline`; they must stay readable too.
+                    assert!(contrast(s.outline, surface) >= 4.5, "hue {hue}");
                 }
                 assert!(contrast(s.on_primary, s.primary) >= 4.5, "hue {hue}");
+                // Cards must visibly separate from the surface they sit on.
+                assert!(contrast(s.container, s.surface) >= 1.15, "hue {hue}");
                 assert!(contrast(s.primary, s.surface) >= 4.5, "hue {hue}");
             }
         }
