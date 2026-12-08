@@ -72,6 +72,27 @@ pub enum LauncherCommand {
     RunShell(String),
     /// Run a shell command inside a terminal via `sh -c`.
     RunShellInTerminal(String),
+    /// Open a URL in the default browser.
+    OpenUrl(String),
+}
+
+/// Percent-encode a query value for a URL (RFC 3986 unreserved kept).
+pub fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// DuckDuckGo search URL for `query`.
+pub fn web_search_url(query: &str) -> String {
+    format!("https://duckduckgo.com/?q={}", url_encode(query))
 }
 
 impl LauncherItem {
@@ -492,7 +513,19 @@ impl LauncherState {
                     }
                     rows.push(make_action(app, action));
                 }
-                calc.into_iter().chain(rows).collect()
+                let mut all: Vec<LauncherItem> = calc.into_iter().chain(rows).collect();
+                // Web fallback: a non-empty query with no app/calc match can
+                // still search the web in the default browser.
+                let query = self.query.trim();
+                if all.is_empty() && !query.is_empty() {
+                    all.push(LauncherItem::Command {
+                        title: format!("Search the web for “{query}”"),
+                        subtitle: "DuckDuckGo  ·  Enter opens your browser".to_owned(),
+                        glyph: hyprlume_ui::icons::SEARCH,
+                        command: LauncherCommand::OpenUrl(web_search_url(query)),
+                    });
+                }
+                all
             }
             LauncherMode::Windows => {
                 let q = self.query.trim().to_ascii_lowercase();
@@ -1207,6 +1240,55 @@ mod launcher_command_tests {
     }
 
     #[test]
+    fn unmatched_query_falls_back_to_web_search_but_matches_do_not() {
+        use hyprlume_services::desktop::sample_apps;
+        let comp = CompState::default();
+        assert_eq!(url_encode("a b&c/d?e=f"), "a%20b%26c%2Fd%3Fe%3Df");
+        assert_eq!(url_encode("café"), "caf%C3%A9");
+        assert_eq!(
+            web_search_url("rust gpui"),
+            "https://duckduckgo.com/?q=rust%20gpui"
+        );
+
+        let rows = launcher("hyprlume wayland tiling").results(&comp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].title(),
+            "Search the web for “hyprlume wayland tiling”"
+        );
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command { command: LauncherCommand::OpenUrl(url), .. }
+                if url == "https://duckduckgo.com/?q=hyprlume%20wayland%20tiling"
+        ));
+
+        // A matching app suppresses the fallback.
+        let mut l = LauncherState::new(sample_apps());
+        l.open_mode(LauncherMode::Apps);
+        l.set_query("firefox");
+        let rows = l.results(&comp);
+        assert!(!rows.iter().any(|r| matches!(
+            r,
+            LauncherItem::Command {
+                command: LauncherCommand::OpenUrl(_),
+                ..
+            }
+        )));
+
+        // Empty query never offers a web search.
+        assert!(launcher("").results(&comp).is_empty());
+        // A calc result suppresses it too.
+        let rows = launcher("12*7").results(&comp);
+        assert!(!rows.iter().any(|r| matches!(
+            r,
+            LauncherItem::Command {
+                command: LauncherCommand::OpenUrl(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn math_queries_offer_a_copyable_result_first() {
         let comp = CompState::default();
         let rows = launcher("12*7").results(&comp);
@@ -1216,7 +1298,15 @@ mod launcher_command_tests {
         ));
         let rows = launcher(">calc (1+2)^2").results(&comp);
         assert_eq!(rows[0].title(), "= 9");
-        assert!(launcher("firefox").results(&comp).is_empty());
+        // No apps indexed: "firefox" falls back to a web search row.
+        let rows = launcher("firefox").results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Command {
+                command: LauncherCommand::OpenUrl(_),
+                ..
+            })
+        ));
     }
 
     #[test]

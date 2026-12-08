@@ -2296,6 +2296,16 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
                     }
                 }
                 LauncherItem::Command {
+                    command: LauncherCommand::OpenUrl(url),
+                    ..
+                } => {
+                    let mut cmd = std::process::Command::new("xdg-open");
+                    cmd.arg(&url);
+                    if let Err(error) = hyprlume_services::process::spawn_reaped(&mut cmd) {
+                        tracing::warn!(%error, %url, "could not open URL");
+                    }
+                }
+                LauncherItem::Command {
                     command: LauncherCommand::SetWallpaper(path),
                     ..
                 } => set_wallpaper(model, path.display().to_string(), true, cx),
