@@ -830,6 +830,142 @@ pub fn render_connections(
         )
 }
 
+/// One notification card. `extra_count` is set for the newest entry of a
+/// collapsed stack: the footer row then expands the whole app group.
+fn notification_card(
+    theme: &CalderaTheme,
+    model: &Entity<ShellModel>,
+    item: &crate::overlays::NotificationItem,
+    extra_count: usize,
+) -> gpui::Div {
+    let (id, revision) = (item.id, item.revision);
+    let model_dismiss = model.clone();
+    let mut card = caldera_card(theme, false)
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.accent))
+                                .child(item.app.to_uppercase()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.micro))
+                                .text_color(color(theme.ink_faint))
+                                .child(item.time_label.clone()),
+                        ),
+                )
+                .child(icon_button(theme, "×").on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        model_dismiss.update(cx, |m, cx| {
+                            m.state.overlays.notifications.dismiss(id);
+                            m.state.unread_notifications =
+                                m.state.overlays.notifications.items.len();
+                            cx.notify();
+                        });
+                        crate::gpui_app::notify_request(
+                            &model_dismiss,
+                            NotifyRequest::Remove { id, revision },
+                            cx,
+                        );
+                    },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .when_some(
+                    crate::gpui_app::notification_thumbnail(item, 40.0),
+                    |row, thumb| row.child(thumb),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.body))
+                                .text_color(color(theme.ink))
+                                .child(item.title.clone()),
+                        )
+                        .when(!item.body.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(theme.typography.caption))
+                                    .text_color(color(theme.ink_dim))
+                                    .child(crate::gpui_app::styled_notification_body(theme, item)),
+                            )
+                        }),
+                ),
+        );
+    if extra_count > 0 {
+        card = card.child(group_toggle_row(
+            theme,
+            model,
+            &item.app,
+            extra_count,
+            false,
+        ));
+    }
+    card
+}
+
+/// "N more from App" / "Show less" row that expands or collapses a stack.
+fn group_toggle_row(
+    theme: &CalderaTheme,
+    model: &Entity<ShellModel>,
+    app: &str,
+    extra_count: usize,
+    expanded: bool,
+) -> gpui::Div {
+    let app_key = app.to_owned();
+    let model_toggle = model.clone();
+    div()
+        .mt(px(4.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .text_size(px(theme.typography.micro))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(color(theme.ink_dim))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            model_toggle.update(cx, |m, cx| {
+                m.state.overlays.notifications.toggle_group(&app_key);
+                cx.notify();
+            });
+        })
+        .child(icon(
+            theme,
+            if expanded { icons::MINUS } else { icons::PLUS },
+            12.0,
+        ))
+        .child(if expanded {
+            "Show less".to_owned()
+        } else {
+            format!("{extra_count} more from {app}")
+        })
+}
+
 /// Notifications centre overlay with dismiss, Clear All, and DND toggle.
 pub fn render_notifications(
     model: &Entity<ShellModel>,
@@ -848,69 +984,30 @@ pub fn render_notifications(
     if items.is_empty() {
         list = list.child(empty_state(theme, icons::BELL, "You're all caught up."));
     } else {
-        for item in items {
-            let (id, revision) = (item.id, item.revision);
-            let model_dismiss = model.clone();
-            list = list.child(
-                caldera_card(theme, false)
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .font_family(theme.typography.mono)
-                                            .text_size(px(theme.typography.micro))
-                                            .text_color(color(theme.accent))
-                                            .child(item.app.to_uppercase()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(theme.typography.micro))
-                                            .text_color(color(theme.ink_faint))
-                                            .child(item.time_label),
-                                    ),
-                            )
-                            .child(icon_button(theme, "×").on_mouse_down(
-                                MouseButton::Left,
-                                move |_, _, cx| {
-                                    model_dismiss.update(cx, |m, cx| {
-                                        m.state.overlays.notifications.dismiss(id);
-                                        m.state.unread_notifications =
-                                            m.state.overlays.notifications.items.len();
-                                        cx.notify();
-                                    });
-                                    crate::gpui_app::notify_request(
-                                        &model_dismiss,
-                                        NotifyRequest::Remove { id, revision },
-                                        cx,
-                                    );
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typography.body))
-                            .text_color(color(theme.ink))
-                            .child(item.title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(theme.typography.caption))
-                            .text_color(color(theme.ink_dim))
-                            .child(item.body),
-                    ),
-            );
+        let groups_state = state.overlays.notifications.clone();
+        for group in groups_state.groups() {
+            let expanded = groups_state.is_expanded(&group.app);
+            if !group.is_stacked() || expanded {
+                for item in &group.items {
+                    list = list.child(notification_card(theme, model, item, 0));
+                }
+                if expanded {
+                    list = list.child(div().px(px(4.0)).child(group_toggle_row(
+                        theme,
+                        model,
+                        &group.app,
+                        group.items.len().saturating_sub(1),
+                        true,
+                    )));
+                }
+            } else if let Some(newest) = group.newest() {
+                list = list.child(notification_card(
+                    theme,
+                    model,
+                    newest,
+                    group.items.len() - 1,
+                ));
+            }
         }
     }
 

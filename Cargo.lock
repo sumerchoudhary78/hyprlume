@@ -2984,6 +2984,7 @@ dependencies = [
  "hyprlume-comp-client",
  "hyprlume-services",
  "hyprlume-ui",
+ "image",
  "serde",
  "serde_json",
  "tempfile",

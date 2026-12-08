@@ -951,6 +951,10 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// `[preferences.notifications]`: scheduled Focus windows + allow-list.
+    pub notification_prefs: hyprlume_services::config::Notifications,
+    /// Local UTC offset (seconds) sampled at startup for Focus windows.
+    pub tz_offset_secs: i64,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -1106,6 +1110,9 @@ impl ShellState {
             graphs: self.bar.shows(BarModule::SystemGraphs),
             privacy: self.bar.shows(BarModule::Privacy),
             caps_lock: self.bar.shows(BarModule::KeyboardLayout),
+            // Caps Lock and keyboard-backlight OSDs share the cheap
+            // sysfs poll (the module is on in the default bar).
+            kbd_backlight: self.bar.shows(BarModule::KeyboardLayout),
             updates: self.bar.shows(BarModule::Updates),
         }
     }
@@ -1190,6 +1197,8 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            notification_prefs: Default::default(),
+            tz_offset_secs: 0,
         }
     }
 
@@ -1917,7 +1926,7 @@ mod bar_module_tests {
     fn readings_are_only_wanted_for_shown_modules() {
         let mut s = state();
         let wants = s.bar_wants();
-        assert!(!wants.graphs && wants.privacy && wants.caps_lock);
+        assert!(!wants.graphs && wants.privacy && wants.caps_lock && wants.kbd_backlight);
         s.set_bar_module(BarModule::Privacy, false);
         s.set_bar_module(BarModule::KeyboardLayout, false);
         assert!(!s.bar_wants().any());

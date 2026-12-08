@@ -281,13 +281,45 @@ pub struct NotificationItem {
     pub revision: u64,
     pub app: String,
     pub title: String,
+    /// Plain body text (markup stripped); `segments` carries the styling.
     pub body: String,
     pub time_label: String,
+    /// Parsed body markup (`body-markup`); empty means render `body` plain.
+    pub segments: Vec<hyprlume_services::services::notifications::TextSegment>,
+    /// Absolute `image-path` hint path, when the sender provided one.
+    pub image_path: Option<String>,
+    /// Bounded RGBA pixels from the `image-data` hint, when provided.
+    pub image: Option<hyprlume_services::services::notifications::ImageData>,
+    /// Sender's `app_icon` (themed name or absolute path), when provided.
+    pub app_icon: Option<String>,
+}
+
+/// All notifications from one app, newest first (the order the daemon
+/// stores them in). A group with more than one item renders collapsed to
+/// its newest entry with a count until the user expands it (#31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationGroup {
+    pub app: String,
+    pub items: Vec<NotificationItem>,
+}
+
+impl NotificationGroup {
+    /// Whether this group stacks more than one notification.
+    pub fn is_stacked(&self) -> bool {
+        self.items.len() > 1
+    }
+
+    /// The newest notification: the one a collapsed group shows.
+    pub fn newest(&self) -> Option<&NotificationItem> {
+        self.items.first()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NotificationsOverlayState {
     pub items: Vec<NotificationItem>,
+    /// App names whose notification stack is currently expanded.
+    pub expanded: std::collections::HashSet<String>,
 }
 
 impl NotificationsOverlayState {
@@ -301,6 +333,10 @@ impl NotificationsOverlayState {
                     title: "Release build finished".into(),
                     body: "hyprlume-shell 1.0.0 compiled in 3.9s with zero errors.".into(),
                     time_label: "2m ago".into(),
+                    segments: Vec::new(),
+                    image_path: None,
+                    image: None,
+                    app_icon: None,
                 },
                 NotificationItem {
                     id: 2,
@@ -309,17 +345,68 @@ impl NotificationsOverlayState {
                     title: "Wallpaper colors applied".into(),
                     body: "The shell recolored itself to match your wallpaper.".into(),
                     time_label: "9m ago".into(),
+                    segments: Vec::new(),
+                    image_path: None,
+                    image: None,
+                    app_icon: None,
                 },
             ],
+            expanded: std::collections::HashSet::new(),
         }
     }
 
     pub fn dismiss(&mut self, id: u32) {
         self.items.retain(|n| n.id != id);
+        self.retain_expanded();
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.expanded.clear();
+    }
+
+    /// Group the items per app. Groups keep the order of their newest
+    /// notification (the daemon lists newest first), and items inside a
+    /// group keep that same newest-first order.
+    pub fn groups(&self) -> Vec<NotificationGroup> {
+        let mut groups: Vec<NotificationGroup> = Vec::new();
+        for item in &self.items {
+            match groups.iter_mut().find(|group| group.app == item.app) {
+                Some(group) => group.items.push(item.clone()),
+                None => groups.push(NotificationGroup {
+                    app: item.app.clone(),
+                    items: vec![item.clone()],
+                }),
+            }
+        }
+        groups
+    }
+
+    pub fn is_expanded(&self, app: &str) -> bool {
+        self.expanded.contains(app)
+    }
+
+    /// Flip one app's stack between collapsed and expanded, returning the
+    /// new state. Singleton groups never report expanded.
+    pub fn toggle_group(&mut self, app: &str) -> bool {
+        if self.expanded.remove(app) {
+            false
+        } else {
+            self.expanded.insert(app.to_owned());
+            true
+        }
+    }
+
+    /// Drop expanded flags for apps that no longer have a stacked group,
+    /// so a stale flag cannot resurrect an expanded stack later.
+    pub fn retain_expanded(&mut self) {
+        let groups = self.groups();
+        let stacked: std::collections::HashSet<&str> = groups
+            .iter()
+            .filter(|group| group.is_stacked())
+            .map(|group| group.app.as_str())
+            .collect();
+        self.expanded.retain(|app| stacked.contains(app.as_str()));
     }
 }
 
@@ -601,6 +688,66 @@ mod tests {
 
         assert_eq!(overlays.tools.toggle_drive_mount("arch-iso"), Some(true));
         assert_eq!(overlays.tray.active_count(), 3);
+    }
+
+    fn notice(id: u32, app: &str, title: &str) -> NotificationItem {
+        NotificationItem {
+            id,
+            revision: 0,
+            app: app.into(),
+            title: title.into(),
+            body: String::new(),
+            time_label: "now".into(),
+            segments: Vec::new(),
+            image_path: None,
+            image: None,
+            app_icon: None,
+        }
+    }
+
+    #[test]
+    fn notification_groups_stack_per_app_newest_first() {
+        let mut notifications = NotificationsOverlayState {
+            items: vec![
+                notice(3, "Mail", "third mail"),
+                notice(2, "Cargo", "build done"),
+                notice(1, "Mail", "first mail"),
+                notice(4, "Mail", "fourth mail"),
+            ],
+            expanded: Default::default(),
+        };
+        let groups = notifications.groups();
+        assert_eq!(groups.len(), 2);
+        // Group order follows each app's newest notification.
+        assert_eq!(groups[0].app, "Mail");
+        assert!(groups[0].is_stacked());
+        assert_eq!(groups[0].newest().unwrap().id, 3);
+        assert_eq!(
+            groups[0]
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [3, 1, 4]
+        );
+        assert_eq!(groups[1].app, "Cargo");
+        assert!(!groups[1].is_stacked());
+
+        assert!(!notifications.is_expanded("Mail"));
+        assert!(notifications.toggle_group("Mail"));
+        assert!(notifications.is_expanded("Mail"));
+        assert!(!notifications.toggle_group("Mail"));
+        assert!(!notifications.is_expanded("Mail"));
+
+        // Expanding then dismissing down to a singleton prunes the flag.
+        notifications.toggle_group("Mail");
+        notifications.dismiss(3);
+        notifications.dismiss(1);
+        assert!(!notifications.is_expanded("Mail"));
+        assert_eq!(notifications.groups().len(), 2);
+
+        notifications.clear();
+        assert!(notifications.items.is_empty() && notifications.expanded.is_empty());
     }
 
     #[test]

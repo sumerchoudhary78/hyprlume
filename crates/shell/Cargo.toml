@@ -13,12 +13,15 @@ path = "src/main.rs"
 
 [features]
 default = []
-gpui-backend = ["dep:gpui", "dep:gpui_platform", "hyprlume-ui/gpui-backend"]
+gpui-backend = ["dep:gpui", "dep:gpui_platform", "dep:image", "hyprlume-ui/gpui-backend"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 gpui = { workspace = true, optional = true }
+# Only to build `image::Frame`s for notification `image-data` thumbnails;
+# no decoders are needed (GPUI decodes file images itself).
+image = { version = "0.25", default-features = false, optional = true }
 gpui_platform = { workspace = true, optional = true }
 hyprlume-comp-client = { path = "../comp-client" }
 hyprlume-services = { path = "../services" }

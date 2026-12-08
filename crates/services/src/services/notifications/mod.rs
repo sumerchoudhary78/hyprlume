@@ -1,13 +1,14 @@
 //! Session notification service and private UI topic, independent of AI plans.
 #[cfg(all(test, target_os = "linux"))]
 mod bus_tests;
+mod markup;
 #[cfg(target_os = "linux")]
 mod native;
 mod store;
 #[cfg(test)]
 mod tests;
 mod types;
-pub use types::{Action, Notice, Request, State};
+pub use types::{Action, ImageData, Notice, Request, State, TextSegment};
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -57,6 +58,16 @@ impl Controller {
         let _ = self.change(|store| store.request(Request::Close));
     }
 
+    /// Install the user's scheduled-Focus config (from
+    /// `[preferences.notifications]`); `tz_offset_secs` is the shell's
+    /// local UTC offset sampled at startup.
+    pub fn set_focus_schedule(&self, focus: crate::config::Notifications, tz_offset_secs: i64) {
+        let _ = self.change(|store| {
+            store.configure_focus(focus, tz_offset_secs);
+            Ok(())
+        });
+    }
+
     pub async fn handle(&self, request: Request) -> Result<Value> {
         if matches!(request, Request::Invoke { .. }) {
             anyhow::ensure!(
@@ -70,6 +81,11 @@ impl Controller {
     }
 
     async fn emit(&self, signals: Vec<Signal>) -> Result<()> {
+        for signal in &signals {
+            if let Signal::Sound(sound) = signal {
+                play_notification_sound(sound);
+            }
+        }
         #[cfg(target_os = "linux")]
         if !signals.is_empty() {
             let connection = self.bus.lock().unwrap().clone();
@@ -139,6 +155,44 @@ impl Controller {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Player commands for one configured sound, in preference order. A
+/// path-like value (contains `/` or an audio extension) is a file for
+/// `pw-play` (falling back to `canberra-gtk-play -f`); anything else is
+/// a libcanberra sound-event name.
+pub(super) fn sound_commands(sound: &str) -> Vec<(String, Vec<String>)> {
+    let sound = sound.trim();
+    let is_file = sound.contains('/')
+        || [".ogg", ".oga", ".wav", ".mp3", ".flac"]
+            .iter()
+            .any(|ext| sound.to_ascii_lowercase().ends_with(ext));
+    if is_file {
+        vec![
+            ("pw-play".into(), vec![sound.to_owned()]),
+            (
+                "canberra-gtk-play".into(),
+                vec!["-f".into(), sound.to_owned()],
+            ),
+        ]
+    } else {
+        vec![(
+            "canberra-gtk-play".into(),
+            vec!["-i".into(), sound.to_owned()],
+        )]
+    }
+}
+
+/// Play `sound` with the first installed player; missing players are
+/// silently ignored (sounds are optional and off by default).
+fn play_notification_sound(sound: &str) {
+    for (program, args) in sound_commands(sound) {
+        let mut command = std::process::Command::new(&program);
+        command.args(&args);
+        if crate::process::spawn_reaped(&mut command).is_ok() {
+            return;
         }
     }
 }

@@ -248,6 +248,8 @@ async fn main() -> Result<()> {
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
     shell_state.launcher.quick_keys = config.preferences.quick_keys.clone();
+    shell_state.notification_prefs = config.preferences.notifications.clone();
+    shell_state.tz_offset_secs = live::local_utc_offset_secs();
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {

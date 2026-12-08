@@ -4,7 +4,8 @@ mod input;
 mod preferences;
 pub use input::Input;
 pub use preferences::{
-    validate_quick_keys, Accent, Appearance, Bar, BarModule, Idle, Preferences, Services, Shortcuts,
+    validate_quick_keys, Accent, Appearance, Bar, BarModule, FocusWindow, Idle, Notifications,
+    Preferences, Services, Shortcuts,
 };
 
 use anyhow::{bail, Context, Result};

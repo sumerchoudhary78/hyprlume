@@ -264,7 +264,10 @@ fn osd_icon(name: &str, muted: bool) -> &'static str {
     match name {
         "audio" | "volume" if muted => icons::VOLUME_MUTED,
         "audio" | "volume" | "sound" => icons::VOLUME,
+        "mic_muted" | "microphone_muted" => icons::MIC_OFF,
         "mic" | "microphone" => icons::MIC,
+        "caps_lock" | "caps" => icons::CAPS_LOCK,
+        "keyboard" | "kbd_backlight" => icons::KEYBOARD,
         "brightness" | "display" => icons::SUN,
         "wifi" | "network" => icons::WIFI,
         "bluetooth" => icons::BLUETOOTH,
@@ -1085,6 +1088,17 @@ fn relative_time(created_at: u64) -> String {
 fn notice_item(
     notice: &hyprlume_services::services::notifications::Notice,
 ) -> crate::overlays::NotificationItem {
+    // The plain body is the markup with tags stripped, so fallbacks that
+    // render `body` directly never show raw markup.
+    let body = if notice.segments.is_empty() {
+        notice.body.clone()
+    } else {
+        notice
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect()
+    };
     crate::overlays::NotificationItem {
         id: notice.id,
         revision: notice.revision,
@@ -1094,9 +1108,141 @@ fn notice_item(
             notice.app_name.clone()
         },
         title: notice.summary.clone(),
-        body: notice.body.clone(),
+        body,
         time_label: relative_time(notice.created_at),
+        segments: notice.segments.clone(),
+        image_path: notice.image_path.clone(),
+        image: notice.image.clone(),
+        app_icon: notice.app_icon.clone(),
     }
+}
+
+thread_local! {
+    /// Decoded `image-data` thumbnails by (id, revision): a fresh
+    /// `RenderImage` per frame would get a new GPU image every render.
+    static NOTIFICATION_IMAGE_CACHE: std::cell::RefCell<
+        HashMap<(u32, u64), Arc<gpui::RenderImage>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The cached GPU image for a notification's `image-data` pixels, if any.
+pub(crate) fn notification_image(
+    item: &crate::overlays::NotificationItem,
+) -> Option<Arc<gpui::RenderImage>> {
+    let image = item.image.as_ref()?;
+    let key = (item.id, item.revision);
+    NOTIFICATION_IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.get(&key) {
+            return Some(hit.clone());
+        }
+        let buffer = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+            image.width,
+            image.height,
+            image.rgba.clone(),
+        )?;
+        let rendered = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]));
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, rendered.clone());
+        Some(rendered)
+    })
+}
+
+/// Thumbnail for a notification: embedded pixels first, then the
+/// `image-path` file, then the sender's resolved `app_icon`.
+pub(crate) fn notification_thumbnail(
+    item: &crate::overlays::NotificationItem,
+    size: f32,
+) -> Option<gpui::AnyElement> {
+    if let Some(image) = notification_image(item) {
+        return Some(
+            gpui::img(image)
+                .size(px(size))
+                .rounded(px(6.0))
+                .flex_none()
+                .into_any_element(),
+        );
+    }
+    let path = item.image_path.as_deref().and_then(|path| {
+        let path = std::path::Path::new(path);
+        path.is_absolute().then(|| path.to_path_buf())
+    });
+    let path = path.or_else(|| {
+        item.app_icon.as_deref().and_then(|icon| {
+            let candidate = std::path::Path::new(icon);
+            if candidate.is_absolute() {
+                Some(candidate.to_path_buf())
+            } else {
+                crate::app_icons::resolve(icon)
+            }
+        })
+    })?;
+    Some(
+        gpui::img(path)
+            .size(px(size))
+            .rounded(px(6.0))
+            .flex_none()
+            .into_any_element(),
+    )
+}
+
+/// Body text with markup styling (bold/italic/underline/links).
+///
+/// Links are accent-colored and open in the default browser; the parent
+/// element supplies size, family and base color. Falls back to plain
+/// `body` when the daemon sent no segments.
+pub(crate) fn styled_notification_body(
+    theme: &CalderaTheme,
+    item: &crate::overlays::NotificationItem,
+) -> gpui::AnyElement {
+    if item.segments.is_empty() {
+        return div().child(item.body.clone()).into_any_element();
+    }
+    let mut plain = String::new();
+    let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for segment in &item.segments {
+        let range = plain.len()..plain.len() + segment.text.len();
+        plain.push_str(&segment.text);
+        let is_link = segment.link.is_some();
+        if segment.bold || segment.italic || segment.underline || is_link {
+            highlights.push((
+                range.clone(),
+                gpui::HighlightStyle {
+                    color: is_link.then(|| gpui::rgb_to_hsla(color(theme.accent))),
+                    font_weight: segment.bold.then_some(gpui::FontWeight::BOLD),
+                    font_style: segment.italic.then_some(gpui::FontStyle::Italic),
+                    underline: (segment.underline || is_link).then(|| gpui::UnderlineStyle {
+                        thickness: px(1.0),
+                        color: None,
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                },
+            ));
+        }
+        if let Some(url) = &segment.link {
+            links.push((range, url.clone()));
+        }
+    }
+    let styled = gpui::StyledText::new(plain).with_highlights(highlights);
+    if links.is_empty() {
+        return styled.into_any_element();
+    }
+    let ranges: Vec<_> = links.iter().map(|(range, _)| range.clone()).collect();
+    let urls: Vec<String> = links.into_iter().map(|(_, url)| url).collect();
+    gpui::InteractiveText::new(
+        format!("notification-links-{}-{}", item.id, item.revision),
+        styled,
+    )
+    .on_click(ranges, move |index, _window, cx| {
+        if let Some(url) = urls.get(index) {
+            cx.open_url(url);
+        }
+    })
+    .into_any_element()
 }
 
 /// Mirror the daemon's state into the shell: list, unread count, DND, toast.
@@ -1104,6 +1250,7 @@ fn apply_notify_state(model: &Entity<ShellModel>, state: NotifyState, cx: &mut A
     model.update(cx, |m, cx| {
         let active: Vec<_> = state.items.iter().filter(|n| n.active).collect();
         m.state.overlays.notifications.items = active.iter().map(|n| notice_item(n)).collect();
+        m.state.overlays.notifications.retain_expanded();
         m.state.unread_notifications = state.unread;
         m.state.dnd = state.dnd;
         m.toast = active.iter().find(|n| n.popup).map(|n| notice_item(n));
@@ -1303,8 +1450,9 @@ impl Render for ToastView {
                 notify_request(&model_click, NotifyRequest::Dismiss { id, revision }, cx);
                 sync_toast(&model_click, cx);
             })
-            .child(
-                div()
+            .child(match notification_thumbnail(&item, 34.0) {
+                Some(thumbnail) => thumbnail,
+                None => div()
                     .size(px(34.0))
                     .flex_none()
                     .rounded_full()
@@ -1313,8 +1461,9 @@ impl Render for ToastView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(&theme, icons::MESSAGE, 16.0)),
-            )
+                    .child(icon(&theme, icons::MESSAGE, 16.0))
+                    .into_any_element(),
+            })
             .child(
                 div()
                     .flex()
@@ -1344,7 +1493,7 @@ impl Render for ToastView {
                                 .text_size(px(theme.typography.caption))
                                 .text_color(color(theme.ink_dim))
                                 .line_clamp(3)
-                                .child(item.body.clone()),
+                                .child(styled_notification_body(&theme, &item)),
                         )
                     }),
             )
@@ -2612,12 +2761,45 @@ pub fn run(
             let mut readings = crate::bar_status::spawn_worker(bar_wants_rx.clone());
             let status_model = model.clone();
             cx.spawn(async move |cx| {
+                let mut prev_status: Option<crate::bar_status::BarStatus> = None;
                 while let Some(status) = unbudgeted(readings.recv()).await {
+                    // Hardware-state OSDs (#54): Caps Lock, mic mute and
+                    // keyboard backlight transitions flash the center pill.
+                    let events = prev_status
+                        .as_ref()
+                        .map(|prev| crate::bar_status::osd_events(prev, &status))
+                        .unwrap_or_default();
+                    prev_status = Some(status.clone());
                     cx.update(|cx| {
                         status_model.update(cx, |m, cx| {
                             m.state.bar_status = status;
                             cx.notify();
-                        })
+                        });
+                        for event in events {
+                            let feedback = match event {
+                                crate::bar_status::OsdEvent::CapsLock(on) => OsdFeedback::show(
+                                    "Caps Lock",
+                                    if on { "On" } else { "Off" },
+                                    "caps_lock",
+                                    None,
+                                ),
+                                crate::bar_status::OsdEvent::MicMuted(muted) => OsdFeedback::show(
+                                    "Microphone",
+                                    if muted { "Muted" } else { "Unmuted" },
+                                    if muted { "mic_muted" } else { "mic" },
+                                    None,
+                                ),
+                                crate::bar_status::OsdEvent::KbdBacklight(pct) => {
+                                    OsdFeedback::show(
+                                        "Keyboard backlight",
+                                        format!("{pct}%"),
+                                        "kbd_backlight",
+                                        Some(pct),
+                                    )
+                                }
+                            };
+                            ShellModel::show_osd(&status_model, feedback, cx);
+                        }
                     });
                 }
             })
@@ -2749,6 +2931,25 @@ pub fn run(
         // the list, the unread badge and the toasts.
         if !demo && !preview {
             let controller = NotifyController::new(false);
+            // Scheduled Focus (#34): install the user's windows and
+            // re-evaluate them every 30 s so boundaries apply on time.
+            let (focus_prefs, tz_offset) = {
+                let prefs = model.read(cx).state.notification_prefs.clone();
+                let offset = model.read(cx).state.tz_offset_secs;
+                (prefs, offset)
+            };
+            let has_focus_windows = !focus_prefs.focus_windows.is_empty();
+            controller.set_focus_schedule(focus_prefs, tz_offset);
+            if has_focus_windows {
+                let refresh_model = model.clone();
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    cx.update(|cx| notify_request(&refresh_model, NotifyRequest::RefreshFocus, cx));
+                })
+                .detach();
+            }
             tokio::spawn(controller.clone().run());
             let mut changes = controller.subscribe();
             model.update(cx, |m, _| m.notifications = Some(controller));

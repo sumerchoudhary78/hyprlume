@@ -15,6 +15,187 @@ pub struct Preferences {
     /// Quick Keys (#12): launcher alias -> shell command or URL.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quick_keys: BTreeMap<String, String>,
+    pub notifications: Notifications,
+}
+
+/// Scheduled Focus (do-not-disturb) windows and the apps allowed to break
+/// through them (#34).
+///
+/// ```toml
+/// [preferences.notifications]
+/// focus_allow_list = ["Signal", "Calendar"]
+/// [[preferences.notifications.focus_windows]]
+/// start = "22:00"
+/// end = "07:00"
+/// days = ["mon", "tue", "wed", "thu", "fri"]
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notifications {
+    /// Local-time windows during which Focus silences popup toasts.
+    pub focus_windows: Vec<FocusWindow>,
+    /// App names (case-insensitive) whose notifications still pop up
+    /// while a Focus window is active.
+    pub focus_allow_list: Vec<String>,
+    /// Optional popup sound per urgency (#35), off by default. Either a
+    /// libcanberra sound-event name (e.g. `"dialog-warning"`, played via
+    /// `canberra-gtk-play -i`) or a path to an audio file (played via
+    /// `pw-play`). Still requires the player binary to be installed.
+    pub sound_low: Option<String>,
+    pub sound_normal: Option<String>,
+    pub sound_critical: Option<String>,
+}
+
+impl Notifications {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.focus_windows.len() <= 16,
+            "At most 16 Focus windows may be configured"
+        );
+        for window in &self.focus_windows {
+            let start = parse_hhmm(&window.start)
+                .ok_or_else(|| anyhow::anyhow!("Focus start must be HH:MM (24h)"))?;
+            let end = parse_hhmm(&window.end)
+                .ok_or_else(|| anyhow::anyhow!("Focus end must be HH:MM (24h)"))?;
+            ensure!(start != end, "Focus window start and end must differ");
+            ensure!(
+                window.days.len() <= 7,
+                "A Focus window may list each weekday at most once"
+            );
+            for day in &window.days {
+                ensure!(
+                    weekday_from_token(day).is_some(),
+                    "Unknown weekday {day:?}; use mon..sun"
+                );
+            }
+        }
+        ensure!(
+            self.focus_allow_list.len() <= 32,
+            "The Focus allow-list may hold at most 32 apps"
+        );
+        for app in &self.focus_allow_list {
+            ensure!(
+                !app.trim().is_empty() && app.len() <= 64 && !app.chars().any(char::is_control),
+                "Focus allow-list entries must be short app names"
+            );
+        }
+        for sound in [&self.sound_low, &self.sound_normal, &self.sound_critical]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                !sound.trim().is_empty()
+                    && sound.len() <= 512
+                    && !sound.chars().any(char::is_control),
+                "Notification sounds must be sound-event names or file paths"
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether local time `weekday` (Monday = 0) at `minute` of day falls
+    /// in any configured Focus window.
+    pub fn focus_active(&self, weekday: usize, minute: u32) -> bool {
+        self.focus_windows
+            .iter()
+            .any(|window| window.active_at(weekday, minute))
+    }
+
+    /// The configured popup sound for `urgency` (0 low, 1 normal,
+    /// 2 critical), if any.
+    pub fn sound_for(&self, urgency: u8) -> Option<&str> {
+        let sound = match urgency {
+            0 => &self.sound_low,
+            2.. => &self.sound_critical,
+            _ => &self.sound_normal,
+        };
+        sound.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    /// Whether `app_name` may pop up while Focus is active.
+    pub fn allows(&self, app_name: &str) -> bool {
+        let needle = app_name.trim().to_ascii_lowercase();
+        self.focus_allow_list
+            .iter()
+            .any(|app| app.trim().eq_ignore_ascii_case(&needle))
+    }
+}
+
+/// One daily Focus window in local time. `end <= start` wraps past
+/// midnight (the early-morning part belongs to the previous day's
+/// `days` list). Empty `days` means every day.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FocusWindow {
+    /// `HH:MM` (24h), inclusive.
+    pub start: String,
+    /// `HH:MM` (24h), exclusive.
+    pub end: String,
+    /// `mon`..`sun` (full names accepted), empty = every day.
+    pub days: Vec<String>,
+}
+
+impl Default for FocusWindow {
+    fn default() -> Self {
+        Self {
+            start: "22:00".into(),
+            end: "07:00".into(),
+            days: Vec::new(),
+        }
+    }
+}
+
+impl FocusWindow {
+    pub fn active_at(&self, weekday: usize, minute: u32) -> bool {
+        let (Some(start), Some(end)) = (parse_hhmm(&self.start), parse_hhmm(&self.end)) else {
+            return false;
+        };
+        let day_listed = |day: usize| {
+            self.days.is_empty()
+                || self
+                    .days
+                    .iter()
+                    .filter_map(|token| weekday_from_token(token))
+                    .any(|listed| listed == day)
+        };
+        if start < end {
+            day_listed(weekday) && (start..end).contains(&minute)
+        } else {
+            // Wraps midnight: evening part today, morning part is
+            // yesterday's window still running.
+            (day_listed(weekday) && minute >= start)
+                || (day_listed(yesterday(weekday)) && minute < end)
+        }
+    }
+}
+
+fn yesterday(weekday: usize) -> usize {
+    weekday.checked_add(6).map(|day| day % 7).unwrap_or(0)
+}
+
+/// Parse `HH:MM` (24h) into minutes since midnight.
+pub fn parse_hhmm(value: &str) -> Option<u32> {
+    let (hours, minutes) = value.trim().split_once(':')?;
+    if hours.len() > 2 || minutes.len() != 2 {
+        return None;
+    }
+    let hours: u32 = hours.parse().ok()?;
+    let minutes: u32 = minutes.parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+/// Weekday token to Monday-first index (`mon` = 0 … `sun` = 6).
+pub fn weekday_from_token(token: &str) -> Option<usize> {
+    Some(match token.trim().to_ascii_lowercase().as_str() {
+        "mon" | "monday" => 0,
+        "tue" | "tues" | "tuesday" => 1,
+        "wed" | "wednesday" => 2,
+        "thu" | "thur" | "thurs" | "thursday" => 3,
+        "fri" | "friday" => 4,
+        "sat" | "saturday" => 5,
+        "sun" | "sunday" => 6,
+        _ => return None,
+    })
 }
 
 /// A piece of the top bar.
@@ -284,6 +465,7 @@ impl Preferences {
         self.input.validate()?;
         self.desktop.validate()?;
         self.bar.validate()?;
+        self.notifications.validate()?;
         ensure!(
             self.appearance.scale.is_finite() && (0.85..=1.2).contains(&self.appearance.scale),
             "UI scale must be between 0.85 and 1.2"
@@ -349,7 +531,50 @@ pub fn validate_shortcut(value: &str) -> Result<()> {
 
 #[cfg(test)]
 mod bar_tests {
-    use super::{Bar, BarModule, Preferences};
+    use super::{Bar, BarModule, FocusWindow, Notifications, Preferences};
+
+    #[test]
+    fn focus_windows_wrap_midnight_and_honour_days_and_allow_list() {
+        let notifications: Notifications = toml::from_str(
+            "focus_allow_list = [\"Signal\"]\n\
+             [[focus_windows]]\nstart = \"22:00\"\nend = \"07:00\"\ndays = [\"mon\", \"tue\"]\n",
+        )
+        .expect("focus prefs");
+        assert!(notifications.validate().is_ok());
+        // Monday(0) 21:59 no, 22:00 yes; Tuesday 06:59 still Monday's
+        // window; Wednesday 06:59 no (Tuesday listed? Tue window runs
+        // Tue 22:00..Wed 07:00, so Wed 06:59 IS active).
+        assert!(!notifications.focus_active(0, 21 * 60 + 59));
+        assert!(notifications.focus_active(0, 22 * 60));
+        assert!(notifications.focus_active(1, 6 * 60 + 59));
+        assert!(notifications.focus_active(2, 6 * 60 + 59));
+        assert!(!notifications.focus_active(3, 6 * 60 + 59));
+        assert!(!notifications.focus_active(2, 22 * 60));
+        assert!(notifications.allows("signal"));
+        assert!(notifications.allows(" SIGNAL "));
+        assert!(!notifications.allows("Mail"));
+    }
+
+    #[test]
+    fn focus_config_rejects_malformed_windows() {
+        for toml in [
+            "[[notifications.focus_windows]]\nstart = \"25:00\"\nend = \"07:00\"\n",
+            "[[notifications.focus_windows]]\nstart = \"22:00\"\nend = \"22:00\"\n",
+            "[[notifications.focus_windows]]\nstart = \"22:00\"\nend = \"07:00\"\ndays = [\"funday\"]\n",
+        ] {
+            let prefs: Preferences =
+                toml::from_str(toml).unwrap_or_else(|error| panic!("parse {toml}: {error}"));
+            assert!(prefs.validate().is_err(), "{toml}");
+        }
+        // Same-day window and empty days (every day) are fine.
+        let window = FocusWindow {
+            start: "09:00".into(),
+            end: "17:00".into(),
+            days: Vec::new(),
+        };
+        assert!(window.active_at(6, 12 * 60));
+        assert!(!window.active_at(6, 17 * 60));
+    }
 
     #[test]
     fn default_bar_is_valid_and_shows_the_core_modules() {
