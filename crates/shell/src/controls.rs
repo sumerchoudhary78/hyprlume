@@ -473,6 +473,53 @@ pub fn toggle_dark_mode(model: &Entity<ShellModel>, cx: &mut App) {
     );
 }
 
+/// Toggle Keep Awake. Optimistic like Night Light: the tile flips at once,
+/// the `systemd-inhibit` child starts/stops off-thread (kept in the model
+/// while on so the inhibition survives), and a spawn failure reverts.
+pub fn toggle_keep_awake(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, turning_on) = model.update(cx, |m, cx| {
+        m.state.quick_settings.keep_awake = !m.state.quick_settings.keep_awake;
+        cx.notify();
+        (m.state.demo, m.state.quick_settings.keep_awake)
+    });
+    if demo {
+        return;
+    }
+    if !turning_on {
+        let child = model.update(cx, |m, _| m.keep_awake_child.take());
+        match child {
+            Some(child) => spawn_backend(
+                model.clone(),
+                cx,
+                move || crate::backends::terminate_child(child),
+                |_m, ()| None,
+            ),
+            None => {}
+        }
+        ShellModel::show_osd(
+            model,
+            OsdFeedback::show("Keep awake", "Off", "power", None),
+            cx,
+        );
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        crate::backends::start_keep_awake,
+        move |m, result| match result {
+            Ok(child) => {
+                m.keep_awake_child = Some(child);
+                Some(OsdFeedback::show("Keep awake", "On", "power", None))
+            }
+            Err(error) => {
+                m.state.quick_settings.keep_awake = false;
+                Some(OsdFeedback::show("Keep awake failed", error, "power", None))
+            }
+        },
+    );
+}
+
 /// Focus (do not disturb): silence notification toasts.
 pub fn toggle_focus(model: &Entity<ShellModel>, cx: &mut App) {
     model.update(cx, |m, cx| {

@@ -254,6 +254,25 @@ fn system_tiles(model: &Entity<ShellModel>, cx: &App) -> Option<gpui::Div> {
         );
     }
 
+    let model_awake = model.clone();
+    row = row.child(
+        small_tile(
+            theme,
+            icons::COFFEE,
+            "Keep awake",
+            if qs.keep_awake {
+                "On".into()
+            } else {
+                "Off".into()
+            },
+            qs.keep_awake,
+        )
+        .flex_1()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            controls::toggle_keep_awake(&model_awake, cx);
+        }),
+    );
+
     let model_dark = model.clone();
     row = row.child(
         small_tile(

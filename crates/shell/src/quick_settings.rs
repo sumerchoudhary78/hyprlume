@@ -14,6 +14,8 @@ pub struct QuickSettingsState {
     pub night_light: bool,
     /// A gamma tool was found on PATH; the tile hides entirely without one.
     pub night_light_available: bool,
+    /// Idle/sleep inhibition held (`systemd-inhibit` child kept in the model).
+    pub keep_awake: bool,
 }
 
 impl Default for QuickSettingsState {
@@ -26,6 +28,7 @@ impl Default for QuickSettingsState {
             output_list_expanded: false,
             night_light: false,
             night_light_available: false,
+            keep_awake: false,
         }
     }
 }
@@ -40,6 +43,7 @@ impl QuickSettingsState {
             output_list_expanded: false,
             night_light: false,
             night_light_available: true,
+            keep_awake: false,
         }
     }
 

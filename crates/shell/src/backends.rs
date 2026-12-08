@@ -1106,8 +1106,55 @@ pub fn start_night_light(tool: NightLightTool, schedule: &NightLight) -> Result<
         .map_err(|error| format!("{}: {error}", tool.program()))
 }
 
+/// `systemd-inhibit` argv holding idle+sleep inhibition while `sleep` runs.
+pub fn keep_awake_args() -> Vec<String> {
+    [
+        "--what=idle:sleep",
+        "--who=hyprlume-shell",
+        "--why=Keep awake",
+        "--",
+        "sleep",
+        "infinity",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Hold idle/sleep inhibition for as long as the returned child lives. The
+/// `Child` MUST be kept by the caller and terminated on toggle-off — unlike
+/// fire-and-forget helpers this one is deliberately not reaped early.
+pub fn start_keep_awake() -> Result<Child, String> {
+    let mut command = Command::new("systemd-inhibit");
+    command
+        .args(keep_awake_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("systemd-inhibit: {error}"))
+}
+
 /// Kill a long-lived helper child and reap it. Off-the-UI-thread work only.
+/// Helpers run in their own process group, so signal the group first: that
+/// also stops grandchildren (e.g. `sleep infinity` under `systemd-inhibit`)
+/// instead of orphaning them.
 pub fn terminate_child(mut child: Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1618,6 +1665,29 @@ Audio
         let bare = app_color_gsettings_commands(false, "MyTheme");
         assert_eq!(bare.len(), 1, "no gtk-theme override for a bare theme");
         assert_eq!(bare[0][3], "default");
+    }
+
+    #[test]
+    fn keep_awake_holds_idle_and_sleep_inhibition() {
+        assert_eq!(
+            keep_awake_args(),
+            [
+                "--what=idle:sleep",
+                "--who=hyprlume-shell",
+                "--why=Keep awake",
+                "--",
+                "sleep",
+                "infinity"
+            ]
+        );
+        // Terminating an already-exited helper is a no-op, never a panic.
+        let child = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("true spawns");
+        terminate_child(child);
     }
 
     #[test]
