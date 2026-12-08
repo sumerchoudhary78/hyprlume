@@ -20,7 +20,7 @@ use gpui::{
     ParentElement, Styled,
 };
 use hyprlume_services::audio::{apply_pipewire_mute, dispatch_mpris_action};
-use hyprlume_services::config::{Accent, ClipboardRetention, Input};
+use hyprlume_services::config::{Accent, ClipboardRetention};
 use hyprlume_services::services::notifications::Request as NotifyRequest;
 use hyprlume_ui::gpui_components::{
     caldera_button, caldera_card, chip, color, editorial_heading, glass_surface, icon, icon_button,
@@ -197,44 +197,6 @@ fn toggle_app_theme_export(model: &Entity<ShellModel>, cx: &mut gpui::App) {
             )),
         },
     );
-}
-
-/// Apply one `[preferences.input]` change in memory, persist it off the UI
-/// thread, and report it in the OSD. Hyprlume never edits the compositor's
-/// own input/gesture config; these stored preferences are the shell-side
-/// record (see docs/input.md).
-fn update_input(
-    model: &Entity<ShellModel>,
-    cx: &mut gpui::App,
-    label: &str,
-    mutate: impl FnOnce(&mut Input),
-) {
-    let (demo, input) = model.update(cx, |m, cx| {
-        mutate(&mut m.state.input);
-        cx.notify();
-        (m.state.demo, m.state.input.clone())
-    });
-    ShellModel::show_osd(
-        model,
-        OsdFeedback::show("Touchpad", label.to_owned(), "settings", None),
-        cx,
-    );
-    if !demo {
-        spawn_backend(
-            model.clone(),
-            cx,
-            move || crate::backends::persist_input(input),
-            |_model, result| match result {
-                Ok(()) => None,
-                Err(error) => Some(OsdFeedback::show(
-                    "Touchpad failed",
-                    error,
-                    "settings",
-                    None,
-                )),
-            },
-        );
-    }
 }
 
 /// Width shared by every side sheet, so drawers line up as they swap.
@@ -2826,7 +2788,6 @@ pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let state = &model.read(cx).state;
     let theme = &state.theme;
     let accent = theme.accent_kind;
-    let natural_scroll = state.input.touchpad_natural_scroll;
     let layouts = state.input.layouts.clone();
 
     let mut walls = div().flex().flex_wrap().gap(px(8.0));
@@ -2910,7 +2871,6 @@ pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         ));
     }
 
-    let model_pad = model.clone();
     let model_finish = model.clone();
     let section = |title: &'static str| {
         div()
@@ -2933,77 +2893,21 @@ pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
             "FIRST LOGIN SETUP".into(),
             true,
         ))
-        .child(div().flex().flex_col().gap(px(8.0)).child(section("WALLPAPER")).child(walls))
-        .child(div().flex().flex_col().gap(px(8.0)).child(section("ACCENT")).child(accents))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(section("TOUCHPAD"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            chip(
-                                theme,
-                                if natural_scroll {
-                                    "Natural scroll · On"
-                                } else {
-                                    "Natural scroll · Off"
-                                },
-                                natural_scroll,
-                            )
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                let (demo, input) = model_pad.update(cx, |m, cx| {
-                                    m.state.input.touchpad_natural_scroll =
-                                        !m.state.input.touchpad_natural_scroll;
-                                    cx.notify();
-                                    (m.state.demo, m.state.input.clone())
-                                });
-                                ShellModel::show_osd(
-                                    &model_pad,
-                                    OsdFeedback::show(
-                                        "Touchpad",
-                                        if input.touchpad_natural_scroll {
-                                            "Natural scroll on"
-                                        } else {
-                                            "Natural scroll off"
-                                        },
-                                        "settings",
-                                        None,
-                                    ),
-                                    cx,
-                                );
-                                if !demo {
-                                    spawn_backend(
-                                        model_pad.clone(),
-                                        cx,
-                                        move || crate::backends::persist_input(input),
-                                        |_model, result| match result {
-                                            Ok(()) => None,
-                                            Err(error) => Some(OsdFeedback::show(
-                                                "Touchpad failed",
-                                                error,
-                                                "settings",
-                                                None,
-                                            )),
-                                        },
-                                    );
-                                }
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_faint))
-                                .child(
-                                    "Saved in Hyprlume settings; your compositor's input section still applies and Hyprlume never edits it.",
-                                ),
-                        ),
-                ),
+                .child(section("WALLPAPER"))
+                .child(walls),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(section("ACCENT"))
+                .child(accents),
         )
         .child(
             div()
@@ -3025,57 +2929,52 @@ pub fn render_setup(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         ),
                 ),
         )
-        .child(
-            caldera_button(theme, "Finish setup", true).on_mouse_down(
-                MouseButton::Left,
-                move |_, _, cx| {
-                    let (demo, accent, reduced, high_contrast, scale, input) =
-                        model_finish.update(cx, |m, cx| {
-                            let values = (
-                                m.state.demo,
-                                m.state.theme.accent_kind,
-                                m.state.theme.reduced_effects,
-                                m.state.theme.high_contrast,
-                                m.state.theme.scale,
-                                m.state.input.clone(),
-                            );
-                            m.state.close_all_sheets();
-                            cx.notify();
-                            values
-                        });
-                    ShellModel::sync_sheet_window(&model_finish, cx);
-                    ShellModel::show_osd(
-                        &model_finish,
-                        OsdFeedback::show("Welcome", "Hyprlume is set up", "settings", None),
-                        cx,
-                    );
-                    if !demo {
-                        spawn_backend(
-                            model_finish.clone(),
-                            cx,
-                            move || {
-                                crate::backends::persist_appearance(
-                                    accent,
-                                    reduced,
-                                    high_contrast,
-                                    scale,
-                                )?;
-                                crate::backends::persist_input(input)
-                            },
-                            |_model, result| match result {
-                                Ok(()) => None,
-                                Err(error) => Some(OsdFeedback::show(
-                                    "Setup failed",
-                                    error,
-                                    "settings",
-                                    None,
-                                )),
-                            },
+        .child(caldera_button(theme, "Finish setup", true).on_mouse_down(
+            MouseButton::Left,
+            move |_, _, cx| {
+                let (demo, accent, reduced, high_contrast, scale, input) =
+                    model_finish.update(cx, |m, cx| {
+                        let values = (
+                            m.state.demo,
+                            m.state.theme.accent_kind,
+                            m.state.theme.reduced_effects,
+                            m.state.theme.high_contrast,
+                            m.state.theme.scale,
+                            m.state.input.clone(),
                         );
-                    }
-                },
-            ),
-        )
+                        m.state.close_all_sheets();
+                        cx.notify();
+                        values
+                    });
+                ShellModel::sync_sheet_window(&model_finish, cx);
+                ShellModel::show_osd(
+                    &model_finish,
+                    OsdFeedback::show("Welcome", "Hyprlume is set up", "settings", None),
+                    cx,
+                );
+                if !demo {
+                    spawn_backend(
+                        model_finish.clone(),
+                        cx,
+                        move || {
+                            crate::backends::persist_appearance(
+                                accent,
+                                reduced,
+                                high_contrast,
+                                scale,
+                            )?;
+                            crate::backends::persist_input(input)
+                        },
+                        |_model, result| match result {
+                            Ok(()) => None,
+                            Err(error) => {
+                                Some(OsdFeedback::show("Setup failed", error, "settings", None))
+                            }
+                        },
+                    );
+                }
+            },
+        ))
 }
 
 /// Settings overlay (Caldera Prism accent, Liquid Glass / Reduced Effects, High Contrast, UI Scale).
@@ -3221,109 +3120,6 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
     let model_wall = model.clone();
     let model_theme = model.clone();
     let model_text = model.clone();
-    let model_input = model.clone();
-    let (natural_scroll, tap_to_click, disable_while_typing, pointer_speed, layouts) = {
-        let i = &model.read(cx).state.input;
-        (
-            i.touchpad_natural_scroll,
-            i.tap_to_click,
-            i.disable_while_typing,
-            i.pointer_speed,
-            i.layouts.clone(),
-        )
-    };
-    let mut touchpad_row = div().flex().flex_wrap().gap(px(8.0));
-    {
-        let m = model_input.clone();
-        touchpad_row = touchpad_row.child(
-            chip(
-                theme,
-                if natural_scroll {
-                    "Natural scroll · On"
-                } else {
-                    "Natural scroll · Off"
-                },
-                natural_scroll,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                update_input(
-                    &m,
-                    cx,
-                    if natural_scroll {
-                        "Natural scroll off"
-                    } else {
-                        "Natural scroll on"
-                    },
-                    |i| i.touchpad_natural_scroll = !i.touchpad_natural_scroll,
-                )
-            }),
-        );
-    }
-    {
-        let m = model_input.clone();
-        touchpad_row = touchpad_row.child(
-            chip(
-                theme,
-                if tap_to_click {
-                    "Tap to click · On"
-                } else {
-                    "Tap to click · Off"
-                },
-                tap_to_click,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                update_input(
-                    &m,
-                    cx,
-                    if tap_to_click {
-                        "Tap to click off"
-                    } else {
-                        "Tap to click on"
-                    },
-                    |i| i.tap_to_click = !i.tap_to_click,
-                )
-            }),
-        );
-    }
-    {
-        let m = model_input.clone();
-        touchpad_row = touchpad_row.child(
-            chip(
-                theme,
-                if disable_while_typing {
-                    "Disable while typing · On"
-                } else {
-                    "Disable while typing · Off"
-                },
-                disable_while_typing,
-            )
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                update_input(
-                    &m,
-                    cx,
-                    if disable_while_typing {
-                        "Disable while typing off"
-                    } else {
-                        "Disable while typing on"
-                    },
-                    |i| i.disable_while_typing = !i.disable_while_typing,
-                )
-            }),
-        );
-    }
-    let mut speed_row = div().flex().gap(px(8.0));
-    for (value, label) in [(-0.5_f32, "Slow"), (0.0, "Default"), (0.5, "Fast")] {
-        let m = model_input.clone();
-        speed_row = speed_row.child(
-            chip(theme, label, (pointer_speed - value).abs() < 0.01).on_mouse_down(
-                MouseButton::Left,
-                move |_, _, cx| {
-                    update_input(&m, cx, "Pointer speed saved", |i| i.pointer_speed = value)
-                },
-            ),
-        );
-    }
-
     let (clip_enabled, clip_retention) = {
         let s = &model.read(cx).state;
         (s.clipboard_enabled, s.clipboard_retention)
@@ -3729,41 +3525,6 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                                 .text_color(color(theme.ink_faint))
                                 .child(
                                     "Grayscale and colour-blind filters need compositor support; hyprlume-comp does not expose them yet. High contrast is under Motion & Contrast.",
-                                ),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .font_family(theme.typography.mono)
-                        .text_size(px(theme.typography.micro))
-                        .text_color(color(theme.ink_faint))
-                        .child("TOUCHPAD & GESTURES"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(touchpad_row)
-                        .child(speed_row)
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_dim))
-                                .child(format!("Keyboard layouts: {layouts}")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(theme.typography.micro))
-                                .text_color(color(theme.ink_faint))
-                                .child(
-                                    "Stored in Hyprlume settings; your compositor's input section still applies. Finger gestures and hot corners live in its gestures config — Hyprlume never edits it.",
                                 ),
                         ),
                 ),
