@@ -10,6 +10,112 @@ pub struct Preferences {
     pub idle: Idle,
     pub input: super::Input,
     pub desktop: super::DesktopPreferences,
+    pub bar: Bar,
+}
+
+/// A piece of the top bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarModule {
+    /// Launcher button.
+    Launcher,
+    /// Workspace pills with the icons of their open apps.
+    Workspaces,
+    /// The focused app's name (opens the window menu).
+    FocusedApp,
+    Clock,
+    /// CPU, memory and network sparklines.
+    SystemGraphs,
+    /// Mic, camera and screen-sharing indicators.
+    Privacy,
+    KeyboardLayout,
+    /// Pending package updates.
+    Updates,
+    /// Wi-Fi, volume and battery (opens the Control Center).
+    Status,
+    Notifications,
+}
+
+impl BarModule {
+    pub const ALL: [BarModule; 10] = [
+        BarModule::Launcher,
+        BarModule::Workspaces,
+        BarModule::FocusedApp,
+        BarModule::Clock,
+        BarModule::SystemGraphs,
+        BarModule::Privacy,
+        BarModule::KeyboardLayout,
+        BarModule::Updates,
+        BarModule::Status,
+        BarModule::Notifications,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BarModule::Launcher => "Launcher",
+            BarModule::Workspaces => "Workspaces",
+            BarModule::FocusedApp => "App name",
+            BarModule::Clock => "Clock",
+            BarModule::SystemGraphs => "System graphs",
+            BarModule::Privacy => "Privacy indicators",
+            BarModule::KeyboardLayout => "Keyboard layout",
+            BarModule::Updates => "Updates",
+            BarModule::Status => "Status",
+            BarModule::Notifications => "Notifications",
+        }
+    }
+}
+
+/// Which modules the top bar shows, left to right in each section.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bar {
+    pub left: Vec<BarModule>,
+    pub center: Vec<BarModule>,
+    pub right: Vec<BarModule>,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            left: vec![
+                BarModule::Launcher,
+                BarModule::Workspaces,
+                BarModule::FocusedApp,
+            ],
+            center: vec![BarModule::Clock],
+            right: vec![
+                BarModule::Privacy,
+                BarModule::KeyboardLayout,
+                BarModule::Updates,
+                BarModule::Status,
+                BarModule::Notifications,
+            ],
+        }
+    }
+}
+
+impl Bar {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for module in self.left.iter().chain(&self.center).chain(&self.right) {
+            ensure!(
+                seen.insert(*module),
+                "{} appears more than once in the bar",
+                module.label()
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `module` is shown anywhere.
+    pub fn shows(&self, module: BarModule) -> bool {
+        self.left
+            .iter()
+            .chain(&self.center)
+            .chain(&self.right)
+            .any(|m| *m == module)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -126,6 +232,7 @@ impl Preferences {
         self.idle.validate()?;
         self.input.validate()?;
         self.desktop.validate()?;
+        self.bar.validate()?;
         ensure!(
             self.appearance.scale.is_finite() && (0.85..=1.2).contains(&self.appearance.scale),
             "UI scale must be between 0.85 and 1.2"
@@ -187,4 +294,43 @@ pub fn validate_shortcut(value: &str) -> Result<()> {
         "Unsupported shortcut key"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::{Bar, BarModule, Preferences};
+
+    #[test]
+    fn default_bar_is_valid_and_shows_the_core_modules() {
+        let bar = Bar::default();
+        assert!(bar.validate().is_ok());
+        for module in [BarModule::Launcher, BarModule::Clock, BarModule::Status] {
+            assert!(bar.shows(module), "{module:?}");
+        }
+        assert!(!bar.shows(BarModule::SystemGraphs));
+    }
+
+    #[test]
+    fn a_module_can_appear_only_once() {
+        let bar = Bar {
+            left: vec![BarModule::Clock],
+            center: vec![BarModule::Clock],
+            right: Vec::new(),
+        };
+        assert!(bar.validate().is_err());
+    }
+
+    #[test]
+    fn bar_section_parses_from_toml() {
+        let prefs: Preferences = toml::from_str(
+            "[bar]\nleft = [\"workspaces\"]\ncenter = []\nright = [\"system_graphs\", \"clock\"]\n",
+        )
+        .expect("bar prefs");
+        assert_eq!(prefs.bar.left, vec![BarModule::Workspaces]);
+        assert_eq!(
+            prefs.bar.right,
+            vec![BarModule::SystemGraphs, BarModule::Clock]
+        );
+        assert!(toml::from_str::<Preferences>("[bar]\nleft = [\"dock\"]\n").is_err());
+    }
 }

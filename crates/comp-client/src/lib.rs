@@ -189,6 +189,27 @@ impl KeyboardLayouts {
     }
 }
 
+/// A screencast the compositor is running (screen sharing or recording).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cast {
+    pub stream_id: u64,
+    /// `PipeWire` for portal screen sharing; screencopy kinds are captures
+    /// such as screenshots.
+    pub kind: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub pid: Option<i32>,
+}
+
+impl Cast {
+    /// A live screen share or recording through the portal (PipeWire), as
+    /// opposed to a one-off screenshot.
+    pub fn is_sharing(&self) -> bool {
+        self.is_active && self.kind == "PipeWire"
+    }
+}
+
 /// Live compositor state aggregated for `hyprlume-shell`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompState {
@@ -197,9 +218,16 @@ pub struct CompState {
     pub outputs: Vec<Output>,
     pub keyboard_layouts: KeyboardLayouts,
     pub overview_open: bool,
+    #[serde(default)]
+    pub casts: Vec<Cast>,
 }
 
 impl CompState {
+    /// Whether the screen (or a window) is being shared or recorded.
+    pub fn screen_shared(&self) -> bool {
+        self.casts.iter().any(Cast::is_sharing)
+    }
+
     pub fn focused_workspace(&self) -> Option<&Workspace> {
         self.workspaces
             .iter()
@@ -266,6 +294,22 @@ impl CompState {
             }
             CompEvent::OverviewOpenedOrClosed { is_open } => {
                 self.overview_open = is_open;
+            }
+            CompEvent::CastsChanged { casts } => {
+                self.casts = casts;
+            }
+            CompEvent::CastStartedOrChanged { cast } => {
+                match self
+                    .casts
+                    .iter_mut()
+                    .find(|c| c.stream_id == cast.stream_id)
+                {
+                    Some(existing) => *existing = cast,
+                    None => self.casts.push(cast),
+                }
+            }
+            CompEvent::CastStopped { stream_id } => {
+                self.casts.retain(|c| c.stream_id != stream_id);
             }
             CompEvent::Other(_) => {}
         }
@@ -370,6 +414,7 @@ impl CompState {
                 current_idx: 0,
             },
             overview_open: false,
+            casts: Vec::new(),
         }
     }
 }
@@ -447,6 +492,15 @@ pub enum CompEvent {
     },
     OverviewOpenedOrClosed {
         is_open: bool,
+    },
+    CastsChanged {
+        casts: Vec<Cast>,
+    },
+    CastStartedOrChanged {
+        cast: Cast,
+    },
+    CastStopped {
+        stream_id: u64,
     },
     #[serde(untagged)]
     Other(serde_json::Value),
@@ -584,6 +638,29 @@ impl CompClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screencast_events_track_active_shares() {
+        let mut state = CompState::default();
+        let event: CompEvent = serde_json::from_str(
+            r#"{"CastStartedOrChanged":{"cast":{"stream_id":4,"session_id":1,"kind":"PipeWire","target":{"Output":{"name":"eDP-1"}},"is_dynamic_target":false,"is_active":true,"pid":77,"pw_node_id":52}}}"#,
+        )
+        .expect("cast event");
+        state.apply_event(event);
+        assert!(state.screen_shared());
+
+        // A screenshot capture is not screen sharing.
+        state.apply_event(
+            serde_json::from_str(
+                r#"{"CastsChanged":{"casts":[{"stream_id":9,"session_id":2,"kind":"WlrScreencopy","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":true,"pid":null,"pw_node_id":null}]}}"#,
+            )
+            .expect("casts event"),
+        );
+        assert!(!state.screen_shared());
+
+        state.apply_event(CompEvent::CastStopped { stream_id: 9 });
+        assert!(state.casts.is_empty());
+    }
+
     use super::*;
 
     #[test]

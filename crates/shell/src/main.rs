@@ -3,6 +3,9 @@
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod app_icons;
 mod backends;
+// Bar data workers are driven from the GPUI app; parsers stay testable headless.
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod bar_status;
 mod calc;
 #[cfg(all(feature = "gpui-backend", target_os = "linux"))]
 mod gpu_select;
@@ -14,6 +17,8 @@ mod quick_settings;
 mod regressions;
 mod state;
 mod telemetry;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod updates;
 #[cfg(feature = "gpui-backend")]
 mod visualizer;
 
