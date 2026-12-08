@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-comp-client"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-services"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "bluer",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-shell"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2997,7 +2997,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlume-ui"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "gpui-ce",
  "hyprlume-services",

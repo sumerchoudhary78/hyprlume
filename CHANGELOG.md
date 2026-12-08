@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.7.0 — 2026-12-09
 
 - Top bar: each workspace shows its apps' icons (click one to focus that
   window), and the active-workspace highlight stretches between slots.
