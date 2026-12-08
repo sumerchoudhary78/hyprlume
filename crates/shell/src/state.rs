@@ -602,6 +602,10 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// Latest Open-Meteo snapshot for the Weather tab; `None` until fetched.
+    pub weather: Option<crate::weather::WeatherSnapshot>,
+    /// Configured weather location (`[preferences.weather]`), set at startup.
+    pub weather_config: hyprlume_services::config::Weather,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -833,6 +837,8 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            weather: demo.then_some(crate::weather::sample_snapshot()),
+            weather_config: Default::default(),
         }
     }
 

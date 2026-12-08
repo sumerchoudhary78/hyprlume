@@ -22,15 +22,17 @@ pub enum DashboardTab {
     Media,
     Performance,
     System,
+    Weather,
 }
 
 impl DashboardTab {
     /// Every segment, in the order the segmented glass tab bar renders them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Dashboard,
         Self::Media,
         Self::Performance,
         Self::System,
+        Self::Weather,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -39,6 +41,7 @@ impl DashboardTab {
             Self::Media => "Media",
             Self::Performance => "Performance",
             Self::System => "System",
+            Self::Weather => "Weather",
         }
     }
 
@@ -48,6 +51,7 @@ impl DashboardTab {
             Self::Media => 1,
             Self::Performance => 2,
             Self::System => 3,
+            Self::Weather => 4,
         }
     }
 
@@ -56,6 +60,7 @@ impl DashboardTab {
             1 => Self::Media,
             2 => Self::Performance,
             3 => Self::System,
+            4 => Self::Weather,
             _ => Self::Dashboard,
         }
     }

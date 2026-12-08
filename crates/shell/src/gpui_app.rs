@@ -95,6 +95,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
             DashboardTab::Media => gpui::size(px(700.0), px(500.0)),
             DashboardTab::Performance => gpui::size(px(720.0), px(480.0)),
             DashboardTab::System => gpui::size(px(760.0), px(540.0)),
+            DashboardTab::Weather => gpui::size(px(760.0), px(460.0)),
         },
         ActiveSheet::Sound => gpui::size(px(464.0), px(452.0)),
         ActiveSheet::Connections => gpui::size(px(480.0), px(528.0)),
@@ -1568,6 +1569,7 @@ impl SheetHostView {
                     "2" => Some(DashboardTab::Media),
                     "3" => Some(DashboardTab::Performance),
                     "4" => Some(DashboardTab::System),
+                    "5" => Some(DashboardTab::Weather),
                     _ => None,
                 };
                 if let Some(next) = next {
@@ -2469,6 +2471,7 @@ pub fn run(
         ]);
 
         let osd_active = Arc::new(AtomicBool::new(state.osd.is_some()));
+        let weather_config = state.weather_config.clone();
         let (bar_wants, bar_wants_rx) = tokio::sync::watch::channel(state.bar_wants());
         let model = cx.new(|_| ShellModel {
             state,
@@ -2513,6 +2516,24 @@ pub fn run(
                 }
             })
             .detach();
+
+            // Weather tab: 30-minute Open-Meteo polls, only when a location
+            // is configured. The city (if any) is geocoded once by the worker.
+            if weather_config.is_configured() {
+                let mut forecasts = crate::weather::spawn_worker(weather_config);
+                let weather_model = model.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(snapshot) = unbudgeted(forecasts.recv()).await {
+                        cx.update(|cx| {
+                            weather_model.update(cx, |m, cx| {
+                                m.state.weather = Some(snapshot);
+                                cx.notify();
+                            })
+                        });
+                    }
+                })
+                .detach();
+            }
         } else {
             drop(bar_wants_rx);
         }

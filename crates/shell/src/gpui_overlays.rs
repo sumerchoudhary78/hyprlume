@@ -3342,12 +3342,184 @@ fn render_system_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         .child(appearance_panel(model, cx))
 }
 
+/// Rounded whole degrees for a temperature readout.
+fn whole_degrees(celsius: f64) -> i32 {
+    celsius.round() as i32
+}
+
+/// Weather segment: current conditions card over a 7-day strip (Open-Meteo).
+fn render_weather_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = state.theme.clone();
+    let snapshot = state.weather.clone();
+
+    let Some(snapshot) = snapshot else {
+        let detail = if state.weather_config.is_configured() {
+            "Weather unavailable. Check your connection; it retries every 30 minutes."
+        } else {
+            "Set a city or latitude/longitude under [preferences.weather] in config.toml."
+        };
+        return div().flex().flex_col().gap(px(12.0)).w_full().child(
+            frosted_panel(&theme)
+                .p(px(14.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(icon(&theme, icons::CLOUD, 22.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.title))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.ink))
+                                .child("No weather yet"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.caption))
+                                .text_color(color(theme.ink_dim))
+                                .child(detail),
+                        ),
+                ),
+        );
+    };
+
+    let mut week = div().flex().gap(px(8.0)).w_full();
+    for day in &snapshot.daily {
+        week = week.child(
+            frosted_panel(&theme)
+                .flex_1()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(format!(
+                            "{} {}",
+                            crate::weather::weekday_label(&day.date),
+                            crate::weather::day_of_month(&day.date)
+                        )),
+                )
+                .child(div().text_color(color(theme.accent)).child(icon(
+                    &theme,
+                    crate::weather::condition_icon(day.weather_code, true),
+                    18.0,
+                )))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.caption))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color(theme.ink))
+                        .child(format!(
+                            "{}\u{00b0} / {}\u{00b0}",
+                            whole_degrees(day.temp_max_c),
+                            whole_degrees(day.temp_min_c)
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(crate::weather::condition_label(day.weather_code, true)),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .w_full()
+        .child(
+            frosted_panel(&theme)
+                .p(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .size(px(64.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(theme.accent_tint))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(theme.accent))
+                        .child(icon(&theme, snapshot.condition_icon(), 30.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.headline * 2.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .line_height(px(theme.typography.headline * 2.2))
+                                .text_color(color(theme.ink))
+                                .child(format!("{}\u{00b0}C", whole_degrees(snapshot.temp_c))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.label))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.ink_dim))
+                                .child(snapshot.condition_label()),
+                        )
+                        .child(micro_label(&theme, snapshot.location.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(chip(
+                            &theme,
+                            format!(
+                                "Feels like {}\u{00b0}",
+                                whole_degrees(snapshot.feels_like_c)
+                            ),
+                            false,
+                        ))
+                        .child(chip(
+                            &theme,
+                            format!("Humidity {}%", snapshot.humidity_percent),
+                            false,
+                        ))
+                        .child(chip(
+                            &theme,
+                            format!("Wind {} km/h", whole_degrees(snapshot.wind_kph)),
+                            false,
+                        )),
+                ),
+        )
+        .child(micro_label(&theme, "7-DAY FORECAST"))
+        .child(week)
+        .child(micro_label(
+            &theme,
+            "Open-Meteo \u{00b7} updates every 30 minutes",
+        ))
+}
+
 /// Top-Center Morphing Liquid Glass Dashboard Drawer.
 ///
-/// One drawer surface, four segments: the hero Dashboard (clock, calendar,
-/// media, jewel toggles, luminous sliders), Media, Performance telemetry and
-/// the System hub. Every segment shares the segmented glass header and morphs
-/// the existing sheet window in place.
+/// One drawer surface, five segments: the hero Dashboard (clock, calendar,
+/// media, jewel toggles, luminous sliders), Media, Performance telemetry,
+/// the System hub and Weather. Every segment shares the segmented glass
+/// header and morphs the existing sheet window in place.
 pub fn render_dashboard(
     model: &Entity<ShellModel>,
     tab: DashboardTab,
@@ -3358,6 +3530,7 @@ pub fn render_dashboard(
         DashboardTab::Media => render_media_tab(model, cx),
         DashboardTab::Performance => render_performance_tab(model, cx),
         DashboardTab::System => render_system_tab(model, cx),
+        DashboardTab::Weather => render_weather_tab(model, cx),
     };
     let theme = model.read(cx).state.theme.clone();
 
@@ -3401,5 +3574,14 @@ mod tests {
             Some("0:30".to_owned())
         );
         assert_eq!(track_position_note(None, Some(120_000_000)), None);
+    }
+
+    #[test]
+    fn temperatures_round_to_whole_degrees() {
+        assert_eq!(whole_degrees(6.4), 6);
+        assert_eq!(whole_degrees(6.6), 7);
+        assert_eq!(whole_degrees(-3.5), -4);
+        assert_eq!(whole_degrees(-3.6), -4);
+        assert_eq!(whole_degrees(0.0), 0);
     }
 }

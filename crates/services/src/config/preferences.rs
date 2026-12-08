@@ -11,6 +11,56 @@ pub struct Preferences {
     pub input: super::Input,
     pub desktop: super::DesktopPreferences,
     pub bar: Bar,
+    pub weather: Weather,
+}
+
+/// Where the Dashboard weather tab gets its forecast (Open-Meteo, no API key).
+///
+/// Set either coordinates or a city name. A city is geocoded once per session
+/// via Open-Meteo's geocoding API; both unset leaves the tab showing how to
+/// configure it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Weather {
+    pub city: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+impl Weather {
+    /// Whether a forecast location is configured at all.
+    pub fn is_configured(&self) -> bool {
+        self.city
+            .as_deref()
+            .is_some_and(|city| !city.trim().is_empty())
+            || (self.latitude.is_some() && self.longitude.is_some())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(city) = &self.city {
+            ensure!(
+                !city.trim().is_empty() && city.len() <= 80 && !city.chars().any(char::is_control),
+                "Weather city must be a short, non-empty name"
+            );
+        }
+        ensure!(
+            self.latitude.is_some() == self.longitude.is_some(),
+            "Weather latitude and longitude must be set together"
+        );
+        if let Some(latitude) = self.latitude {
+            ensure!(
+                latitude.is_finite() && (-90.0..=90.0).contains(&latitude),
+                "Weather latitude must be between -90 and 90"
+            );
+        }
+        if let Some(longitude) = self.longitude {
+            ensure!(
+                longitude.is_finite() && (-180.0..=180.0).contains(&longitude),
+                "Weather longitude must be between -180 and 180"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A piece of the top bar.
@@ -233,6 +283,7 @@ impl Preferences {
         self.input.validate()?;
         self.desktop.validate()?;
         self.bar.validate()?;
+        self.weather.validate()?;
         ensure!(
             self.appearance.scale.is_finite() && (0.85..=1.2).contains(&self.appearance.scale),
             "UI scale must be between 0.85 and 1.2"
@@ -332,5 +383,33 @@ mod bar_tests {
             vec![BarModule::SystemGraphs, BarModule::Clock]
         );
         assert!(toml::from_str::<Preferences>("[bar]\nleft = [\"dock\"]\n").is_err());
+    }
+
+    #[test]
+    fn weather_location_parses_and_validates() {
+        use super::Weather;
+        let prefs: Preferences =
+            toml::from_str("[weather]\ncity = \"Berlin\"\nlatitude = 52.52\nlongitude = 13.41\n")
+                .expect("weather prefs");
+        assert!(prefs.weather.is_configured());
+        assert_eq!(prefs.weather.city.as_deref(), Some("Berlin"));
+        assert!(prefs.validate().is_ok());
+
+        // Missing section: unconfigured, still valid (existing configs load).
+        let prefs: Preferences = toml::from_str("").expect("empty prefs");
+        assert!(!prefs.weather.is_configured());
+        assert!(prefs.validate().is_ok());
+
+        // Half a coordinate pair, out-of-range values and blank cities fail.
+        for bad in [
+            "[weather]\nlatitude = 52.52\n",
+            "[weather]\nlatitude = 91.0\nlongitude = 13.41\n",
+            "[weather]\nlatitude = 52.52\nlongitude = -181.0\n",
+            "[weather]\ncity = \"  \"\n",
+        ] {
+            let prefs: Preferences = toml::from_str(bad).expect("weather prefs");
+            assert!(prefs.validate().is_err(), "{bad}");
+        }
+        assert_eq!(Weather::default(), Weather::default());
     }
 }

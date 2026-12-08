@@ -23,6 +23,8 @@ mod telemetry;
 mod updates;
 #[cfg(feature = "gpui-backend")]
 mod visualizer;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod weather;
 
 #[cfg(feature = "gpui-backend")]
 mod control_center;
@@ -245,6 +247,7 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
+    shell_state.weather_config = config.preferences.weather.clone();
     if let Some(command) = startup_command {
         match command {
             ipc::IpcCommand::Toggle(target) | ipc::IpcCommand::Open(target) => {
