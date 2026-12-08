@@ -324,6 +324,9 @@ const WS_MORE: f32 = 18.0;
 const WS_GAP: f32 = 2.0;
 
 /// Width of a workspace slot holding `apps` icons (plus an overflow label).
+/// Kept as the unnamed base case; the bar itself uses
+/// [`ws_slot_width_named`].
+#[allow(dead_code)]
 fn ws_slot_width(apps: usize, more: bool) -> f32 {
     ws_slot_width_named(apps, more, None)
 }
@@ -519,7 +522,7 @@ impl Render for BarView {
                     ws_slot_width_named(
                         s.apps.len(),
                         s.more > 0,
-                        (s.active).then(|| s.name.as_deref()).flatten(),
+                        s.active.then_some(s.name.as_deref()).flatten(),
                     )
                 })
                 .collect();
@@ -575,7 +578,7 @@ impl Render for BarView {
                     });
                 // Active named slot: name label (plus its keyword glyph)
                 // leads the icons, no tooltip needed (#5).
-                let active_name = slot.active.then(|| slot.name.as_deref()).flatten();
+                let active_name = slot.active.then_some(slot.name.as_deref()).flatten();
                 if let Some(name) = active_name {
                     if let Some(glyph) = crate::state::workspace_name_glyph(name) {
                         cell = cell.child(icon(theme, glyph, 13.0));
