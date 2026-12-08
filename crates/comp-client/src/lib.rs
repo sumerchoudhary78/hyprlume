@@ -464,6 +464,15 @@ pub enum CompAction {
     SwitchLayout {
         layout: LayoutSwitchTarget,
     },
+    /// Name a workspace (`workspace: None` = the focused workspace).
+    SetWorkspaceName {
+        name: String,
+        workspace: Option<WorkspaceReference>,
+    },
+    /// Clear a workspace's name (`reference: None` = the focused workspace).
+    UnsetWorkspaceName {
+        reference: Option<WorkspaceReference>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,6 +610,25 @@ impl CompClient {
 
     pub async fn focus_window(&self, id: u64) -> Result<()> {
         self.action(CompAction::FocusWindow { id }).await
+    }
+
+    /// Name a workspace by reference (`None` = the focused workspace).
+    pub async fn set_workspace_name(
+        &self,
+        name: impl Into<String>,
+        workspace: Option<WorkspaceReference>,
+    ) -> Result<()> {
+        self.action(CompAction::SetWorkspaceName {
+            name: name.into(),
+            workspace,
+        })
+        .await
+    }
+
+    /// Clear a workspace's name (`None` = the focused workspace).
+    pub async fn unset_workspace_name(&self, reference: Option<WorkspaceReference>) -> Result<()> {
+        self.action(CompAction::UnsetWorkspaceName { reference })
+            .await
     }
 
     /// Subscribe to the live `EventStream` from `hyprlume-comp`.
@@ -830,6 +858,41 @@ mod tests {
         let json = serde_json::to_string(&CompRequest::Action(CompAction::ToggleOverview {}))
             .expect("serialize");
         assert_eq!(json, r#"{"Action":{"ToggleOverview":{}}}"#);
+    }
+
+    #[test]
+    fn workspace_name_actions_serialize_like_niri_ipc() {
+        let cases = [
+            (
+                CompAction::SetWorkspaceName {
+                    name: "dev".into(),
+                    workspace: None,
+                },
+                r#"{"Action":{"SetWorkspaceName":{"name":"dev","workspace":null}}}"#,
+            ),
+            (
+                CompAction::SetWorkspaceName {
+                    name: "research".into(),
+                    workspace: Some(WorkspaceReference::Index(2)),
+                },
+                r#"{"Action":{"SetWorkspaceName":{"name":"research","workspace":{"Index":2}}}}"#,
+            ),
+            (
+                CompAction::UnsetWorkspaceName { reference: None },
+                r#"{"Action":{"UnsetWorkspaceName":{"reference":null}}}"#,
+            ),
+            (
+                CompAction::UnsetWorkspaceName {
+                    reference: Some(WorkspaceReference::Name("dev".into())),
+                },
+                r#"{"Action":{"UnsetWorkspaceName":{"reference":{"Name":"dev"}}}}"#,
+            ),
+        ];
+        for (action, expected) in cases {
+            let json =
+                serde_json::to_string(&CompRequest::Action(action)).expect("serialize action");
+            assert_eq!(json, expected);
+        }
     }
 
     #[test]

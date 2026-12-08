@@ -16,6 +16,10 @@ pub struct DesktopPreferences {
     pub clock_24h: bool,
     pub qt_scale: f32,
     pub accessibility_bus: bool,
+    /// Session restore (#56): remember open apps per workspace and reopen
+    /// them after login. Off by default.
+    #[serde(default)]
+    pub session_restore: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -57,6 +61,7 @@ impl Default for DesktopPreferences {
             clock_24h: true,
             qt_scale: 1.0,
             accessibility_bus: false,
+            session_restore: false,
         }
     }
 }
@@ -174,6 +179,15 @@ fn token(value: &str, limit: usize, extras: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_restore_defaults_off_and_parses_when_set() {
+        let default: DesktopPreferences = toml::from_str("").unwrap();
+        assert!(!default.session_restore, "restore is opt-in");
+        let set: DesktopPreferences = toml::from_str("session_restore = true\n").unwrap();
+        assert!(set.session_restore);
+        assert!(toml::from_str::<DesktopPreferences>("session_restore = \"yes\"\n").is_err());
+    }
 
     #[test]
     fn session_profile_accepts_installed_values_and_rejects_injected_assignments() {

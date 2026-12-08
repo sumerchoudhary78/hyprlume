@@ -68,6 +68,12 @@ pub enum LauncherCommand {
     /// Open the Power sheet with this action awaiting confirmation.
     Power(crate::overlays::PendingPowerAction),
     OpenSettings,
+    /// Set (or, with `name: None`, clear) a workspace's name via compositor
+    /// IPC. `workspace: None` targets the focused workspace.
+    WorkspaceName {
+        name: Option<String>,
+        workspace: Option<hyprlume_comp_client::WorkspaceReference>,
+    },
     /// Open a shell sheet (settings search, #17).
     OpenSheet(crate::overlays::ActiveSheet),
     /// Run a shell command detached via `sh -c`.
@@ -163,6 +169,13 @@ fn builtin_commands() -> Vec<(
             "Appearance, scale and accessibility",
             icons::SETTINGS,
             LauncherCommand::OpenSettings,
+        ),
+        (
+            "name",
+            "Name workspace",
+            "Rename a workspace, e.g. >name ws dev",
+            icons::COLUMNS,
+            LauncherCommand::Complete(">name ws ".into()),
         ),
         (
             "pick",
@@ -469,10 +482,106 @@ fn settings_sheet_results(query: &str) -> Vec<LauncherItem> {
     scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
+/// Results for `>name …` (workspace naming, #5).
+///
+/// Forms: `>name ws <new name>` renames the focused workspace,
+/// `>name <index> <new name>` renames by index, `>name clear [ws|<index>]`
+/// clears a name, and bare `>name`/`>name ws` complete the hint. The
+/// workspace argument may be omitted only for `clear` (focused workspace).
+fn name_command_results(rest: &str, comp: &CompState) -> Vec<LauncherItem> {
+    use hyprlume_comp_client::WorkspaceReference;
+    let focused_label = comp
+        .focused_workspace()
+        .map(|ws| ws.display_label())
+        .unwrap_or_else(|| "current workspace".into());
+    let mut words = rest.split_whitespace();
+    let target_word = words.next().unwrap_or("");
+    let remainder = words.collect::<Vec<_>>().join(" ");
+
+    let hint = |title: String, subtitle: String, query: String| LauncherItem::Command {
+        title,
+        subtitle,
+        glyph: hyprlume_ui::icons::COLUMNS,
+        command: LauncherCommand::Complete(query),
+    };
+    let action = |name: Option<String>,
+                  workspace: Option<WorkspaceReference>,
+                  title: String,
+                  subtitle: String| LauncherItem::Command {
+        title,
+        subtitle,
+        glyph: hyprlume_ui::icons::COLUMNS,
+        command: LauncherCommand::WorkspaceName { name, workspace },
+    };
+
+    if target_word.is_empty() {
+        return vec![hint(
+            "Name a workspace".into(),
+            format!(">{focused_label}  ·  type >name ws <name> (or >name clear)"),
+            ">name ws ".into(),
+        )];
+    }
+    if target_word.eq_ignore_ascii_case("clear") {
+        let (workspace, label) = match remainder.parse::<u8>() {
+            Ok(idx) if !remainder.is_empty() => (
+                Some(WorkspaceReference::Index(idx)),
+                format!("workspace {idx}"),
+            ),
+            _ => (None, focused_label.clone()),
+        };
+        return vec![action(
+            None,
+            workspace,
+            format!("Clear the name of {label}"),
+            ">name clear  ·  compositor workspace name removed".into(),
+        )];
+    }
+    let (workspace, label) =
+        if target_word.eq_ignore_ascii_case("ws") || target_word.eq_ignore_ascii_case("current") {
+            (None, focused_label.clone())
+        } else if let Ok(idx) = target_word.parse::<u8>() {
+            if idx == 0 {
+                return vec![hint(
+                    "Workspace indices start at 1".into(),
+                    ">name 1 dev  ·  rename workspace 1".into(),
+                    ">name 1 ".into(),
+                )];
+            }
+            (
+                Some(WorkspaceReference::Index(idx)),
+                format!("workspace {idx}"),
+            )
+        } else {
+            return vec![hint(
+                format!("Rename “{target_word}”"),
+                ">name ws <name> renames the focused workspace; >name 2 <name> by index".into(),
+                format!(">name ws {target_word}"),
+            )];
+        };
+    if remainder.is_empty() {
+        return vec![hint(
+            format!("Rename {label} to…"),
+            ">name ws dev  ·  type the new name after the workspace".into(),
+            if workspace.is_none() {
+                ">name ws ".into()
+            } else {
+                format!(">name {} ", target_word)
+            },
+        )];
+    }
+    vec![action(
+        Some(remainder.clone()),
+        workspace,
+        format!("Rename {label} to “{remainder}”"),
+        ">name  ·  sent to the compositor".into(),
+    )]
+}
+
 /// Results for a query that starts with `>`.
 fn command_results(
     rest: &str,
     quick_keys: &std::collections::BTreeMap<String, String>,
+    comp: &CompState,
 ) -> Vec<LauncherItem> {
     let rest = rest.trim_start();
     let (head, arg) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -482,6 +591,7 @@ fn command_results(
         return vec![quick_key_item(&head, target, arg)];
     }
     match head.as_str() {
+        "name" => name_command_results(arg, comp),
         "calc" if !arg.trim().is_empty() => calc_item(arg).into_iter().collect(),
         "wall" => {
             let filter = arg.trim().to_ascii_lowercase();
@@ -669,7 +779,7 @@ impl LauncherState {
                     return emoji_results(rest, self.emoji_history.recent());
                 }
                 if let Some(rest) = self.query.strip_prefix('>') {
-                    return command_results(rest, &self.quick_keys);
+                    return command_results(rest, &self.quick_keys, comp);
                 }
                 if let Some(rest) = self.query.strip_prefix('!') {
                     return run_results(rest);
@@ -951,6 +1061,16 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// Session restore opt-in (`session_restore` in `[preferences.desktop]`).
+    pub session_restore: bool,
+    /// Saved placements awaiting their windows after a restore (#56).
+    pub session_pending: Vec<crate::session::SessionWindow>,
+    /// Window ids already moved to their saved workspace by restore.
+    pub session_moved: std::collections::HashSet<u64>,
+    /// Unity LauncherEntry state by normalised app key (#3): progress and
+    /// badge count reported by apps over D-Bus.
+    pub launcher_entries:
+        std::collections::HashMap<String, crate::launcher_entry::LauncherEntryState>,
     /// Latest Open-Meteo snapshot for the Weather tab; `None` until fetched.
     pub weather: Option<crate::weather::WeatherSnapshot>,
     /// Configured weather location (`[preferences.weather]`), set at startup.
@@ -979,19 +1099,87 @@ pub const BAR_WS_MAX_APPS: usize = 3;
 pub const BAR_WS_MIN_SLOTS: u8 = 4;
 
 /// One app on a workspace, as the bar draws it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BarWorkspaceApp {
     /// Window to focus when the icon is clicked (the app's leftmost one).
     pub window_id: u64,
     /// Icon name from the desktop entry, else the `app_id` itself.
     pub icon: Option<String>,
     pub name: String,
+    /// Unread notifications for this app plus its Unity launcher count (#3).
+    pub unread: usize,
+    /// Unity launcher progress in `0.0..=1.0`, when the app reports it (#3).
+    pub progress: Option<f32>,
+}
+
+/// Normalise an app identity for badge matching: lowercase alphanumerics
+/// only, so `org.mozilla.firefox`, `Firefox` and `firefox` compare sanely.
+fn normalize_app_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Whether a notification from `notif_app` belongs to the app identified by
+/// its compositor `app_id` and human `display_name` (#3). Matches on the
+/// full id, its final reverse-DNS segment, or the display name.
+pub fn notification_matches_app(notif_app: &str, app_id: Option<&str>, display_name: &str) -> bool {
+    let needle = normalize_app_key(notif_app);
+    if needle.is_empty() {
+        return false;
+    }
+    if needle == normalize_app_key(display_name) {
+        return true;
+    }
+    match app_id {
+        Some(id) => {
+            let full = normalize_app_key(id.trim_end_matches(".desktop"));
+            let last = id
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or(id);
+            needle == full || needle == normalize_app_key(last)
+        }
+        None => false,
+    }
+}
+
+/// Lucide glyph suggested by a workspace name (#5). Niri workspace names
+/// carry no icon metadata, so a few unambiguous keywords get a glyph;
+/// anything else has none and the bar shows the name alone.
+pub fn workspace_name_glyph(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    let has = |word: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == word)
+    };
+    if has("term") || has("terminal") || has("shell") {
+        Some(hyprlume_ui::icons::TERMINAL)
+    } else if has("music") || has("audio") {
+        Some(hyprlume_ui::icons::MUSIC)
+    } else if has("video") || has("media") || has("watch") {
+        Some(hyprlume_ui::icons::VIDEO)
+    } else if has("chat") || has("mail") || has("message") {
+        Some(hyprlume_ui::icons::MESSAGE)
+    } else if has("notes") || has("note") || has("docs") || has("doc") {
+        Some(hyprlume_ui::icons::CLIPBOARD)
+    } else if has("calendar") || has("schedule") {
+        Some(hyprlume_ui::icons::CALENDAR)
+    } else {
+        None
+    }
 }
 
 /// One workspace slot of the bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BarWorkspace {
     pub idx: u8,
+    /// Compositor workspace name, when set (#5).
+    pub name: Option<String>,
     pub active: bool,
     pub apps: Vec<BarWorkspaceApp>,
     /// Distinct apps beyond [`BAR_WS_MAX_APPS`].
@@ -1113,6 +1301,13 @@ impl ShellState {
             .unwrap_or(1);
         (1..=highest)
             .map(|idx| {
+                let ws_name = self
+                    .comp
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.idx == idx)
+                    .and_then(|ws| ws.name.clone())
+                    .filter(|name| !name.trim().is_empty());
                 let mut windows = self
                     .comp
                     .workspaces
@@ -1143,21 +1338,46 @@ impl ShellState {
                         .app_id
                         .as_deref()
                         .and_then(|id| self.launcher.app_for_id(id));
+                    let display_name = match window.app_id.as_deref() {
+                        Some(id) => self.launcher.app_display_name(id),
+                        None => window.display_title().to_owned(),
+                    };
+                    // Badges (#3): unread notifications from this app plus
+                    // its Unity launcher count; Unity progress underlines it.
+                    let unread_notifs = self
+                        .overlays
+                        .notifications
+                        .items
+                        .iter()
+                        .filter(|n| {
+                            notification_matches_app(
+                                &n.app,
+                                window.app_id.as_deref(),
+                                &display_name,
+                            )
+                        })
+                        .count();
+                    let unity = window.app_id.as_deref().and_then(|id| {
+                        crate::launcher_entry::entry_lookup_keys(id)
+                            .iter()
+                            .find_map(|key| self.launcher_entries.get(key))
+                    });
                     apps.push(BarWorkspaceApp {
                         window_id: window.id,
                         icon: entry
                             .and_then(|e| e.icon.clone())
                             .or_else(|| window.app_id.clone()),
-                        name: match window.app_id.as_deref() {
-                            Some(id) => self.launcher.app_display_name(id),
-                            None => window.display_title().to_owned(),
-                        },
+                        unread: unread_notifs
+                            + unity.map_or(0, |e| usize::try_from(e.count.max(0)).unwrap_or(0)),
+                        progress: unity.and_then(|e| e.progress),
+                        name: display_name,
                     });
                 }
                 let more = apps.len().saturating_sub(BAR_WS_MAX_APPS);
                 apps.truncate(BAR_WS_MAX_APPS);
                 BarWorkspace {
                     idx,
+                    name: ws_name,
                     active: idx == active,
                     apps,
                     more,
@@ -1269,6 +1489,10 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            session_restore: false,
+            session_pending: Vec::new(),
+            session_moved: std::collections::HashSet::new(),
+            launcher_entries: std::collections::HashMap::new(),
             weather: demo.then_some(crate::weather::sample_snapshot()),
             weather_config: Default::default(),
             notes: if demo {
@@ -1667,6 +1891,96 @@ mod launcher_command_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn name_command_renames_by_ws_index_and_clears() {
+        use hyprlume_comp_client::{Workspace, WorkspaceReference};
+        let comp = CompState {
+            workspaces: vec![Workspace {
+                id: 1,
+                idx: 1,
+                name: Some("old".into()),
+                is_focused: true,
+                is_active: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rename = |q: &str| {
+            let l = launcher(q);
+            l.results(&comp)
+        };
+        // Bare hints complete the syntax instead of acting.
+        assert!(matches!(
+            &rename(">name")[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Complete(q),
+                ..
+            } if q == ">name ws "
+        ));
+        assert!(matches!(
+            &rename(">name ws")[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Complete(q),
+                ..
+            } if q == ">name ws "
+        ));
+        // >name ws <name> renames the focused workspace (workspace: None).
+        let rows = rename(">name ws deep work");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName { name: Some(n), workspace: None },
+                ..
+            } if n == "deep work"
+        ));
+        // >name 2 <name> targets index 2.
+        let rows = rename(">name 2 research");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName {
+                    name: Some(n),
+                    workspace: Some(WorkspaceReference::Index(2)),
+                },
+                ..
+            } if n == "research"
+        ));
+        // Index 0 is rejected with a hint, never an action.
+        assert!(matches!(
+            &rename(">name 0 dev")[0],
+            LauncherItem::Command {
+                command: LauncherCommand::Complete(_),
+                ..
+            }
+        ));
+        // Clear forms: focused by default, by index when given.
+        let rows = rename(">name clear");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName {
+                    name: None,
+                    workspace: None
+                },
+                ..
+            }
+        ));
+        let rows = rename(">name clear 3");
+        assert!(matches!(
+            &rows[0],
+            LauncherItem::Command {
+                command: LauncherCommand::WorkspaceName {
+                    name: None,
+                    workspace: Some(WorkspaceReference::Index(3)),
+                },
+                ..
+            }
+        ));
+        // >nam still finds the builtin (prefix listing).
+        let rows = launcher(">nam").results(&comp);
+        assert!(rows.iter().any(|r| r.title() == "Name workspace"));
     }
 
     #[test]
@@ -2173,6 +2487,138 @@ mod bar_workspace_tests {
         assert_eq!(first.apps[1].icon.as_deref(), Some("foot"));
         assert!(slots[1].active && !slots[0].active);
         assert!(slots[2].apps.is_empty());
+    }
+
+    #[test]
+    fn slots_carry_workspace_names_and_name_glyphs() {
+        let mut named = ws(10, 1, true);
+        named.name = Some("term stuff".into());
+        let comp = CompState {
+            workspaces: vec![named, ws(20, 2, false)],
+            ..Default::default()
+        };
+        let state = ShellState::new(
+            false,
+            hyprlume_ui::CalderaTheme::default(),
+            comp,
+            Vec::new(),
+        );
+        let slots = state.bar_workspaces();
+        assert_eq!(slots[0].name.as_deref(), Some("term stuff"));
+        assert_eq!(slots[1].name, None);
+        assert_eq!(
+            workspace_name_glyph("term stuff"),
+            Some(hyprlume_ui::icons::TERMINAL)
+        );
+        assert_eq!(
+            workspace_name_glyph("deep-work"),
+            None,
+            "hyphenated non-keyword names get no glyph"
+        );
+        assert_eq!(
+            workspace_name_glyph("Music"),
+            Some(hyprlume_ui::icons::MUSIC)
+        );
+    }
+
+    #[test]
+    fn notification_app_matching_covers_id_segment_and_name() {
+        assert!(notification_matches_app(
+            "org.mozilla.firefox",
+            Some("org.mozilla.firefox"),
+            "Firefox"
+        ));
+        assert!(notification_matches_app(
+            "Firefox",
+            Some("org.mozilla.firefox"),
+            "Firefox"
+        ));
+        assert!(notification_matches_app(
+            "firefox",
+            Some("org.mozilla.firefox"),
+            "Wrong Name"
+        ));
+        assert!(notification_matches_app(
+            "Google Chrome",
+            Some("google-chrome"),
+            "Google Chrome"
+        ));
+        assert!(!notification_matches_app(
+            "Cargo",
+            Some("org.mozilla.firefox"),
+            "Firefox"
+        ));
+        assert!(!notification_matches_app("", Some("foot"), "Foot"));
+        assert!(!notification_matches_app(
+            "firefox",
+            None,
+            "Nightly Browser"
+        ));
+    }
+
+    #[test]
+    fn bar_icons_carry_unread_badges_and_unity_progress() {
+        use crate::launcher_entry::LauncherEntryState;
+        use crate::overlays::NotificationItem;
+        let mut state = ShellState::new(
+            false,
+            hyprlume_ui::CalderaTheme::default(),
+            CompState {
+                workspaces: vec![ws(10, 1, true)],
+                windows: vec![win(1, 10, "org.mozilla.firefox", Some(1))],
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        state.overlays.notifications.items = vec![
+            NotificationItem {
+                id: 1,
+                revision: 0,
+                app: "Firefox".into(),
+                title: "t".into(),
+                body: String::new(),
+                time_label: String::new(),
+                segments: Vec::new(),
+                image_path: None,
+                image: None,
+                app_icon: None,
+            },
+            NotificationItem {
+                id: 2,
+                revision: 0,
+                app: "org.mozilla.firefox".into(),
+                title: "t".into(),
+                body: String::new(),
+                time_label: String::new(),
+                segments: Vec::new(),
+                image_path: None,
+                image: None,
+                app_icon: None,
+            },
+            NotificationItem {
+                id: 3,
+                revision: 0,
+                app: "System".into(),
+                title: "t".into(),
+                body: String::new(),
+                time_label: String::new(),
+                segments: Vec::new(),
+                image_path: None,
+                image: None,
+                app_icon: None,
+            },
+        ];
+        state.launcher_entries.insert(
+            "orgmozillafirefox".into(),
+            LauncherEntryState {
+                progress: Some(0.5),
+                count: 2,
+            },
+        );
+        let slots = state.bar_workspaces();
+        let app = &slots[0].apps[0];
+        assert_eq!(app.unread, 4, "2 notifications + Unity count 2");
+        assert_eq!(app.progress, Some(0.5));
     }
 
     #[test]

@@ -17,12 +17,15 @@ mod gpu_select;
 mod ipc;
 mod keybindings;
 mod launch_history;
+mod launcher_entry;
 mod live;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod notes;
 mod overlays;
 mod quick_settings;
+mod quick_terminal;
 mod regressions;
+mod session;
 mod state;
 mod telemetry;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
@@ -45,7 +48,7 @@ mod gpui_overlays;
 
 use anyhow::Result;
 use clap::Parser;
-use hyprlume_comp_client::{CompClient, CompState};
+use hyprlume_comp_client::{CompClient, CompRequest, CompState};
 use hyprlume_services::{
     config::Config,
     desktop::{sample_apps, scan_xdg_applications},
@@ -131,6 +134,55 @@ fn parse_sheet_arg(flag: &str, value: &str) -> anyhow::Result<ipc::SheetTarget> 
     })
 }
 
+/// One-shot quick-terminal toggle for when no shell instance is running:
+/// reads the compositor snapshot, then spawns or moves the terminal.
+async fn run_quick_terminal_toggle() -> Result<()> {
+    let mut comp = CompState::default();
+    let client = CompClient::from_env().ok();
+    if let Some(client) = &client {
+        if let Ok(value) = client.send(&CompRequest::Workspaces).await {
+            if let Some(list) = value.get("Workspaces") {
+                if let Ok(workspaces) = serde_json::from_value(list.clone()) {
+                    comp.workspaces = workspaces;
+                }
+            }
+        }
+        if let Ok(value) = client.send(&CompRequest::Windows).await {
+            if let Some(list) = value.get("Windows") {
+                if let Ok(windows) = serde_json::from_value(list.clone()) {
+                    comp.windows = windows;
+                }
+            }
+        }
+    }
+    match quick_terminal::decide(&comp) {
+        quick_terminal::QuickTermDecision::Spawn => {
+            let Some(argv) = quick_terminal::quick_terminal_argv_from_env() else {
+                tracing::warn!("no terminal emulator found for the quick terminal");
+                return Ok(());
+            };
+            let Some((program, args)) = argv.split_first() else {
+                return Ok(());
+            };
+            if let Err(error) = hyprlume_services::process::spawn_reaped(
+                std::process::Command::new(program).args(args),
+            ) {
+                tracing::warn!(%error, %program, "could not spawn quick terminal");
+            }
+        }
+        quick_terminal::QuickTermDecision::Act(actions) => {
+            if let Some(client) = &client {
+                for action in actions {
+                    if let Err(error) = client.action(action).await {
+                        tracing::warn!(%error, "compositor action failed");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -145,7 +197,12 @@ async fn main() -> Result<()> {
     // Resolve the control-socket request before any expensive startup work so
     // `hyprlume-shell --toggle ...` returns in well under 10 ms.
     let requested = if let Some(sheet) = cli.toggle.as_deref() {
-        Some(ipc::IpcCommand::Toggle(parse_sheet_arg("toggle", sheet)?))
+        if sheet.eq_ignore_ascii_case("quick-terminal") || sheet.eq_ignore_ascii_case("quick-term")
+        {
+            Some(ipc::IpcCommand::ToggleQuickTerminal)
+        } else {
+            Some(ipc::IpcCommand::Toggle(parse_sheet_arg("toggle", sheet)?))
+        }
     } else if let Some(sheet) = cli.show.as_deref() {
         Some(ipc::IpcCommand::Open(parse_sheet_arg("show", sheet)?))
     } else if cli.close {
@@ -174,6 +231,12 @@ async fn main() -> Result<()> {
             if let Some(command) = requested {
                 match ipc::send(&path, command) {
                     Ok(()) => return Ok(()),
+                    Err(error) if command == ipc::IpcCommand::ToggleQuickTerminal => {
+                        // No running shell: toggle against the compositor
+                        // directly instead of starting a bar just for this.
+                        tracing::debug!(%error, "no running hyprlume-shell; toggling quick terminal directly");
+                        return run_quick_terminal_toggle().await;
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "no running hyprlume-shell; starting one");
                         // `--close` has nothing to act on and must not spawn a bar.
@@ -195,6 +258,8 @@ async fn main() -> Result<()> {
                 }
                 Err(error) => tracing::warn!(%error, "could not bind control socket"),
             }
+        } else if requested == Some(ipc::IpcCommand::ToggleQuickTerminal) {
+            return run_quick_terminal_toggle().await;
         } else {
             tracing::warn!("XDG_RUNTIME_DIR is unset; single-instance control socket disabled");
         }
@@ -254,6 +319,7 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
+    shell_state.session_restore = config.preferences.desktop.session_restore;
     shell_state.weather_config = config.preferences.weather.clone();
     shell_state.calendar_sources = config.preferences.calendar.sources.clone();
     shell_state.launcher.quick_keys = config.preferences.quick_keys.clone();
@@ -270,6 +336,9 @@ async fn main() -> Result<()> {
                 shell_state.open_sheet(active_sheet_for(target))
             }
             ipc::IpcCommand::Close => shell_state.close_all_sheets(),
+            // Live mode returns earlier via the one-shot path; demo/preview
+            // startups have no terminal to toggle.
+            ipc::IpcCommand::ToggleQuickTerminal => {}
         }
     }
     if let Some(sheet) = cli.open.as_deref() {
@@ -346,6 +415,14 @@ mod tests {
 
         let cli = Cli::try_parse_from(["hyprlume-shell", "--close"]).unwrap();
         assert!(cli.close);
+
+        // `--toggle quick-terminal` is a dedicated command, not a sheet.
+        let cli = Cli::try_parse_from(["hyprlume-shell", "--toggle", "quick-terminal"]).unwrap();
+        assert_eq!(cli.toggle.as_deref(), Some("quick-terminal"));
+        assert_eq!(
+            ipc::IpcCommand::parse(&format!("toggle {}", cli.toggle.unwrap())),
+            Some(ipc::IpcCommand::ToggleQuickTerminal)
+        );
 
         assert_eq!(
             parse_sheet_arg("toggle", "qs").unwrap(),

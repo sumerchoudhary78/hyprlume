@@ -18,6 +18,10 @@ gpui-backend = ["dep:gpui", "dep:gpui_platform", "dep:image", "hyprlume-ui/gpui-
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+# Already locked workspace-wide for the services D-Bus daemons; the shell
+# needs it directly for the Unity LauncherEntry listener (#3).
+futures-util.workspace = true
+zbus.workspace = true
 gpui = { workspace = true, optional = true }
 # Only to build `image::Frame`s for notification `image-data` thumbnails;
 # no decoders are needed (GPUI decodes file images itself).

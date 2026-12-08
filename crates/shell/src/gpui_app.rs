@@ -332,15 +332,33 @@ const WS_MORE: f32 = 18.0;
 const WS_GAP: f32 = 2.0;
 
 /// Width of a workspace slot holding `apps` icons (plus an overflow label).
+/// Kept as the unnamed base case; the bar itself uses
+/// [`ws_slot_width_named`].
+#[allow(dead_code)]
 fn ws_slot_width(apps: usize, more: bool) -> f32 {
+    ws_slot_width_named(apps, more, None)
+}
+
+/// Slot width including an optional name label (shown on the active slot,
+/// #5): bold micro text at roughly 6px per character plus icon/gap room.
+fn ws_slot_width_named(apps: usize, more: bool, label: Option<&str>) -> f32 {
+    let label_width = label
+        .map(|name| {
+            let chars = name.chars().count().min(14) as f32;
+            let glyph_room = crate::state::workspace_name_glyph(name)
+                .map(|_| WS_ICON_GAP + 13.0)
+                .unwrap_or(0.0);
+            glyph_room + chars * 6.0 + WS_ICON_GAP
+        })
+        .unwrap_or(0.0);
     if apps == 0 {
-        return WS_SLOT;
+        return WS_SLOT.max(label_width + WS_PAD * 2.0);
     }
     let mut width = WS_PAD * 2.0 + apps as f32 * WS_ICON + (apps - 1) as f32 * WS_ICON_GAP;
     if more {
         width += WS_ICON_GAP + WS_MORE;
     }
-    width
+    width + label_width
 }
 
 /// Highlight edges `(left, right)` for slot `active` given every slot width.
@@ -376,9 +394,11 @@ fn focus_window(model: &Entity<ShellModel>, id: u64, cx: &mut App) {
     }
 }
 
-/// App icon for a bar workspace slot: the themed image, else its initial.
+/// App icon for a bar workspace slot: the themed image, else its initial,
+/// with an unread-count badge and a Unity progress underline when the app
+/// reports them (#3).
 fn ws_app_icon(theme: &CalderaTheme, app: &crate::state::BarWorkspaceApp) -> gpui::AnyElement {
-    match app.icon.as_deref().and_then(crate::app_icons::resolve) {
+    let base = match app.icon.as_deref().and_then(crate::app_icons::resolve) {
         Some(path) => gpui::img(path)
             .size(px(WS_ICON))
             .flex_none()
@@ -402,7 +422,54 @@ fn ws_app_icon(theme: &CalderaTheme, app: &crate::state::BarWorkspaceApp) -> gpu
                     .unwrap_or_default(),
             )
             .into_any_element(),
+    };
+    let mut wrap = div().relative().size(px(WS_ICON)).flex_none().child(base);
+    if let Some(progress) = app.progress {
+        let fill = WS_ICON * progress.clamp(0.0, 1.0);
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .bottom(px(-3.0))
+                .left(px(0.0))
+                .w(px(WS_ICON))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(color(theme.control))
+                .child(
+                    div()
+                        .w(px(fill))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .bg(color(theme.accent)),
+                ),
+        );
     }
+    if app.unread > 0 {
+        let label = if app.unread > 99 {
+            "99+".to_owned()
+        } else {
+            app.unread.to_string()
+        };
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .top(px(-5.0))
+                .right(px(-6.0))
+                .h(px(14.0))
+                .min_w(px(14.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(color(theme.accent))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme.typography.micro))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(color(theme.on_accent))
+                .child(label),
+        );
+    }
+    wrap.into_any_element()
 }
 
 /// Tiny area chart of `points` (newest on the right), scaled to `max`.
@@ -508,7 +575,13 @@ impl Render for BarView {
             let slots = state.bar_workspaces();
             let widths: Vec<f32> = slots
                 .iter()
-                .map(|s| ws_slot_width(s.apps.len(), s.more > 0))
+                .map(|s| {
+                    ws_slot_width_named(
+                        s.apps.len(),
+                        s.more > 0,
+                        s.active.then_some(s.name.as_deref()).flatten(),
+                    )
+                })
                 .collect();
             let active = slots.iter().position(|s| s.active).unwrap_or(0);
             let (tl, tr) = ws_highlight_target(&widths, active);
@@ -560,7 +633,24 @@ impl Render for BarView {
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         focus_workspace(&model_ws, idx, cx);
                     });
-                if slot.apps.is_empty() {
+                // Active named slot: name label (plus its keyword glyph)
+                // leads the icons, no tooltip needed (#5).
+                let active_name = slot.active.then_some(slot.name.as_deref()).flatten();
+                if let Some(name) = active_name {
+                    if let Some(glyph) = crate::state::workspace_name_glyph(name) {
+                        cell = cell.child(icon(theme, glyph, 13.0));
+                    }
+                    cell = cell.child(
+                        div()
+                            .max_w(px(92.0))
+                            .truncate()
+                            .text_size(px(theme.typography.micro))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color(theme.ink_dim))
+                            .child(name.to_owned()),
+                    );
+                }
+                if slot.apps.is_empty() && active_name.is_none() {
                     cell =
                         cell.child(div().size(px(7.0)).rounded_full().bg(color(if slot.active {
                             theme.accent
@@ -2461,6 +2551,24 @@ fn activate_launcher_item(model: &Entity<ShellModel>, item: LauncherItem, cx: &m
             });
         }
         LauncherItem::Command {
+            command: LauncherCommand::WorkspaceName { name, workspace },
+            ..
+        } => {
+            model.update(cx, |m, cx| {
+                m.state.close_all_sheets();
+                cx.notify();
+            });
+            if !demo {
+                let action = match name {
+                    Some(name) => CompAction::SetWorkspaceName { name, workspace },
+                    None => CompAction::UnsetWorkspaceName {
+                        reference: workspace,
+                    },
+                };
+                send_compositor_action(action);
+            }
+        }
+        LauncherItem::Command {
             command: LauncherCommand::OpenSettings,
             ..
         } => {
@@ -2735,6 +2843,40 @@ fn launch_app_action_by_id(model: &Entity<ShellModel>, app_id: &str, action_id: 
     }
 }
 
+/// Toggle the drop-down quick terminal (#7) from the running shell's
+/// compositor snapshot. Demo mode never spawns a real terminal.
+fn toggle_quick_terminal(model: &Entity<ShellModel>, cx: &mut App) {
+    let (demo, decision) = model.update(cx, |m, cx| {
+        let decision = crate::quick_terminal::decide(&m.state.comp);
+        cx.notify();
+        (m.state.demo, decision)
+    });
+    if demo {
+        return;
+    }
+    match decision {
+        crate::quick_terminal::QuickTermDecision::Spawn => {
+            let Some(argv) = crate::quick_terminal::quick_terminal_argv_from_env() else {
+                tracing::warn!("no terminal emulator found for the quick terminal");
+                return;
+            };
+            let Some((program, args)) = argv.split_first() else {
+                return;
+            };
+            if let Err(error) = hyprlume_services::process::spawn_reaped(
+                std::process::Command::new(program).args(args),
+            ) {
+                tracing::warn!(%error, %program, "could not spawn quick terminal");
+            }
+        }
+        crate::quick_terminal::QuickTermDecision::Act(actions) => {
+            for action in actions {
+                send_compositor_action(action);
+            }
+        }
+    }
+}
+
 pub(crate) fn send_compositor_action(action: CompAction) {
     tokio::spawn(async move {
         if let Ok(client) = CompClient::from_env() {
@@ -2790,6 +2932,35 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let demo = state.demo;
     let bar_height = state.theme.metrics.bar_height;
+
+    // Session restore (#56): relaunch the saved apps once per
+    // (app, workspace) pair and remember the placements so each window is
+    // moved home as it appears. The session file is tiny; loading it here
+    // matches the launch-history load in `ShellState::new`.
+    let mut state = state;
+    if !demo && !preview && state.session_restore {
+        if let Some(saved) = crate::session::load_from(&crate::session::session_path()) {
+            let launches = crate::session::plan_launches(&saved.windows, &state.launcher.apps);
+            for launch in &launches {
+                match state
+                    .launcher
+                    .apps
+                    .iter()
+                    .find(|app| app.id == launch.desktop_id)
+                {
+                    Some(app) => {
+                        if let Err(error) = hyprlume_services::desktop::spawn_desktop_app(app) {
+                            tracing::warn!(%error, desktop_id = %launch.desktop_id, "session restore launch failed");
+                        }
+                    }
+                    None => {
+                        tracing::warn!(desktop_id = %launch.desktop_id, "session restore app vanished from the index")
+                    }
+                }
+            }
+            state.session_pending = saved.windows;
+        }
+    }
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Register bundled Instrument Serif so editorial sheet headings render crisply.
@@ -3061,6 +3232,24 @@ pub fn run(
             })
             .detach();
 
+            // Unity LauncherEntry badges/progress (#3): apps report counts
+            // and progress over the session bus; fold them into the model
+            // that `bar_workspaces` reads. No bus -> the worker exits quietly.
+            let (entry_tx, mut entry_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::launcher_entry::run(entry_tx));
+            let entry_model = model.clone();
+            cx.spawn(async move |cx| {
+                while let Some((key, entry)) = unbudgeted(entry_rx.recv()).await {
+                    cx.update(|cx| {
+                        entry_model.update(cx, |m, cx| {
+                            m.state.launcher_entries.insert(key, entry);
+                            cx.notify();
+                        })
+                    });
+                }
+            })
+            .detach();
+
             // Follow wallpaper changes made outside the launcher (config edits,
             // the settings app): re-show and recolor within a few seconds.
             let wall_model = model.clone();
@@ -3101,6 +3290,10 @@ pub fn run(
             let ipc_model = model.clone();
             cx.spawn(async move |cx| {
                 while let Some(command) = unbudgeted(rx.recv()).await {
+                    if command == crate::ipc::IpcCommand::ToggleQuickTerminal {
+                        cx.update(|cx| toggle_quick_terminal(&ipc_model, cx));
+                        continue;
+                    }
                     cx.update(|cx| {
                         ipc_model.update(cx, |m, cx| {
                             m.sheet_requested_at = Some(Instant::now());
@@ -3112,6 +3305,7 @@ pub fn run(
                                     m.state.open_sheet(crate::active_sheet_for(target));
                                 }
                                 crate::ipc::IpcCommand::Close => m.state.close_all_sheets(),
+                                crate::ipc::IpcCommand::ToggleQuickTerminal => {}
                             }
                             cx.notify();
                         });
@@ -3231,12 +3425,65 @@ pub fn run(
             let stream_model = model.clone();
             cx.spawn(async move |cx| {
                 while let Some(event) = unbudgeted(rx.recv()).await {
-                    let _ = cx.update(|cx| {
+                    // Session restore (#56): placement changes are saved
+                    // (off the UI thread below); restored windows are moved
+                    // home as they appear.
+                    let save_relevant = matches!(
+                        event,
+                        CompEvent::WindowsChanged { .. }
+                            | CompEvent::WindowOpenedOrChanged { .. }
+                            | CompEvent::WindowClosed { .. }
+                            | CompEvent::WorkspacesChanged { .. }
+                    );
+                    let applied = cx.update(|cx| {
                         stream_model.update(cx, |m, cx| {
                             m.state.comp.apply_event(event);
+                            let mut actions = Vec::new();
+                            let mut snapshot = None;
+                            if m.state.session_restore {
+                                if !m.state.session_pending.is_empty() {
+                                    let moves = crate::session::pending_moves(
+                                        &m.state.session_pending,
+                                        &m.state.comp,
+                                        &m.state.session_moved,
+                                    );
+                                    for (window_id, idx) in moves {
+                                        m.state.session_moved.insert(window_id);
+                                        actions.push(CompAction::MoveWindowToWorkspace {
+                                            window_id: Some(window_id),
+                                            reference: WorkspaceReference::Index(idx),
+                                            focus: false,
+                                        });
+                                    }
+                                }
+                                if save_relevant {
+                                    snapshot = Some(m.state.comp.clone());
+                                }
+                            }
                             cx.notify();
-                        });
+                            (actions, snapshot)
+                        })
                     });
+                    let (actions, snapshot) = applied;
+                    for action in actions {
+                        send_compositor_action(action);
+                    }
+                    if let Some(comp) = snapshot {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let session = crate::session::SessionFile::new(
+                                    crate::launch_history::now_secs(),
+                                    crate::session::snapshot(&comp),
+                                );
+                                if let Err(error) = crate::session::save_to(
+                                    &crate::session::session_path(),
+                                    &session,
+                                ) {
+                                    tracing::warn!(%error, "could not save session");
+                                }
+                            })
+                            .await;
+                    }
                 }
             })
             .detach();
@@ -3253,6 +3500,11 @@ mod tests {
         let two = ws_slot_width(2, false);
         assert_eq!(two, WS_PAD * 2.0 + 2.0 * WS_ICON + WS_ICON_GAP);
         assert!(ws_slot_width(3, true) > ws_slot_width(3, false));
+        // A named active slot is wider than the same slot unnamed (#5), and
+        // an empty named slot still fits its label.
+        assert!(ws_slot_width_named(1, false, Some("dev")) > ws_slot_width(1, false));
+        assert!(ws_slot_width_named(0, false, Some("research")) > WS_SLOT);
+        assert_eq!(ws_slot_width_named(2, false, None), two);
 
         let widths = [WS_SLOT, two, WS_SLOT];
         assert_eq!(ws_highlight_target(&widths, 0), (0.0, WS_SLOT));
