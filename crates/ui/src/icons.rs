@@ -137,6 +137,32 @@ pub const PACKAGE: &str = "\u{e129}";
 pub const ACTIVITY: &str = "\u{e038}";
 /// Lucide `video`: webcam.
 pub const VIDEO: &str = "\u{e1a5}";
+/// Lucide `cloud`.
+pub const CLOUD: &str = "\u{e088}";
+/// Lucide `cloud-sun`.
+pub const CLOUD_SUN: &str = "\u{e216}";
+/// Lucide `cloud-moon`.
+pub const CLOUD_MOON: &str = "\u{e215}";
+/// Lucide `cloud-rain`.
+pub const CLOUD_RAIN: &str = "\u{e08e}";
+/// Lucide `cloud-drizzle`.
+pub const CLOUD_DRIZZLE: &str = "\u{e08a}";
+/// Lucide `cloud-snow`.
+pub const CLOUD_SNOW: &str = "\u{e090}";
+/// Lucide `snowflake`.
+pub const SNOWFLAKE: &str = "\u{e165}";
+/// Lucide `cloud-lightning`.
+pub const CLOUD_LIGHTNING: &str = "\u{e08c}";
+/// Lucide `cloud-fog`.
+pub const CLOUD_FOG: &str = "\u{e214}";
+/// Lucide `wind`.
+pub const WIND: &str = "\u{e1b0}";
+/// Lucide `droplets`.
+pub const DROPLETS: &str = "\u{e0b5}";
+/// Lucide `sticky-note`.
+pub const STICKY_NOTE: &str = "\u{e303}";
+/// Lucide `scan-text`.
+pub const SCAN_TEXT: &str = "\u{e538}";
 
 #[cfg(test)]
 mod tests {

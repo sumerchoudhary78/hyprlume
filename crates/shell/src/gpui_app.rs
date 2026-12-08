@@ -91,10 +91,11 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
         ActiveSheet::Launcher(_) => gpui::size(px(624.0), px(424.0)),
         ActiveSheet::QuickSettings => gpui::size(px(crate::control_center::WIDTH), px(610.0)),
         ActiveSheet::Dashboard(tab) => match tab {
-            DashboardTab::Dashboard => gpui::size(px(760.0), px(520.0)),
+            DashboardTab::Dashboard => gpui::size(px(760.0), px(640.0)),
             DashboardTab::Media => gpui::size(px(700.0), px(500.0)),
             DashboardTab::Performance => gpui::size(px(720.0), px(480.0)),
             DashboardTab::System => gpui::size(px(760.0), px(540.0)),
+            DashboardTab::Weather => gpui::size(px(760.0), px(460.0)),
         },
         ActiveSheet::Sound => gpui::size(px(464.0), px(640.0)),
         ActiveSheet::Connections => gpui::size(px(480.0), px(610.0)),
@@ -1608,6 +1609,21 @@ impl Focusable for SheetHostView {
 impl SheetHostView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        // While the quick-notes card is editing, Esc just finishes editing
+        // instead of closing the drawer (the save debounce still flushes).
+        let notes_editing = matches!(
+            self.model.read(cx).state.active_sheet,
+            Some(ActiveSheet::Dashboard(_))
+        ) && self.model.read(cx).state.notes.editing;
+        if key == "escape" && notes_editing {
+            let model = self.model.clone();
+            self.model.update(cx, |m, cx| {
+                m.state.notes.set_editing(false);
+                cx.notify();
+            });
+            gpui_overlays::schedule_notes_save(&model, cx);
+            return;
+        }
         if key == "escape" {
             self.model.update(cx, |m, cx| {
                 m.state.close_all_sheets();
@@ -1712,6 +1728,44 @@ impl SheetHostView {
                 }
             },
             Some(ActiveSheet::Dashboard(tab)) => {
+                if self.model.read(cx).state.notes.editing {
+                    // Keys go to the scratchpad, not tab navigation.
+                    let model = self.model.clone();
+                    let changed = self.model.update(cx, |m, cx| {
+                        let notes = &mut m.state.notes;
+                        let changed = match key {
+                            "backspace" => notes.backspace(),
+                            "enter" => {
+                                notes.insert_newline();
+                                true
+                            }
+                            _ => {
+                                let mods = &event.keystroke.modifiers;
+                                match event.keystroke.key_char.as_deref() {
+                                    Some(ch)
+                                        if !mods.control
+                                            && !mods.alt
+                                            && !mods.platform
+                                            && !ch.is_empty()
+                                            && !ch.chars().any(char::is_control) =>
+                                    {
+                                        notes.push_str(ch);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            }
+                        };
+                        if changed {
+                            cx.notify();
+                        }
+                        changed
+                    });
+                    if changed {
+                        gpui_overlays::schedule_notes_save(&model, cx);
+                    }
+                    return;
+                }
                 let next = match key {
                     "left" | "up" => Some(DashboardTab::from_index(
                         (tab.index() + DashboardTab::ALL.len() - 1) % DashboardTab::ALL.len(),
@@ -1723,6 +1777,7 @@ impl SheetHostView {
                     "2" => Some(DashboardTab::Media),
                     "3" => Some(DashboardTab::Performance),
                     "4" => Some(DashboardTab::System),
+                    "5" => Some(DashboardTab::Weather),
                     _ => None,
                 };
                 if let Some(next) = next {
@@ -2744,6 +2799,8 @@ pub fn run(
         ]);
 
         let osd_active = Arc::new(AtomicBool::new(state.osd.is_some()));
+        let weather_config = state.weather_config.clone();
+        let calendar_sources = state.calendar_sources.clone();
         let (bar_wants, bar_wants_rx) = tokio::sync::watch::channel(state.bar_wants());
         let model = cx.new(|_| ShellModel {
             state,
@@ -2823,6 +2880,42 @@ pub fn run(
                 }
             })
             .detach();
+
+            // Weather tab: 30-minute Open-Meteo polls, only when a location
+            // is configured. The city (if any) is geocoded once by the worker.
+            if weather_config.is_configured() {
+                let mut forecasts = crate::weather::spawn_worker(weather_config);
+                let weather_model = model.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(snapshot) = unbudgeted(forecasts.recv()).await {
+                        cx.update(|cx| {
+                            weather_model.update(cx, |m, cx| {
+                                m.state.weather = Some(snapshot);
+                                cx.notify();
+                            })
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            // Calendar events under the Dashboard calendar: reload the
+            // configured .ics files/URLs every 30 minutes, wake only on change.
+            if !calendar_sources.is_empty() {
+                let mut loads = crate::calendar::spawn_worker(calendar_sources);
+                let calendar_model = model.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(events) = unbudgeted(loads.recv()).await {
+                        cx.update(|cx| {
+                            calendar_model.update(cx, |m, cx| {
+                                m.state.calendar_events = events;
+                                cx.notify();
+                            })
+                        });
+                    }
+                })
+                .detach();
+            }
         } else {
             drop(bar_wants_rx);
         }

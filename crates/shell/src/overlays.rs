@@ -22,15 +22,17 @@ pub enum DashboardTab {
     Media,
     Performance,
     System,
+    Weather,
 }
 
 impl DashboardTab {
     /// Every segment, in the order the segmented glass tab bar renders them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Dashboard,
         Self::Media,
         Self::Performance,
         Self::System,
+        Self::Weather,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -39,6 +41,7 @@ impl DashboardTab {
             Self::Media => "Media",
             Self::Performance => "Performance",
             Self::System => "System",
+            Self::Weather => "Weather",
         }
     }
 
@@ -48,6 +51,7 @@ impl DashboardTab {
             Self::Media => 1,
             Self::Performance => 2,
             Self::System => 3,
+            Self::Weather => 4,
         }
     }
 
@@ -56,6 +60,7 @@ impl DashboardTab {
             1 => Self::Media,
             2 => Self::Performance,
             3 => Self::System,
+            4 => Self::Weather,
             _ => Self::Dashboard,
         }
     }
@@ -730,11 +735,35 @@ pub struct RemovableDriveItem {
 pub struct ToolsOverlayState {
     pub clipboard_history: Vec<String>,
     pub drives: Vec<RemovableDriveItem>,
+    /// `grim` + `slurp` + `tesseract` + `wl-copy` all present: the
+    /// "Text from screenshot" (OCR) action only shows then.
+    pub ocr_available: bool,
+    /// `wf-recorder` installed: real recording is possible.
+    pub recording_available: bool,
+    /// `ffmpeg` installed: the GIF export toggle only shows then.
+    pub ffmpeg_available: bool,
+    /// Record the microphone along with the screen (next recording).
+    pub record_mic: bool,
+    /// Export a GIF when the recording stops.
+    pub record_as_gif: bool,
+    /// PID of the running recorder, while recording.
+    pub recorder_pid: Option<u32>,
+    /// File the running (or last) recording is being written to.
+    pub recording_path: Option<std::path::PathBuf>,
+    /// `satty` or `swappy` installed: the annotate toggle only shows then.
+    pub editor_available: bool,
+    /// Open the screenshot in the annotation editor right after capture.
+    pub annotate_after_capture: bool,
 }
 
 impl ToolsOverlayState {
     pub fn sample() -> Self {
         Self {
+            ocr_available: true,
+            recording_available: true,
+            ffmpeg_available: true,
+            editor_available: true,
+            annotate_after_capture: true,
             clipboard_history: vec![
                 "cargo build --release -p hyprlume-shell --features gpui-backend".into(),
                 "hyprlume-shell --demo --open quick-settings".into(),
@@ -754,7 +783,35 @@ impl ToolsOverlayState {
                     mounted: false,
                 },
             ],
+            ..Default::default()
         }
+    }
+
+    /// Flip the microphone toggle for the next recording; returns its new
+    /// state. Ignored while a recording is running (the recorder was
+    /// already started with the previous choice).
+    pub fn toggle_record_mic(&mut self) -> bool {
+        if self.recorder_pid.is_some() {
+            return self.record_mic;
+        }
+        self.record_mic = !self.record_mic;
+        self.record_mic
+    }
+
+    /// Flip the GIF-export toggle; returns its new state. Like the
+    /// microphone toggle it only applies to the next recording.
+    pub fn toggle_record_as_gif(&mut self) -> bool {
+        if self.recorder_pid.is_some() {
+            return self.record_as_gif;
+        }
+        self.record_as_gif = !self.record_as_gif;
+        self.record_as_gif
+    }
+
+    /// Flip the annotate-after-capture toggle; returns its new state.
+    pub fn toggle_annotate(&mut self) -> bool {
+        self.annotate_after_capture = !self.annotate_after_capture;
+        self.annotate_after_capture
     }
 
     pub fn toggle_drive_mount(&mut self, id: &str) -> Option<bool> {
@@ -943,6 +1000,26 @@ mod tests {
                 "spawn systemctl poweroff"
             ]
         );
+    }
+
+    #[test]
+    fn recording_toggles_apply_to_the_next_recording_only() {
+        let mut tools = ToolsOverlayState::sample();
+        assert!(!tools.record_mic && !tools.record_as_gif);
+
+        assert!(tools.toggle_record_mic());
+        assert!(tools.toggle_record_as_gif());
+        assert!(!tools.toggle_record_mic());
+
+        // While the recorder runs, toggles are locked to its settings.
+        tools.recorder_pid = Some(42);
+        assert!(!tools.toggle_record_mic());
+        assert!(tools.toggle_record_as_gif());
+        assert!(!tools.record_mic && tools.record_as_gif);
+
+        // The annotate toggle is independent of recording.
+        assert!(!tools.toggle_annotate());
+        assert!(tools.toggle_annotate());
     }
 
     #[test]

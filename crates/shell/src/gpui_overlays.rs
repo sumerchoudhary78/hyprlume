@@ -1913,12 +1913,14 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
     let theme = &state.theme;
     let clip_items = state.overlays.tools.clipboard_history.clone();
     let drives = state.overlays.tools.drives.clone();
+    let ocr_available = state.overlays.tools.ocr_available;
     let empty_hint = |glyph: &'static str, text: &'static str| empty_state(theme, glyph, text);
     let clip_empty = clip_items.is_empty();
     let drives_empty = drives.is_empty();
 
     let model_shot = model.clone();
     let model_rec = model.clone();
+    let model_ocr = model.clone();
 
     let mut clip_list = div().flex().flex_col().gap(px(6.0));
     for entry in clip_items.into_iter().take(4) {
@@ -2097,6 +2099,57 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
         );
     }
 
+    // Recording options for the *next* recording: microphone capture and
+    // GIF export. The GIF chip only appears when ffmpeg can do the export.
+    let show_rec_toggles = state.overlays.tools.recording_available
+        || state.overlays.tools.ffmpeg_available
+        || state.overlays.tools.editor_available;
+    let mut rec_toggles = div().flex().flex_wrap().gap(px(8.0));
+    if state.overlays.tools.recording_available {
+        let model_mic = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(theme, "Microphone", state.overlays.tools.record_mic).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_mic.update(cx, |m, cx| {
+                        m.state.overlays.tools.toggle_record_mic();
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+    }
+    if state.overlays.tools.ffmpeg_available {
+        let model_gif = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(theme, "GIF output", state.overlays.tools.record_as_gif).on_mouse_down(
+                MouseButton::Left,
+                move |_, _, cx| {
+                    model_gif.update(cx, |m, cx| {
+                        m.state.overlays.tools.toggle_record_as_gif();
+                        cx.notify();
+                    });
+                },
+            ),
+        );
+    }
+    if state.overlays.tools.editor_available {
+        let model_annotate = model.clone();
+        rec_toggles = rec_toggles.child(
+            chip(
+                theme,
+                "Annotate",
+                state.overlays.tools.annotate_after_capture,
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                model_annotate.update(cx, |m, cx| {
+                    m.state.overlays.tools.toggle_annotate();
+                    cx.notify();
+                });
+            }),
+        );
+    }
+
     glass_surface(theme)
         .w(px(SHEET_WIDTH))
         .p(px(18.0))
@@ -2140,12 +2193,32 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                                             .file_name()
                                             .map(|name| name.to_string_lossy().into_owned())
                                             .unwrap_or_else(|| path.display().to_string());
-                                        OsdFeedback::show(
-                                            "Capture",
-                                            format!("Saved {name}"),
-                                            "capture",
-                                            None,
-                                        )
+                                        // Optional annotate step: hand the PNG
+                                        // to satty/swappy when toggled on.
+                                        let detail = if model_task
+                                            .read(cx)
+                                            .state
+                                            .overlays
+                                            .tools
+                                            .annotate_after_capture
+                                        {
+                                            match crate::live::screenshot_editor() {
+                                                Some(editor) => {
+                                                    match crate::live::launch_editor(editor, path) {
+                                                        Ok(()) => {
+                                                            format!(
+                                                                "Saved {name} \u{00b7} {editor}"
+                                                            )
+                                                        }
+                                                        Err(_) => format!("Saved {name}"),
+                                                    }
+                                                }
+                                                None => format!("Saved {name}"),
+                                            }
+                                        } else {
+                                            format!("Saved {name}")
+                                        };
+                                        OsdFeedback::show("Capture", detail, "capture", None)
                                     }
                                     Err(error) => {
                                         tracing::warn!(%error, "screenshot failed");
@@ -2163,27 +2236,164 @@ pub fn render_tools(model: &Entity<ShellModel>, cx: &mut Context<SheetHostView>)
                         .detach();
                     },
                 ))
-                .child(caldera_button(theme, "Record screen", false).on_mouse_down(
+                .child(
+                    caldera_button(
+                        theme,
+                        if state.overlays.tools.recorder_pid.is_some() || state.recording {
+                            "Stop recording"
+                        } else {
+                            "Record screen"
+                        },
+                        state.overlays.tools.recorder_pid.is_some() || state.recording,
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let (demo, pid, path, mic, gif) = {
+                            let tools = &model_rec.read(cx).state.overlays.tools;
+                            (
+                                model_rec.read(cx).state.demo,
+                                tools.recorder_pid,
+                                tools.recording_path.clone(),
+                                tools.record_mic,
+                                tools.record_as_gif,
+                            )
+                        };
+                        if demo {
+                            let rec = model_rec.update(cx, |m, cx| {
+                                m.state.recording = !m.state.recording;
+                                cx.notify();
+                                m.state.recording
+                            });
+                            ShellModel::show_osd(
+                                &model_rec,
+                                OsdFeedback::show(
+                                    "Recorder",
+                                    if rec { "Recording active" } else { "Stopped" },
+                                    "capture",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        if let (Some(pid), Some(path)) = (pid, path) {
+                            // SIGINT finalizes the file; the GIF export (if
+                            // toggled) runs right after, still off-thread.
+                            spawn_backend(
+                                model_rec.clone(),
+                                cx,
+                                move || crate::live::finish_recording(pid, &path, gif),
+                                |m, result| {
+                                    m.state.overlays.tools.recorder_pid = None;
+                                    m.state.overlays.tools.recording_path = None;
+                                    m.state.recording = false;
+                                    match result {
+                                        Ok(final_path) => {
+                                            let name = final_path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| {
+                                                    final_path.display().to_string()
+                                                });
+                                            Some(OsdFeedback::show(
+                                                "Recording saved",
+                                                name,
+                                                "capture",
+                                                None,
+                                            ))
+                                        }
+                                        Err(error) => Some(OsdFeedback::show(
+                                            "Recording issue",
+                                            error,
+                                            "capture",
+                                            None,
+                                        )),
+                                    }
+                                },
+                            );
+                            return;
+                        }
+                        // Dismiss the sheet so it is not recorded, then start
+                        // the recorder with the toggled options.
+                        model_rec.update(cx, |m, cx| {
+                            m.state.close_all_sheets();
+                            cx.notify();
+                        });
+                        ShellModel::sync_sheet_window(&model_rec, cx);
+                        spawn_backend(
+                            model_rec.clone(),
+                            cx,
+                            move || crate::live::start_recording(mic),
+                            move |m, result| match result {
+                                Ok((pid, path)) => {
+                                    m.state.overlays.tools.recorder_pid = Some(pid);
+                                    m.state.overlays.tools.recording_path = Some(path);
+                                    m.state.recording = true;
+                                    let detail = match (mic, gif) {
+                                        (true, true) => "With microphone \u{00b7} GIF on stop",
+                                        (true, false) => "With microphone",
+                                        (false, true) => "GIF on stop",
+                                        (false, false) => "Screen only",
+                                    };
+                                    Some(OsdFeedback::show("Recording", detail, "capture", None))
+                                }
+                                Err(error) => Some(OsdFeedback::show(
+                                    "Recording failed",
+                                    error,
+                                    "capture",
+                                    None,
+                                )),
+                            },
+                        );
+                    }),
+                ),
+        )
+        .when(show_rec_toggles, |el| el.child(rec_toggles))
+        .when(ocr_available, |el| {
+            el.child(div().flex().gap(px(8.0)).child(
+                caldera_button(theme, "Text from screenshot", false).on_mouse_down(
                     MouseButton::Left,
                     move |_, _, cx| {
-                        let rec = model_rec.update(cx, |m, cx| {
-                            m.state.recording = !m.state.recording;
+                        if model_ocr.read(cx).state.demo {
+                            ShellModel::show_osd(
+                                &model_ocr,
+                                OsdFeedback::show(
+                                    "Text copied",
+                                    "Recognized text is on the clipboard (demo)",
+                                    "clipboard",
+                                    None,
+                                ),
+                                cx,
+                            );
+                            return;
+                        }
+                        // Dismiss the sheet first so the region selector
+                        // and capture never include it.
+                        model_ocr.update(cx, |m, cx| {
+                            m.state.close_all_sheets();
                             cx.notify();
-                            m.state.recording
                         });
-                        ShellModel::show_osd(
-                            &model_rec,
-                            OsdFeedback::show(
-                                "Recorder",
-                                if rec { "Recording active" } else { "Stopped" },
-                                "capture",
-                                None,
-                            ),
+                        ShellModel::sync_sheet_window(&model_ocr, cx);
+                        spawn_backend(
+                            model_ocr.clone(),
                             cx,
+                            crate::live::capture_region_ocr,
+                            |_model, result| match result {
+                                Ok(text) => Some(OsdFeedback::show(
+                                    "Text copied",
+                                    crate::live::ocr_preview(&text, 64),
+                                    "clipboard",
+                                    None,
+                                )),
+                                Err(error) if error.contains("cancelled") => None,
+                                Err(error) => {
+                                    Some(OsdFeedback::show("OCR failed", error, "clipboard", None))
+                                }
+                            },
                         );
                     },
-                )),
-        )
+                ),
+            ))
+        })
         .child(
             div()
                 .flex()
@@ -2834,28 +3044,104 @@ fn dashboard_calendar_card(model: &Entity<ShellModel>, cx: &Context<SheetHostVie
         weeks = weeks.child(row);
     }
 
-    card.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
+    let mut card = card
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(theme.typography.editorial)
+                        .text_size(px(theme.typography.title))
+                        .text_color(color(theme.ink))
+                        .child(format!("{} {}", calendar.month_name, calendar.year)),
+                )
+                .child(micro_label(
+                    &theme,
+                    calendar
+                        .today
+                        .map(|day| format!("TODAY {day}"))
+                        .unwrap_or_else(|| format!("{:02}", calendar.month)),
+                )),
+        )
+        .child(weekdays)
+        .child(weeks);
+
+    // Events under the grid: today's list when the month knows its today,
+    // otherwise the next few upcoming. Only shown when sources are
+    // configured (or demo data is seeded), so unconfigured shells stay clean.
+    let state = &model.read(cx).state;
+    let show_events =
+        state.demo || !state.calendar_sources.is_empty() || !state.calendar_events.is_empty();
+    if show_events {
+        let (label, day_events): (&str, Vec<&crate::calendar::CalendarEvent>) = match calendar.today
+        {
+            Some(day) => (
+                "TODAY",
+                crate::calendar::events_on(
+                    &state.calendar_events,
+                    (calendar.year, calendar.month, day),
+                ),
+            ),
+            None => (
+                "UPCOMING",
+                crate::calendar::upcoming(
+                    &state.calendar_events,
+                    (calendar.year, calendar.month, 1),
+                    3,
+                ),
+            ),
+        };
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        if day_events.is_empty() {
+            list = list.child(
                 div()
-                    .font_family(theme.typography.editorial)
-                    .text_size(px(theme.typography.title))
-                    .text_color(color(theme.ink))
-                    .child(format!("{} {}", calendar.month_name, calendar.year)),
-            )
-            .child(micro_label(
-                &theme,
-                calendar
-                    .today
-                    .map(|day| format!("TODAY {day}"))
-                    .unwrap_or_else(|| format!("{:02}", calendar.month)),
-            )),
-    )
-    .child(weekdays)
-    .child(weeks)
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_faint))
+                    .child("No events"),
+            );
+        } else {
+            for event in day_events.into_iter().take(4) {
+                let mut title = event.title.clone();
+                if let Some(location) = &event.location {
+                    title.push_str(" \u{00b7} ");
+                    title.push_str(location);
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(52.0))
+                                .flex_none()
+                                .font_family(theme.typography.mono)
+                                .text_size(px(theme.typography.micro))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.accent))
+                                .child(event.when_label().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(theme.typography.caption))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(color(theme.ink_dim))
+                                .child(title),
+                        ),
+                );
+            }
+        }
+        card = card
+            .child(div().py(px(2.0)).child(section_divider(&theme)))
+            .child(micro_label(&theme, format!("EVENTS \u{00b7} {label}")))
+            .child(list);
+    }
+
+    card
 }
 
 /// Now Playing card: MPRIS identity, title/artist, transport controls and
@@ -3109,6 +3395,154 @@ fn dashboard_toggles(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         )
 }
 
+/// Debounce window for scratchpad saves: a save only lands when no newer
+/// keystroke has bumped the generation in the meantime. 600 ms feels
+/// instant but collapses a typing burst into one file write.
+const NOTES_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// Schedule a debounced notes save on the background executor. Called after
+/// every edit keystroke; superseded timers no-op via the generation check,
+/// so the file is written once, shortly after typing pauses.
+pub(crate) fn schedule_notes_save(model: &Entity<ShellModel>, cx: &mut gpui::App) {
+    let (generation, text, path, demo) = {
+        let state = &model.read(cx).state;
+        (
+            state.notes.generation,
+            state.notes.text.clone(),
+            crate::notes::notes_path(),
+            state.demo,
+        )
+    };
+    if demo {
+        return;
+    }
+    let model_task = model.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(NOTES_SAVE_DEBOUNCE).await;
+        let still_current = cx.update(|cx| {
+            model_task.update(cx, |m, _| {
+                m.state.notes.generation == generation && !m.state.demo
+            })
+        });
+        if !still_current {
+            return;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async move { crate::notes::save_notes(&path, &text) })
+            .await;
+        if let Err(error) = result {
+            cx.update(|cx| {
+                ShellModel::show_osd(
+                    &model_task,
+                    OsdFeedback::show("Notes failed", error, "notes", None),
+                    cx,
+                );
+            });
+        }
+    })
+    .detach();
+}
+
+/// Quick-notes scratchpad card: persisted plain text, click Edit to type
+/// (the sheet key handler routes keys here while editing; Esc finishes).
+fn notes_card(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = state.theme.clone();
+    let editing = state.notes.editing;
+    let model_edit = model.clone();
+    let model_card = model.clone();
+
+    let (lines, more) = crate::notes::preview_lines(&state.notes.text);
+    let mut body = div().flex().flex_col().gap(px(1.0));
+    if state.notes.is_empty() {
+        body = body.child(
+            div()
+                .text_size(px(theme.typography.caption))
+                .text_color(color(theme.ink_faint))
+                .child(if editing {
+                    "Type your note\u{2026} Esc to finish."
+                } else {
+                    "Nothing here yet. Click Edit and start typing."
+                }),
+        );
+    } else {
+        for line in lines {
+            body = body.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(color(theme.ink_dim))
+                    .child(if line.is_empty() {
+                        "\u{00a0}".to_owned()
+                    } else {
+                        line
+                    }),
+            );
+        }
+        if more {
+            body = body.child(
+                div()
+                    .text_size(px(theme.typography.caption))
+                    .text_color(color(theme.ink_faint))
+                    .child("\u{2026}"),
+            );
+        }
+    }
+
+    let mut panel = frosted_panel(&theme)
+        .p(px(14.0))
+        .border_color(color(theme.divider));
+    if editing {
+        panel = panel.border_color(color(theme.accent));
+    }
+    panel
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            if !model_card.read(cx).state.notes.editing {
+                model_card.update(cx, |m, cx| {
+                    m.state.notes.set_editing(true);
+                    cx.notify();
+                });
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_color(color(theme.accent)).child(icon(
+                    &theme,
+                    icons::STICKY_NOTE,
+                    16.0,
+                )))
+                .child(micro_label(&theme, "QUICK NOTES"))
+                .child(div().flex_1())
+                .child(
+                    chip(&theme, if editing { "Done" } else { "Edit" }, editing).on_mouse_down(
+                        MouseButton::Left,
+                        move |event, _, cx| {
+                            cx.stop_propagation();
+                            let _ = event;
+                            let now_editing = model_edit.update(cx, |m, cx| {
+                                let next = !m.state.notes.editing;
+                                m.state.notes.set_editing(next);
+                                cx.notify();
+                                next
+                            });
+                            if !now_editing && !model_edit.read(cx).state.demo {
+                                schedule_notes_save(&model_edit, cx);
+                            }
+                        },
+                    ),
+                ),
+        )
+        .child(body)
+}
+
 /// Volume and brightness pill sliders.
 fn dashboard_sliders(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
     div()
@@ -3151,6 +3585,7 @@ fn render_dashboard_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>)
                 )
                 .child(dashboard_calendar_card(model, cx)),
         )
+        .child(notes_card(model, cx))
         .child(dashboard_toggles(model, cx))
         .child(dashboard_sliders(model, cx))
 }
@@ -3890,12 +4325,184 @@ fn render_system_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) ->
         .child(appearance_panel(model, cx))
 }
 
+/// Rounded whole degrees for a temperature readout.
+fn whole_degrees(celsius: f64) -> i32 {
+    celsius.round() as i32
+}
+
+/// Weather segment: current conditions card over a 7-day strip (Open-Meteo).
+fn render_weather_tab(model: &Entity<ShellModel>, cx: &Context<SheetHostView>) -> gpui::Div {
+    let state = &model.read(cx).state;
+    let theme = state.theme.clone();
+    let snapshot = state.weather.clone();
+
+    let Some(snapshot) = snapshot else {
+        let detail = if state.weather_config.is_configured() {
+            "Weather unavailable. Check your connection; it retries every 30 minutes."
+        } else {
+            "Set a city or latitude/longitude under [preferences.weather] in config.toml."
+        };
+        return div().flex().flex_col().gap(px(12.0)).w_full().child(
+            frosted_panel(&theme)
+                .p(px(14.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(icon(&theme, icons::CLOUD, 22.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.title))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.ink))
+                                .child("No weather yet"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.caption))
+                                .text_color(color(theme.ink_dim))
+                                .child(detail),
+                        ),
+                ),
+        );
+    };
+
+    let mut week = div().flex().gap(px(8.0)).w_full();
+    for day in &snapshot.daily {
+        week = week.child(
+            frosted_panel(&theme)
+                .flex_1()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(format!(
+                            "{} {}",
+                            crate::weather::weekday_label(&day.date),
+                            crate::weather::day_of_month(&day.date)
+                        )),
+                )
+                .child(div().text_color(color(theme.accent)).child(icon(
+                    &theme,
+                    crate::weather::condition_icon(day.weather_code, true),
+                    18.0,
+                )))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.caption))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color(theme.ink))
+                        .child(format!(
+                            "{}\u{00b0} / {}\u{00b0}",
+                            whole_degrees(day.temp_max_c),
+                            whole_degrees(day.temp_min_c)
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child(crate::weather::condition_label(day.weather_code, true)),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .w_full()
+        .child(
+            frosted_panel(&theme)
+                .p(px(16.0))
+                .flex()
+                .items_center()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .size(px(64.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color(theme.accent_tint))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(color(theme.accent))
+                        .child(icon(&theme, snapshot.condition_icon(), 30.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.headline * 2.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .line_height(px(theme.typography.headline * 2.2))
+                                .text_color(color(theme.ink))
+                                .child(format!("{}\u{00b0}C", whole_degrees(snapshot.temp_c))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.typography.label))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color(theme.ink_dim))
+                                .child(snapshot.condition_label()),
+                        )
+                        .child(micro_label(&theme, snapshot.location.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(chip(
+                            &theme,
+                            format!(
+                                "Feels like {}\u{00b0}",
+                                whole_degrees(snapshot.feels_like_c)
+                            ),
+                            false,
+                        ))
+                        .child(chip(
+                            &theme,
+                            format!("Humidity {}%", snapshot.humidity_percent),
+                            false,
+                        ))
+                        .child(chip(
+                            &theme,
+                            format!("Wind {} km/h", whole_degrees(snapshot.wind_kph)),
+                            false,
+                        )),
+                ),
+        )
+        .child(micro_label(&theme, "7-DAY FORECAST"))
+        .child(week)
+        .child(micro_label(
+            &theme,
+            "Open-Meteo \u{00b7} updates every 30 minutes",
+        ))
+}
+
 /// Top-Center Morphing Liquid Glass Dashboard Drawer.
 ///
-/// One drawer surface, four segments: the hero Dashboard (clock, calendar,
-/// media, jewel toggles, luminous sliders), Media, Performance telemetry and
-/// the System hub. Every segment shares the segmented glass header and morphs
-/// the existing sheet window in place.
+/// One drawer surface, five segments: the hero Dashboard (clock, calendar,
+/// media, jewel toggles, luminous sliders), Media, Performance telemetry,
+/// the System hub and Weather. Every segment shares the segmented glass
+/// header and morphs the existing sheet window in place.
 pub fn render_dashboard(
     model: &Entity<ShellModel>,
     tab: DashboardTab,
@@ -3906,6 +4513,7 @@ pub fn render_dashboard(
         DashboardTab::Media => render_media_tab(model, cx),
         DashboardTab::Performance => render_performance_tab(model, cx),
         DashboardTab::System => render_system_tab(model, cx),
+        DashboardTab::Weather => render_weather_tab(model, cx),
     };
     let theme = model.read(cx).state.theme.clone();
 
@@ -3949,5 +4557,14 @@ mod tests {
             Some("0:30".to_owned())
         );
         assert_eq!(track_position_note(None, Some(120_000_000)), None);
+    }
+
+    #[test]
+    fn temperatures_round_to_whole_degrees() {
+        assert_eq!(whole_degrees(6.4), 6);
+        assert_eq!(whole_degrees(6.6), 7);
+        assert_eq!(whole_degrees(-3.5), -4);
+        assert_eq!(whole_degrees(-3.6), -4);
+        assert_eq!(whole_degrees(0.0), 0);
     }
 }

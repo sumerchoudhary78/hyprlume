@@ -951,6 +951,16 @@ pub struct ShellState {
     pub bar_status: crate::bar_status::BarStatus,
     /// Pending package updates; `None` until checked or when unsupported.
     pub updates: Option<crate::updates::UpdateCount>,
+    /// Latest Open-Meteo snapshot for the Weather tab; `None` until fetched.
+    pub weather: Option<crate::weather::WeatherSnapshot>,
+    /// Configured weather location (`[preferences.weather]`), set at startup.
+    pub weather_config: hyprlume_services::config::Weather,
+    /// Dashboard scratchpad (`~/.local/share/hyprlume/notes.txt`).
+    pub notes: crate::notes::NotesState,
+    /// Events parsed from `[preferences.calendar]` sources, under the calendar.
+    pub calendar_events: Vec<crate::calendar::CalendarEvent>,
+    /// Configured calendar sources, set at startup.
+    pub calendar_sources: Vec<String>,
     /// `[preferences.notifications]`: scheduled Focus windows + allow-list.
     pub notification_prefs: hyprlume_services::config::Notifications,
     /// Local UTC offset (seconds) sampled at startup for Focus windows.
@@ -1180,11 +1190,21 @@ impl ShellState {
         } else {
             crate::quick_settings::QuickSettingsState::default()
         };
-        let overlays = if demo {
+        let mut overlays = if demo {
             crate::overlays::OverlayStates::sample()
         } else {
             crate::overlays::OverlayStates::default()
         };
+        if !demo {
+            // Metadata only (PATH stat scan): hides OCR/recording options
+            // where their tools are missing. Never shells out, so
+            // construction stays cheap.
+            overlays.tools.ocr_available = crate::live::ocr_available();
+            overlays.tools.recording_available = crate::live::available("wf-recorder");
+            overlays.tools.ffmpeg_available = crate::live::available("ffmpeg");
+            overlays.tools.editor_available = crate::live::screenshot_editor().is_some();
+            overlays.tools.annotate_after_capture = overlays.tools.editor_available;
+        }
         let unread_notifications = overlays.notifications.items.len();
         // Demo seeds a fixed December 2026 grid; live computes the current
         // month from the system clock without shelling out (the telemetry
@@ -1249,6 +1269,19 @@ impl ShellState {
                 Default::default()
             },
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
+            weather: demo.then_some(crate::weather::sample_snapshot()),
+            weather_config: Default::default(),
+            notes: if demo {
+                crate::notes::NotesState::sample()
+            } else {
+                crate::notes::NotesState::new(crate::notes::load_notes(&crate::notes::notes_path()))
+            },
+            calendar_events: if demo {
+                crate::calendar::sample_events()
+            } else {
+                Vec::new()
+            },
+            calendar_sources: Vec::new(),
             notification_prefs: Default::default(),
             tz_offset_secs: 0,
             night_light: Default::default(),
@@ -1260,6 +1293,7 @@ impl ShellState {
     pub fn close_all_sheets(&mut self) {
         self.launcher.close();
         self.quick_settings.close();
+        self.notes.editing = false;
         self.overlays.power.pending_confirm = None;
         self.active_sheet = None;
     }

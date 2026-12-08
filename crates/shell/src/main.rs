@@ -7,6 +7,8 @@ mod backends;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod bar_status;
 mod calc;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod calendar;
 mod emoji;
 #[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
 mod filesearch;
@@ -16,6 +18,8 @@ mod ipc;
 mod keybindings;
 mod launch_history;
 mod live;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod notes;
 mod overlays;
 mod quick_settings;
 mod regressions;
@@ -25,6 +29,8 @@ mod telemetry;
 mod updates;
 #[cfg(feature = "gpui-backend")]
 mod visualizer;
+#[cfg_attr(not(feature = "gpui-backend"), allow(dead_code))]
+mod weather;
 
 #[cfg(feature = "gpui-backend")]
 mod control_center;
@@ -248,6 +254,8 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
+    shell_state.weather_config = config.preferences.weather.clone();
+    shell_state.calendar_sources = config.preferences.calendar.sources.clone();
     shell_state.launcher.quick_keys = config.preferences.quick_keys.clone();
     shell_state.notification_prefs = config.preferences.notifications.clone();
     shell_state.tz_offset_secs = live::local_utc_offset_secs();

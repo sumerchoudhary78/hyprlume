@@ -12,12 +12,92 @@ pub struct Preferences {
     pub input: super::Input,
     pub desktop: super::DesktopPreferences,
     pub bar: Bar,
+    pub weather: Weather,
+    pub calendar: Calendar,
     /// Quick Keys (#12): launcher alias -> shell command or URL.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quick_keys: BTreeMap<String, String>,
     pub notifications: Notifications,
     pub night_light: NightLight,
     pub control_center: ControlCenter,
+}
+
+/// Calendar event sources shown under the Dashboard calendar.
+///
+/// Each entry is a local `.ics` path (`~` expands to `$HOME`; Evolution Data
+/// Server keeps calendars as plain `.ics` files, so listing one of those
+/// works too) or an `http(s)://` URL fetched in the background.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Calendar {
+    pub sources: Vec<String>,
+}
+
+impl Calendar {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.sources.len() <= 32,
+            "At most 32 calendar sources can be listed"
+        );
+        for source in &self.sources {
+            ensure!(
+                !source.trim().is_empty()
+                    && source.len() <= 512
+                    && !source.chars().any(|c| c.is_control() || c == '\0'),
+                "Calendar sources must be short, non-empty paths or URLs"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Where the Dashboard weather tab gets its forecast (Open-Meteo, no API key).
+///
+/// Set either coordinates or a city name. A city is geocoded once per session
+/// via Open-Meteo's geocoding API; both unset leaves the tab showing how to
+/// configure it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Weather {
+    pub city: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+impl Weather {
+    /// Whether a forecast location is configured at all.
+    pub fn is_configured(&self) -> bool {
+        self.city
+            .as_deref()
+            .is_some_and(|city| !city.trim().is_empty())
+            || (self.latitude.is_some() && self.longitude.is_some())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(city) = &self.city {
+            ensure!(
+                !city.trim().is_empty() && city.len() <= 80 && !city.chars().any(char::is_control),
+                "Weather city must be a short, non-empty name"
+            );
+        }
+        ensure!(
+            self.latitude.is_some() == self.longitude.is_some(),
+            "Weather latitude and longitude must be set together"
+        );
+        if let Some(latitude) = self.latitude {
+            ensure!(
+                latitude.is_finite() && (-90.0..=90.0).contains(&latitude),
+                "Weather latitude must be between -90 and 90"
+            );
+        }
+        if let Some(longitude) = self.longitude {
+            ensure!(
+                longitude.is_finite() && (-180.0..=180.0).contains(&longitude),
+                "Weather longitude must be between -180 and 180"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Scheduled Focus (do-not-disturb) windows and the apps allowed to break
@@ -598,6 +678,8 @@ impl Preferences {
         self.input.validate()?;
         self.desktop.validate()?;
         self.bar.validate()?;
+        self.weather.validate()?;
+        self.calendar.validate()?;
         self.control_center.validate()?;
         self.night_light.validate()?;
         self.notifications.validate()?;
@@ -841,5 +923,62 @@ mod bar_tests {
             vec![BarModule::SystemGraphs, BarModule::Clock]
         );
         assert!(toml::from_str::<Preferences>("[bar]\nleft = [\"dock\"]\n").is_err());
+    }
+
+    #[test]
+    fn weather_location_parses_and_validates() {
+        use super::Weather;
+        let prefs: Preferences =
+            toml::from_str("[weather]\ncity = \"Berlin\"\nlatitude = 52.52\nlongitude = 13.41\n")
+                .expect("weather prefs");
+        assert!(prefs.weather.is_configured());
+        assert_eq!(prefs.weather.city.as_deref(), Some("Berlin"));
+        assert!(prefs.validate().is_ok());
+
+        // Missing section: unconfigured, still valid (existing configs load).
+        let prefs: Preferences = toml::from_str("").expect("empty prefs");
+        assert!(!prefs.weather.is_configured());
+        assert!(prefs.validate().is_ok());
+
+        // Half a coordinate pair, out-of-range values and blank cities fail.
+        for bad in [
+            "[weather]\nlatitude = 52.52\n",
+            "[weather]\nlatitude = 91.0\nlongitude = 13.41\n",
+            "[weather]\nlatitude = 52.52\nlongitude = -181.0\n",
+            "[weather]\ncity = \"  \"\n",
+        ] {
+            let prefs: Preferences = toml::from_str(bad).expect("weather prefs");
+            assert!(prefs.validate().is_err(), "{bad}");
+        }
+        assert_eq!(Weather::default(), Weather::default());
+    }
+
+    #[test]
+    fn calendar_sources_parse_and_validate() {
+        let prefs: Preferences = toml::from_str(
+            "[calendar]\nsources = [\"~/work.ics\", \"https://example.com/cal.ics\"]\n",
+        )
+        .expect("calendar prefs");
+        assert_eq!(prefs.calendar.sources.len(), 2);
+        assert!(prefs.validate().is_ok());
+
+        let prefs: Preferences = toml::from_str("").expect("empty prefs");
+        assert!(prefs.calendar.sources.is_empty());
+        assert!(prefs.validate().is_ok());
+
+        for bad in [
+            "[calendar]\nsources = [\"\"]\n",
+            "[calendar]\nsources = [\"  \"]\n",
+        ] {
+            let prefs: Preferences = toml::from_str(bad).expect("calendar prefs");
+            assert!(prefs.validate().is_err(), "{bad}");
+        }
+        let many = Preferences {
+            calendar: super::super::Calendar {
+                sources: (0..33).map(|i| format!("cal{i}.ics")).collect(),
+            },
+            ..Default::default()
+        };
+        assert!(many.validate().is_err());
     }
 }
