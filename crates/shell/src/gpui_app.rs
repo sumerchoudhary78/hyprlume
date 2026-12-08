@@ -102,7 +102,7 @@ fn sheet_dimensions(sheet: ActiveSheet) -> gpui::Size<gpui::Pixels> {
         ActiveSheet::Power => gpui::size(px(448.0), px(400.0)),
         ActiveSheet::Tools => gpui::size(px(480.0), px(492.0)),
         ActiveSheet::Tray => gpui::size(px(424.0), px(258.0)),
-        ActiveSheet::Settings => gpui::size(px(480.0), px(520.0)),
+        ActiveSheet::Settings => gpui::size(px(480.0), px(690.0)),
         ActiveSheet::WindowMenu => gpui::size(px(gpui_overlays::WINDOW_MENU_WIDTH), px(420.0)),
     }
 }

@@ -4,8 +4,8 @@ mod input;
 mod preferences;
 pub use input::Input;
 pub use preferences::{
-    parse_hhmm, Accent, Appearance, Bar, BarModule, Idle, NightLight, Preferences, Services,
-    Shortcuts,
+    parse_hhmm, Accent, Appearance, Bar, BarModule, CcTile, ControlCenter, Idle, NightLight,
+    Preferences, Services, Shortcuts,
 };
 
 use anyhow::{bail, Context, Result};

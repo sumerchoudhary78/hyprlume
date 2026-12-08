@@ -246,6 +246,7 @@ async fn main() -> Result<()> {
 
     let mut shell_state = ShellState::new(cli.demo, theme, comp, apps);
     shell_state.bar = config.preferences.bar.clone();
+    shell_state.cc_tiles = config.preferences.control_center.tiles.clone();
     shell_state.night_light = config.preferences.night_light.clone();
     if !cli.demo {
         shell_state.quick_settings.night_light_available = backends::night_light_tool().is_some();

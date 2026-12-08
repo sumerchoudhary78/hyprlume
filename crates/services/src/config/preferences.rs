@@ -12,6 +12,72 @@ pub struct Preferences {
     pub desktop: super::DesktopPreferences,
     pub bar: Bar,
     pub night_light: NightLight,
+    pub control_center: ControlCenter,
+}
+
+/// One toggle tile of the Control Center (`[preferences.control_center]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CcTile {
+    Focus,
+    Capture,
+    NightLight,
+    KeepAwake,
+    DarkMode,
+}
+
+impl CcTile {
+    /// Every tile, in default display order.
+    pub const ALL: [Self; 5] = [
+        Self::Focus,
+        Self::Capture,
+        Self::NightLight,
+        Self::KeepAwake,
+        Self::DarkMode,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Focus => "Focus",
+            Self::Capture => "Capture",
+            Self::NightLight => "Night light",
+            Self::KeepAwake => "Keep awake",
+            Self::DarkMode => "Dark mode",
+        }
+    }
+}
+
+/// Which Control Center tiles show, top-to-bottom / left-to-right.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlCenter {
+    pub tiles: Vec<CcTile>,
+}
+
+impl Default for ControlCenter {
+    fn default() -> Self {
+        Self {
+            tiles: CcTile::ALL.to_vec(),
+        }
+    }
+}
+
+impl ControlCenter {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for tile in &self.tiles {
+            ensure!(
+                seen.insert(*tile),
+                "{} appears more than once in the Control Center",
+                tile.label()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn shows(&self, tile: CcTile) -> bool {
+        self.tiles.contains(&tile)
+    }
 }
 
 /// Fixed-time warm-colour schedule (`[preferences.night_light]`), applied by
@@ -311,6 +377,7 @@ impl Preferences {
         self.input.validate()?;
         self.desktop.validate()?;
         self.bar.validate()?;
+        self.control_center.validate()?;
         self.night_light.validate()?;
         ensure!(
             self.appearance.scale.is_finite() && (0.85..=1.2).contains(&self.appearance.scale),
@@ -432,6 +499,32 @@ mod bar_tests {
         .expect("night light prefs");
         assert_eq!(prefs.night_light.temperature, 3000);
         assert!(prefs.night_light.is_night_at(22 * 60));
+    }
+
+    #[test]
+    fn control_center_tiles_parse_validate_and_dedupe() {
+        use super::{CcTile, ControlCenter};
+        let cc = ControlCenter::default();
+        assert!(cc.validate().is_ok());
+        assert_eq!(cc.tiles, CcTile::ALL.to_vec());
+        for tile in CcTile::ALL {
+            assert!(cc.shows(tile), "{tile:?}");
+            assert!(!tile.label().is_empty());
+        }
+
+        let dup = ControlCenter {
+            tiles: vec![CcTile::Focus, CcTile::Focus],
+        };
+        assert!(dup.validate().is_err());
+
+        let prefs: Preferences =
+            toml::from_str("[control_center]\ntiles = [\"dark_mode\", \"focus\"]\n")
+                .expect("control center prefs");
+        assert_eq!(
+            prefs.control_center.tiles,
+            [CcTile::DarkMode, CcTile::Focus]
+        );
+        assert!(toml::from_str::<Preferences>("[control_center]\ntiles = [\"dock\"]\n").is_err());
     }
 
     #[test]

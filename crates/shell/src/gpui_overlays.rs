@@ -14,7 +14,7 @@ use crate::overlays::{
     workspace_chips, ActiveSheet, DashboardTab, PendingPowerAction, PowerProfileKind,
     WindowMenuChoice,
 };
-use crate::state::OsdFeedback;
+use crate::state::{OsdFeedback, ShellState};
 use gpui::{
     div, prelude::FluentBuilder, px, Context, Entity, InteractiveElement, MouseButton,
     ParentElement, Styled,
@@ -105,6 +105,36 @@ fn toggle_bar_module(
         model.clone(),
         cx,
         move || crate::backends::persist_bar(bar),
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "Settings failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
+/// Show/hide or reorder one Control Center tile, then save the layout.
+fn mutate_cc_tiles(
+    model: &Entity<ShellModel>,
+    mutate: impl FnOnce(&mut ShellState),
+    cx: &mut gpui::App,
+) {
+    let (demo, tiles) = model.update(cx, |m, cx| {
+        mutate(&mut m.state);
+        cx.notify();
+        (m.state.demo, m.state.cc_tiles.clone())
+    });
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_control_center(tiles),
         |_model, result| match result {
             Ok(()) => None,
             Err(error) => Some(OsdFeedback::show(
@@ -2241,6 +2271,52 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
         );
     }
 
+    // Control Center tiles (#18): toggle chips plus reorder arrows; the
+    // visible order is the order rows render here.
+    let mut cc_rows = div().flex().flex_col().gap(px(6.0));
+    for tile in hyprlume_services::config::CcTile::ALL {
+        let visible = state.cc_tile_visible(tile);
+        let model_t = model.clone();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .child(chip(theme, tile.label(), visible).on_mouse_down(
+                        MouseButton::Left,
+                        move |_, _, cx| {
+                            mutate_cc_tiles(
+                                &model_t,
+                                |s| {
+                                    let on = !s.cc_tile_visible(tile);
+                                    s.set_cc_tile(tile, on);
+                                },
+                                cx,
+                            );
+                        },
+                    )),
+            );
+        if visible {
+            let model_l = model.clone();
+            let model_r = model.clone();
+            row = row
+                .child(
+                    icon_button(theme, "‹").on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        mutate_cc_tiles(&model_l, |s| s.move_cc_tile(tile, -1), cx);
+                    }),
+                )
+                .child(icon_button(theme, "›").on_mouse_down(
+                    MouseButton::Left,
+                    move |_, _, cx| {
+                        mutate_cc_tiles(&model_r, |s| s.move_cc_tile(tile, 1), cx);
+                    },
+                ));
+        }
+        cc_rows = cc_rows.child(row);
+    }
+
     let model_fx = model.clone();
     let model_hc = model.clone();
 
@@ -2284,6 +2360,20 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("TOP BAR"),
                 )
                 .child(bar_modules),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("CONTROL CENTER"),
+                )
+                .child(cc_rows),
         )
         .child(
             div()

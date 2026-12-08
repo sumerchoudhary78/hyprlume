@@ -13,7 +13,7 @@ use crate::overlays::{
     BluetoothDeviceItem, PowerProfileKind, RemovableDriveItem, VpnConnectionItem,
 };
 use hyprlume_services::audio::{parse_wpctl_volume, AppStream, AudioDevice, MediaPlayer};
-use hyprlume_services::config::{Accent, AppColor, Config, NightLight};
+use hyprlume_services::config::{Accent, AppColor, CcTile, Config, NightLight};
 use serde::Deserialize;
 use std::{
     io::{Read, Write},
@@ -1403,6 +1403,18 @@ pub fn persist_dark_mode(dark: bool) -> Result<(), String> {
         ensure_command(&output, "gsettings set")?;
     }
     Ok(())
+}
+
+/// Persist the Control Center tile list (visibility and order).
+pub fn persist_control_center(tiles: Vec<CcTile>) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.control_center.tiles = tiles;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid control center: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
 }
 
 /// Persist the top bar's module layout.

@@ -606,6 +606,8 @@ pub struct ShellState {
     pub night_light: hyprlume_services::config::NightLight,
     /// Local minutes since midnight, refreshed by telemetry (720 = noon at boot).
     pub local_minutes: u16,
+    /// Visible Control Center tiles, in display order (`[preferences.control_center]`).
+    pub cc_tiles: Vec<hyprlume_services::config::CcTile>,
 }
 
 /// Most app icons one workspace shows in the bar.
@@ -649,7 +651,7 @@ enum BarSection {
     Right,
 }
 
-use hyprlume_services::config::BarModule;
+use hyprlume_services::config::{BarModule, CcTile};
 
 impl ShellState {
     /// Show or hide one bar module. A module switched on returns to its
@@ -680,6 +682,52 @@ impl ShellState {
             .position(|m| rank(m) > rank(&module))
             .unwrap_or(section.len());
         section.insert(at, module);
+    }
+
+    /// Whether a Control Center tile is currently shown.
+    pub fn cc_tile_visible(&self, tile: CcTile) -> bool {
+        self.cc_tiles.contains(&tile)
+    }
+
+    /// Show or hide one Control Center tile. A tile switched on returns to
+    /// its default-order position relative to the visible tiles.
+    pub fn set_cc_tile(&mut self, tile: CcTile, on: bool) {
+        if !on {
+            self.cc_tiles.retain(|t| *t != tile);
+            return;
+        }
+        if self.cc_tile_visible(tile) {
+            return;
+        }
+        let rank = |t: &CcTile| {
+            CcTile::ALL
+                .iter()
+                .position(|o| o == t)
+                .unwrap_or(usize::MAX)
+        };
+        let at = self
+            .cc_tiles
+            .iter()
+            .position(|t| rank(t) > rank(&tile))
+            .unwrap_or(self.cc_tiles.len());
+        self.cc_tiles.insert(at, tile);
+    }
+
+    /// Reorder one visible tile by `delta` slots (clamped); hidden tiles and
+    /// zero deltas are no-ops.
+    pub fn move_cc_tile(&mut self, tile: CcTile, delta: isize) {
+        let Some(from) = self.cc_tiles.iter().position(|t| *t == tile) else {
+            return;
+        };
+        if delta == 0 || self.cc_tiles.len() < 2 {
+            return;
+        }
+        let to = (from as isize + delta).clamp(0, self.cc_tiles.len() as isize - 1) as usize;
+        if to == from {
+            return;
+        }
+        let tile = self.cc_tiles.remove(from);
+        self.cc_tiles.insert(to, tile);
     }
 
     /// Workspace slots for the bar: `1..=max(highest, BAR_WS_MIN_SLOTS)`,
@@ -839,6 +887,7 @@ impl ShellState {
             updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
             night_light: Default::default(),
             local_minutes: 12 * 60,
+            cc_tiles: hyprlume_services::config::CcTile::ALL.to_vec(),
         }
     }
 
@@ -1386,6 +1435,41 @@ mod bar_module_tests {
 
         s.set_bar_module(BarModule::SystemGraphs, false);
         assert_eq!(s.bar, Bar::default());
+    }
+
+    #[test]
+    fn control_center_tiles_add_remove_and_reorder() {
+        use hyprlume_services::config::CcTile;
+        let mut s = state();
+        assert_eq!(s.cc_tiles, CcTile::ALL.to_vec());
+
+        s.set_cc_tile(CcTile::KeepAwake, false);
+        assert!(!s.cc_tile_visible(CcTile::KeepAwake));
+        assert_eq!(s.cc_tiles.len(), 4);
+        // Re-adding returns it to its default-order slot, never duplicated.
+        s.set_cc_tile(CcTile::KeepAwake, true);
+        s.set_cc_tile(CcTile::KeepAwake, true);
+        assert_eq!(s.cc_tiles, CcTile::ALL.to_vec());
+
+        s.move_cc_tile(CcTile::DarkMode, -2);
+        assert_eq!(s.cc_tiles[2], CcTile::DarkMode);
+        s.move_cc_tile(CcTile::DarkMode, -99);
+        assert_eq!(s.cc_tiles[0], CcTile::DarkMode, "clamped to the front");
+        s.move_cc_tile(CcTile::DarkMode, 99);
+        assert_eq!(
+            s.cc_tiles.last(),
+            Some(&CcTile::DarkMode),
+            "clamped to the end"
+        );
+        s.move_cc_tile(CcTile::Focus, 0);
+        let before = s.cc_tiles.clone();
+        s.set_cc_tile(CcTile::Focus, false);
+        s.move_cc_tile(CcTile::Focus, 1);
+        assert_eq!(
+            s.cc_tiles.len(),
+            before.len() - 1,
+            "moving a hidden tile is a no-op"
+        );
     }
 
     #[test]
