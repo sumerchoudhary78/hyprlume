@@ -306,6 +306,11 @@ impl Store {
             }
         }
         let mut signals = Vec::new();
+        if popup {
+            if let Some(sound) = self.focus.sound_for(input.urgency.min(2)) {
+                signals.push(Signal::Sound(sound.to_owned()));
+            }
+        }
         if self.records.len() > MAX_ITEMS {
             let removed = self.records.pop().unwrap();
             if removed.notice.active {

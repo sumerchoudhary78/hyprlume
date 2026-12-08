@@ -132,6 +132,16 @@ pub(super) struct RawImage {
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Signal {
-    Closed { owner: String, id: u32, reason: u32 },
-    Action { owner: String, id: u32, key: String },
+    Closed {
+        owner: String,
+        id: u32,
+        reason: u32,
+    },
+    Action {
+        owner: String,
+        id: u32,
+        key: String,
+    },
+    /// Play this configured popup sound (name or file path).
+    Sound(String),
 }

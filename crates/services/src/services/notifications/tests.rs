@@ -386,6 +386,58 @@ fn malformed_images_drop_only_the_image_not_the_notification() {
 }
 
 #[test]
+fn popup_sounds_follow_urgency_and_silence() {
+    use crate::config::Notifications as FocusConfig;
+    let mut store = Store::default();
+    store.configure_focus(
+        FocusConfig {
+            sound_normal: Some("message-new-instant".into()),
+            sound_critical: Some("/usr/share/sounds/alert.ogg".into()),
+            ..FocusConfig::default()
+        },
+        0,
+    );
+    let now = Instant::now();
+    let (_, signals) = store.receive(":1.1", incoming(0), now).unwrap();
+    assert_eq!(signals, vec![Signal::Sound("message-new-instant".into())]);
+    let critical = Incoming {
+        urgency: 2,
+        ..incoming(-1)
+    };
+    let (_, signals) = store.receive(":1.1", critical, now).unwrap();
+    assert!(signals.contains(&Signal::Sound("/usr/share/sounds/alert.ogg".into())));
+
+    // Commands: names go to canberra -i, files to pw-play first.
+    assert_eq!(
+        super::sound_commands("dialog-warning"),
+        vec![(
+            "canberra-gtk-play".to_owned(),
+            vec!["-i".to_owned(), "dialog-warning".to_owned()]
+        )]
+    );
+    let file_cmds = super::sound_commands("/tmp/pop.wav");
+    assert_eq!(file_cmds[0].0, "pw-play");
+    assert_eq!(file_cmds[1].0, "canberra-gtk-play");
+
+    // No popup (DND on) means no sound, even when configured.
+    store.request(Request::Dnd { enabled: true }).unwrap();
+    let (_, signals) = store.receive(":1.1", incoming(0), now).unwrap();
+    assert!(signals.is_empty());
+
+    // Unconfigured urgency stays silent.
+    let mut quiet = Store::default();
+    quiet.configure_focus(
+        FocusConfig {
+            sound_low: Some("low".into()),
+            ..FocusConfig::default()
+        },
+        0,
+    );
+    let (_, signals) = quiet.receive(":1.1", incoming(0), now).unwrap();
+    assert!(signals.is_empty(), "normal urgency has no sound configured");
+}
+
+#[test]
 fn scheduled_focus_silences_popups_except_allow_listed_apps() {
     use crate::config::{FocusWindow, Notifications as FocusConfig};
     let mut store = Store::default();
@@ -397,6 +449,7 @@ fn scheduled_focus_silences_popups_except_allow_listed_apps() {
                 days: Vec::new(),
             }],
             focus_allow_list: vec!["Signal".into()],
+            ..FocusConfig::default()
         },
         0,
     );

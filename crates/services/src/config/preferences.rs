@@ -33,6 +33,13 @@ pub struct Notifications {
     /// App names (case-insensitive) whose notifications still pop up
     /// while a Focus window is active.
     pub focus_allow_list: Vec<String>,
+    /// Optional popup sound per urgency (#35), off by default. Either a
+    /// libcanberra sound-event name (e.g. `"dialog-warning"`, played via
+    /// `canberra-gtk-play -i`) or a path to an audio file (played via
+    /// `pw-play`). Still requires the player binary to be installed.
+    pub sound_low: Option<String>,
+    pub sound_normal: Option<String>,
+    pub sound_critical: Option<String>,
 }
 
 impl Notifications {
@@ -68,6 +75,17 @@ impl Notifications {
                 "Focus allow-list entries must be short app names"
             );
         }
+        for sound in [&self.sound_low, &self.sound_normal, &self.sound_critical]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                !sound.trim().is_empty()
+                    && sound.len() <= 512
+                    && !sound.chars().any(char::is_control),
+                "Notification sounds must be sound-event names or file paths"
+            );
+        }
         Ok(())
     }
 
@@ -77,6 +95,17 @@ impl Notifications {
         self.focus_windows
             .iter()
             .any(|window| window.active_at(weekday, minute))
+    }
+
+    /// The configured popup sound for `urgency` (0 low, 1 normal,
+    /// 2 critical), if any.
+    pub fn sound_for(&self, urgency: u8) -> Option<&str> {
+        let sound = match urgency {
+            0 => &self.sound_low,
+            2.. => &self.sound_critical,
+            _ => &self.sound_normal,
+        };
+        sound.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
     /// Whether `app_name` may pop up while Focus is active.

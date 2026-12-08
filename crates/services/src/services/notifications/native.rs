@@ -236,6 +236,8 @@ pub(super) async fn emit(connection: &Connection, signals: Vec<Signal>) -> Resul
                     )
                     .await?
             }
+            // Sounds are played by the controller, not over D-Bus.
+            Signal::Sound(_) => {}
             Signal::Action { owner, id, key } => {
                 connection
                     .emit_signal(
