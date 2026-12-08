@@ -45,6 +45,25 @@ pub struct BarStatus {
     pub caps_lock: bool,
 }
 
+impl BarStatus {
+    /// Plausible readings for `--demo`.
+    pub fn sample() -> Self {
+        let mut status = Self::default();
+        for i in 0..HISTORY {
+            let t = i as f32 / 6.0;
+            status
+                .cpu
+                .push(22.0 + 14.0 * t.sin() + 6.0 * (t * 2.7).cos());
+            status.memory.push(46.0 + 3.0 * (t / 3.0).sin());
+            status
+                .network
+                .push((180_000.0 * (t * 1.3).sin().max(0.0)).max(2_000.0));
+        }
+        status.mic_in_use = true;
+        status
+    }
+}
+
 /// Aggregate CPU jiffies from the first line of `/proc/stat`: (busy, total).
 pub fn parse_proc_stat(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
@@ -173,9 +192,12 @@ pub struct Wants {
     pub graphs: bool,
     pub privacy: bool,
     pub caps_lock: bool,
+    /// Pending-updates checks (slow; see [`crate::updates`]).
+    pub updates: bool,
 }
 
 impl Wants {
+    /// Whether the fast sampler has anything to do.
     pub fn any(self) -> bool {
         self.graphs || self.privacy || self.caps_lock
     }
@@ -228,6 +250,96 @@ impl Sampler {
             status.caps_lock = read_caps_lock();
         }
     }
+}
+
+/// Caps Lock is polled this often (a sysfs read), so the indicator feels live.
+const CAPS_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Run the sampler on the tokio runtime. A new [`BarStatus`] is sent only when
+/// a reading changed; with nothing wanted the task sleeps until `wants` does.
+pub fn spawn_worker(
+    mut wants: tokio::sync::watch::Receiver<Wants>,
+) -> tokio::sync::mpsc::UnboundedReceiver<BarStatus> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut status = BarStatus::default();
+        let mut sampler = Sampler::default();
+        let mut last_slow: Option<std::time::Instant> = None;
+        loop {
+            let want = *wants.borrow_and_update();
+            if !want.any() {
+                if wants.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let mut next = status.clone();
+            if want.caps_lock {
+                next.caps_lock = read_caps_lock();
+            }
+            let slow_due = last_slow.is_none_or(|at| at.elapsed() >= SAMPLE_INTERVAL);
+            if slow_due && (want.graphs || want.privacy) {
+                last_slow = Some(std::time::Instant::now());
+                let slow = Wants {
+                    caps_lock: false,
+                    ..want
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    sampler.sample(&mut next, slow);
+                    (sampler, next)
+                })
+                .await;
+                match result {
+                    Ok((s, n)) => {
+                        sampler = s;
+                        next = n;
+                    }
+                    Err(_) => return,
+                }
+            }
+            if next != status {
+                status = next;
+                if tx.send(status.clone()).is_err() {
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(CAPS_INTERVAL) => {}
+                changed = wants.changed() => if changed.is_err() { return },
+            }
+        }
+    });
+    rx
+}
+
+/// Compact keyboard-layout badge: `English (US)` -> `EN`, `German` -> `DE`
+/// for the common XKB names, otherwise the first two letters.
+pub fn layout_badge(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    const KNOWN: [(&str, &str); 14] = [
+        ("english", "EN"),
+        ("german", "DE"),
+        ("french", "FR"),
+        ("spanish", "ES"),
+        ("italian", "IT"),
+        ("portuguese", "PT"),
+        ("russian", "RU"),
+        ("ukrainian", "UK"),
+        ("polish", "PL"),
+        ("dutch", "NL"),
+        ("swedish", "SV"),
+        ("japanese", "JA"),
+        ("hindi", "HI"),
+        ("arabic", "AR"),
+    ];
+    if let Some((_, code)) = KNOWN.iter().find(|(lang, _)| lower.starts_with(lang)) {
+        return (*code).to_owned();
+    }
+    name.chars()
+        .filter(|c| c.is_alphabetic())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 /// Short rate label: `0 B/s`, `12 KB/s`, `3.4 MB/s`.
@@ -299,6 +411,14 @@ mod tests {
         assert_eq!(s.points.len(), HISTORY);
         assert_eq!(s.points.front().copied(), Some(5.0));
         assert_eq!(s.last(), Some((HISTORY + 4) as f32));
+    }
+
+    #[test]
+    fn layout_badges_are_short_codes() {
+        assert_eq!(layout_badge("English (US)"), "EN");
+        assert_eq!(layout_badge("German (no dead keys)"), "DE");
+        assert_eq!(layout_badge("Czech"), "CZ");
+        assert_eq!(layout_badge(""), "");
     }
 
     #[test]

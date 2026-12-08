@@ -603,8 +603,6 @@ pub fn desktop_app_argv(app: &AppEntry) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-/// Launch `app` fully detached: no shell, null stdin/stdout/stderr and no
-/// waiting, so closing the shell never kills the launched application.
 /// First letter of every word: "visual studio code" -> "vsc".
 fn initials(name: &str) -> String {
     name.split(|c: char| !c.is_alphanumeric())
@@ -612,6 +610,8 @@ fn initials(name: &str) -> String {
         .collect()
 }
 
+/// Launch `app` fully detached: no shell, null stdin/stdout/stderr and no
+/// waiting, so closing the shell never kills the launched application.
 pub fn spawn_desktop_app(app: &AppEntry) -> Result<(), String> {
     spawn_detached(&desktop_app_argv(app)?)
 }

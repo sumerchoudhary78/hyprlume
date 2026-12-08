@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Top bar: each workspace shows its apps' icons (click one to focus that
+  window), and the active-workspace highlight stretches between slots.
+- New bar indicators: microphone, camera and screen-sharing privacy dots,
+  keyboard layout and Caps Lock, pending updates (repo + AUR; click to
+  upgrade in a terminal), and optional CPU/memory/network sparklines.
+- Customisable bar: switch modules on and off in Settings → Top bar, or set
+  their order in `[preferences.bar]` (`left`, `center`, `right`).
+- Window menu from the app name: fullscreen, float/tile, maximize or center
+  the column, move to a workspace, close.
+- Control Center: power profile control and an output-device switcher.
+- Launcher: `:` emoji picker, desktop actions (e.g. "New private window")
+  and a `?` keybinding cheat sheet.
+- Fixed slider percentages being unreadable where the fill edge crosses them.
+
 ## 2.6.0 — 2026-12-09
 
 - macOS-style touchpad (hyprlume-comp v2.6.0): workspaces sit side by side;

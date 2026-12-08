@@ -121,6 +121,17 @@ pub fn resolve(symbol: &str) -> Option<&str> {
     }
 }
 
+/// Lucide `screen-share`.
+pub const SCREEN_SHARE: &str = "\u{e14f}";
+/// Lucide `arrow-big-up-dash`: Caps Lock.
+pub const CAPS_LOCK: &str = "\u{e420}";
+/// Lucide `package`.
+pub const PACKAGE: &str = "\u{e129}";
+/// Lucide `activity`.
+pub const ACTIVITY: &str = "\u{e038}";
+/// Lucide `video`: webcam.
+pub const VIDEO: &str = "\u{e1a5}";
+
 #[cfg(test)]
 mod tests {
     use super::*;

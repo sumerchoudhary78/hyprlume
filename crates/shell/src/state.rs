@@ -281,18 +281,23 @@ impl LauncherState {
     /// Human name for a window's `app_id`: the matching desktop entry's name
     /// (`google-chrome` -> "Google Chrome"), else the id's last segment with a
     /// capital (`org.gnome.Nautilus` -> "Nautilus").
-    pub fn app_display_name(&self, app_id: &str) -> String {
+    /// The desktop entry for a window's `app_id` (exact id, then last
+    /// reverse-DNS component).
+    pub fn app_for_id(&self, app_id: &str) -> Option<&AppEntry> {
         let wanted = app_id.trim().to_ascii_lowercase();
         let stem = |id: &str| id.trim_end_matches(".desktop").to_ascii_lowercase();
         let last = |id: &str| id.rsplit('.').next().unwrap_or(id).to_owned();
-        if let Some(app) = self
-            .apps
+        self.apps
             .iter()
             .find(|a| stem(&a.id) == wanted)
             .or_else(|| self.apps.iter().find(|a| last(&stem(&a.id)) == wanted))
-        {
+    }
+
+    pub fn app_display_name(&self, app_id: &str) -> String {
+        if let Some(app) = self.app_for_id(app_id) {
             return app.name.clone();
         }
+        let last = |id: &str| id.rsplit('.').next().unwrap_or(id).to_owned();
         let tail = last(app_id.trim());
         let mut chars = tail.chars();
         match chars.next() {
@@ -591,9 +596,171 @@ pub struct ShellState {
     pub clock_label: String,
     pub system: SystemMetrics,
     pub calendar: Option<crate::live::MonthCalendar>,
+    /// Which modules the top bar shows (`[preferences.bar]`).
+    pub bar: hyprlume_services::config::Bar,
+    /// Fast readings for the bar's graph, privacy and Caps Lock modules.
+    pub bar_status: crate::bar_status::BarStatus,
+    /// Pending package updates; `None` until checked or when unsupported.
+    pub updates: Option<crate::updates::UpdateCount>,
 }
 
+/// Most app icons one workspace shows in the bar.
+pub const BAR_WS_MAX_APPS: usize = 3;
+/// The bar always offers at least this many workspace slots.
+pub const BAR_WS_MIN_SLOTS: u8 = 4;
+
+/// One app on a workspace, as the bar draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarWorkspaceApp {
+    /// Window to focus when the icon is clicked (the app's leftmost one).
+    pub window_id: u64,
+    /// Icon name from the desktop entry, else the `app_id` itself.
+    pub icon: Option<String>,
+    pub name: String,
+}
+
+/// One workspace slot of the bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarWorkspace {
+    pub idx: u8,
+    pub active: bool,
+    pub apps: Vec<BarWorkspaceApp>,
+    /// Distinct apps beyond [`BAR_WS_MAX_APPS`].
+    pub more: usize,
+}
+
+/// Section a module goes back into when it is switched on in Settings.
+fn default_section(module: BarModule) -> BarSection {
+    match module {
+        BarModule::Launcher | BarModule::Workspaces | BarModule::FocusedApp => BarSection::Left,
+        BarModule::Clock => BarSection::Center,
+        _ => BarSection::Right,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarSection {
+    Left,
+    Center,
+    Right,
+}
+
+use hyprlume_services::config::BarModule;
+
 impl ShellState {
+    /// Show or hide one bar module. A module switched on returns to its
+    /// default section, in its default order relative to the modules there.
+    pub fn set_bar_module(&mut self, module: BarModule, on: bool) {
+        if !on {
+            for section in [
+                &mut self.bar.left,
+                &mut self.bar.center,
+                &mut self.bar.right,
+            ] {
+                section.retain(|m| *m != module);
+            }
+            return;
+        }
+        if self.bar.shows(module) {
+            return;
+        }
+        let order = BarModule::ALL;
+        let rank = |m: &BarModule| order.iter().position(|o| o == m).unwrap_or(usize::MAX);
+        let section = match default_section(module) {
+            BarSection::Left => &mut self.bar.left,
+            BarSection::Center => &mut self.bar.center,
+            BarSection::Right => &mut self.bar.right,
+        };
+        let at = section
+            .iter()
+            .position(|m| rank(m) > rank(&module))
+            .unwrap_or(section.len());
+        section.insert(at, module);
+    }
+
+    /// Workspace slots for the bar: `1..=max(highest, BAR_WS_MIN_SLOTS)`,
+    /// each with its distinct apps in column order (floating windows last).
+    pub fn bar_workspaces(&self) -> Vec<BarWorkspace> {
+        let highest = self
+            .comp
+            .workspaces
+            .iter()
+            .map(|ws| ws.idx)
+            .max()
+            .unwrap_or(0)
+            .max(BAR_WS_MIN_SLOTS);
+        let active = self
+            .comp
+            .workspaces
+            .iter()
+            .find(|ws| ws.is_active)
+            .map(|ws| ws.idx)
+            .unwrap_or(1);
+        (1..=highest)
+            .map(|idx| {
+                let mut windows = self
+                    .comp
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.idx == idx)
+                    .map(|ws| self.comp.windows_on(ws.id))
+                    .unwrap_or_default();
+                windows.sort_by_key(|w| {
+                    (
+                        w.layout
+                            .pos_in_scrolling_layout
+                            .unwrap_or((usize::MAX, usize::MAX)),
+                        w.id,
+                    )
+                });
+                let mut apps: Vec<BarWorkspaceApp> = Vec::new();
+                let mut seen: Vec<String> = Vec::new();
+                for window in windows {
+                    let key = window
+                        .app_id
+                        .clone()
+                        .unwrap_or_else(|| format!("window-{}", window.id));
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key.clone());
+                    let entry = window
+                        .app_id
+                        .as_deref()
+                        .and_then(|id| self.launcher.app_for_id(id));
+                    apps.push(BarWorkspaceApp {
+                        window_id: window.id,
+                        icon: entry
+                            .and_then(|e| e.icon.clone())
+                            .or_else(|| window.app_id.clone()),
+                        name: match window.app_id.as_deref() {
+                            Some(id) => self.launcher.app_display_name(id),
+                            None => window.display_title().to_owned(),
+                        },
+                    });
+                }
+                let more = apps.len().saturating_sub(BAR_WS_MAX_APPS);
+                apps.truncate(BAR_WS_MAX_APPS);
+                BarWorkspace {
+                    idx,
+                    active: idx == active,
+                    apps,
+                    more,
+                }
+            })
+            .collect()
+    }
+
+    /// Which fast readings the shown modules need.
+    pub fn bar_wants(&self) -> crate::bar_status::Wants {
+        crate::bar_status::Wants {
+            graphs: self.bar.shows(BarModule::SystemGraphs),
+            privacy: self.bar.shows(BarModule::Privacy),
+            caps_lock: self.bar.shows(BarModule::KeyboardLayout),
+            updates: self.bar.shows(BarModule::Updates),
+        }
+    }
+
     pub fn new(demo: bool, theme: CalderaTheme, comp: CompState, apps: Vec<AppEntry>) -> Self {
         let audio = if demo {
             AudioState::sample()
@@ -659,6 +826,13 @@ impl ShellState {
             clock_label: "12:00".into(),
             system,
             calendar,
+            bar: Default::default(),
+            bar_status: if demo {
+                crate::bar_status::BarStatus::sample()
+            } else {
+                Default::default()
+            },
+            updates: demo.then_some(crate::updates::UpdateCount { repo: 7, aur: 2 }),
         }
     }
 
@@ -1117,5 +1291,128 @@ mod launcher_command_tests {
             1,
             "recent emoji appears once, at the front"
         );
+    }
+}
+
+#[cfg(test)]
+mod bar_module_tests {
+    use super::*;
+    use hyprlume_services::config::Bar;
+
+    fn state() -> ShellState {
+        ShellState::new(
+            true,
+            hyprlume_ui::CalderaTheme::default(),
+            CompState::default(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn toggling_a_module_returns_it_to_its_default_place() {
+        let mut s = state();
+        assert_eq!(s.bar, Bar::default());
+        s.set_bar_module(BarModule::SystemGraphs, true);
+        // Graphs rank before privacy, so they lead the right section.
+        assert_eq!(s.bar.right.first(), Some(&BarModule::SystemGraphs));
+        s.set_bar_module(BarModule::SystemGraphs, true);
+        assert!(s.bar.validate().is_ok(), "never added twice");
+
+        s.set_bar_module(BarModule::Clock, false);
+        assert!(s.bar.center.is_empty());
+        s.set_bar_module(BarModule::Clock, true);
+        assert_eq!(s.bar.center, vec![BarModule::Clock]);
+
+        s.set_bar_module(BarModule::SystemGraphs, false);
+        assert_eq!(s.bar, Bar::default());
+    }
+
+    #[test]
+    fn readings_are_only_wanted_for_shown_modules() {
+        let mut s = state();
+        let wants = s.bar_wants();
+        assert!(!wants.graphs && wants.privacy && wants.caps_lock);
+        s.set_bar_module(BarModule::Privacy, false);
+        s.set_bar_module(BarModule::KeyboardLayout, false);
+        assert!(!s.bar_wants().any());
+    }
+}
+
+#[cfg(test)]
+mod bar_workspace_tests {
+    use super::*;
+    use hyprlume_comp_client::{Window, WindowLayout, Workspace};
+
+    fn ws(id: u64, idx: u8, active: bool) -> Workspace {
+        Workspace {
+            id,
+            idx,
+            is_active: active,
+            ..Default::default()
+        }
+    }
+
+    fn win(id: u64, ws: u64, app: &str, column: Option<usize>) -> Window {
+        Window {
+            id,
+            app_id: Some(app.into()),
+            workspace_id: Some(ws),
+            layout: WindowLayout {
+                pos_in_scrolling_layout: column.map(|c| (c, 1)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn slots_list_distinct_apps_in_column_order() {
+        let comp = CompState {
+            workspaces: vec![ws(10, 1, false), ws(20, 2, true), ws(30, 6, false)],
+            windows: vec![
+                win(1, 10, "foot", Some(2)),
+                win(2, 10, "firefox", Some(1)),
+                win(3, 10, "foot", Some(3)),
+                win(4, 10, "mpv", None),
+                win(5, 10, "code", Some(4)),
+                win(6, 20, "foot", Some(1)),
+            ],
+            ..Default::default()
+        };
+        let state = ShellState::new(
+            false,
+            hyprlume_ui::CalderaTheme::default(),
+            comp,
+            Vec::new(),
+        );
+        let slots = state.bar_workspaces();
+        assert_eq!(
+            slots.iter().map(|s| s.idx).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        let first = &slots[0];
+        let ids: Vec<u64> = first.apps.iter().map(|a| a.window_id).collect();
+        // firefox (column 1), foot (column 2, first window), code; mpv floats
+        // and overflows.
+        assert_eq!(ids, [2, 1, 5]);
+        assert_eq!(first.more, 1);
+        assert_eq!(first.apps[1].icon.as_deref(), Some("foot"));
+        assert!(slots[1].active && !slots[0].active);
+        assert!(slots[2].apps.is_empty());
+    }
+
+    #[test]
+    fn at_least_four_slots_even_with_one_workspace() {
+        let comp = CompState {
+            workspaces: vec![ws(1, 1, true)],
+            ..Default::default()
+        };
+        let state = ShellState::new(
+            false,
+            hyprlume_ui::CalderaTheme::default(),
+            comp,
+            Vec::new(),
+        );
+        assert_eq!(state.bar_workspaces().len(), BAR_WS_MIN_SLOTS as usize);
     }
 }

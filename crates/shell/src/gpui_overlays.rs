@@ -85,6 +85,38 @@ fn persist_appearance(
     );
 }
 
+/// Show or hide one top-bar module, then save the layout.
+fn toggle_bar_module(
+    model: &Entity<ShellModel>,
+    module: hyprlume_services::config::BarModule,
+    cx: &mut gpui::App,
+) {
+    let (demo, bar) = model.update(cx, |m, cx| {
+        let on = !m.state.bar.shows(module);
+        m.state.set_bar_module(module, on);
+        m.bar_wants.send_replace(m.state.bar_wants());
+        cx.notify();
+        (m.state.demo, m.state.bar.clone())
+    });
+    if demo {
+        return;
+    }
+    spawn_backend(
+        model.clone(),
+        cx,
+        move || crate::backends::persist_bar(bar),
+        |_model, result| match result {
+            Ok(()) => None,
+            Err(error) => Some(OsdFeedback::show(
+                "Settings failed",
+                error,
+                "settings",
+                None,
+            )),
+        },
+    );
+}
+
 /// Width shared by every side sheet, so drawers line up as they swap.
 const SHEET_WIDTH: f32 = 460.0;
 /// Size of the mute button beside the volume pill.
@@ -1839,6 +1871,19 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
         ));
     }
 
+    // Top-bar modules: on/off chips. Order and sections are set in
+    // `[preferences.bar]` of config.toml.
+    let mut bar_modules = div().flex().flex_wrap().gap(px(8.0));
+    for module in hyprlume_services::config::BarModule::ALL {
+        let model_b = model.clone();
+        bar_modules = bar_modules.child(
+            chip(theme, module.label(), state.bar.shows(module))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    toggle_bar_module(&model_b, module, cx)
+                }),
+        );
+    }
+
     let model_fx = model.clone();
     let model_hc = model.clone();
 
@@ -1868,6 +1913,20 @@ pub fn render_settings(model: &Entity<ShellModel>, cx: &mut Context<SheetHostVie
                         .child("ACCENT"),
                 )
                 .child(accents),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(theme.typography.mono)
+                        .text_size(px(theme.typography.micro))
+                        .text_color(color(theme.ink_faint))
+                        .child("TOP BAR"),
+                )
+                .child(bar_modules),
         )
         .child(
             div()

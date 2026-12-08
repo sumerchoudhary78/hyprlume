@@ -71,6 +71,33 @@ pub fn check() -> Option<UpdateCount> {
     Some(UpdateCount { repo, aur })
 }
 
+/// Check on a schedule while the bar shows the Updates module. Sends each
+/// result; `None` means checking is unsupported here.
+pub fn spawn_worker(
+    mut wants: tokio::sync::watch::Receiver<crate::bar_status::Wants>,
+) -> tokio::sync::mpsc::UnboundedReceiver<Option<UpdateCount>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(FIRST_CHECK_DELAY).await;
+        loop {
+            if !wants.borrow_and_update().updates {
+                if wants.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let Ok(count) = tokio::task::spawn_blocking(check).await else {
+                return;
+            };
+            if tx.send(count).is_err() || count.is_none() {
+                return;
+            }
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
+    });
+    rx
+}
+
 /// Command that upgrades everything, run in a terminal when the user clicks.
 pub fn upgrade_command() -> Vec<String> {
     match aur_helper() {

@@ -78,7 +78,7 @@ pub fn socket_path() -> Result<PathBuf> {
 }
 
 /// Workspace snapshot reported by `hyprlume-comp`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: u64,
     pub idx: u8,
@@ -119,7 +119,7 @@ pub struct WindowLayout {
 }
 
 /// Open toplevel window reported by `hyprlume-comp`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Window {
     pub id: u64,
     #[serde(default)]
@@ -193,8 +193,8 @@ impl KeyboardLayouts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cast {
     pub stream_id: u64,
-    /// `PipeWire` for portal screen sharing; screencopy kinds are captures
-    /// such as screenshots.
+    /// `PipeWire`, `WlrScreencopy` or `ImageCopyCapture`. The compositor
+    /// reports only continuous captures here, never one-off screenshots.
     pub kind: String,
     #[serde(default)]
     pub is_active: bool,
@@ -203,10 +203,9 @@ pub struct Cast {
 }
 
 impl Cast {
-    /// A live screen share or recording through the portal (PipeWire), as
-    /// opposed to a one-off screenshot.
-    pub fn is_sharing(&self) -> bool {
-        self.is_active && self.kind == "PipeWire"
+    /// A live screen share or recording by a process other than `own_pid`.
+    pub fn is_sharing(&self, own_pid: u32) -> bool {
+        self.is_active && self.pid.and_then(|p| u32::try_from(p).ok()) != Some(own_pid)
     }
 }
 
@@ -223,9 +222,10 @@ pub struct CompState {
 }
 
 impl CompState {
-    /// Whether the screen (or a window) is being shared or recorded.
-    pub fn screen_shared(&self) -> bool {
-        self.casts.iter().any(Cast::is_sharing)
+    /// Whether another process is sharing or recording the screen (or a
+    /// window). `own_pid` excludes the caller's own captures.
+    pub fn screen_shared(&self, own_pid: u32) -> bool {
+        self.casts.iter().any(|cast| cast.is_sharing(own_pid))
     }
 
     pub fn focused_workspace(&self) -> Option<&Workspace> {
@@ -664,18 +664,22 @@ mod tests {
         )
         .expect("cast event");
         state.apply_event(event);
-        assert!(state.screen_shared());
+        assert!(state.screen_shared(1));
+        // Our own capture does not count.
+        assert!(!state.screen_shared(77));
 
-        // A screenshot capture is not screen sharing.
+        // A recorder (wf-recorder) is sharing too; a paused cast is not.
         state.apply_event(
             serde_json::from_str(
-                r#"{"CastsChanged":{"casts":[{"stream_id":9,"session_id":2,"kind":"WlrScreencopy","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":true,"pid":null,"pw_node_id":null}]}}"#,
+                r#"{"CastsChanged":{"casts":[{"stream_id":9,"session_id":2,"kind":"WlrScreencopy","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":true,"pid":null,"pw_node_id":null},{"stream_id":10,"session_id":3,"kind":"PipeWire","target":{"Nothing":{}},"is_dynamic_target":false,"is_active":false,"pid":5,"pw_node_id":null}]}}"#,
             )
             .expect("casts event"),
         );
-        assert!(!state.screen_shared());
-
+        assert!(state.screen_shared(1));
         state.apply_event(CompEvent::CastStopped { stream_id: 9 });
+        assert!(!state.screen_shared(1));
+
+        state.apply_event(CompEvent::CastStopped { stream_id: 10 });
         assert!(state.casts.is_empty());
     }
 

@@ -884,6 +884,37 @@ pub fn persist_appearance(
         .map_err(|error| format!("Save config: {error}"))
 }
 
+/// Persist the top bar's module layout.
+pub fn persist_bar(bar: hyprlume_services::config::Bar) -> Result<(), String> {
+    let mut config = Config::load(None).map_err(|error| format!("Load config: {error}"))?;
+    config.preferences.bar = bar;
+    config
+        .validate()
+        .map_err(|error| format!("Invalid bar layout: {error}"))?;
+    config
+        .save()
+        .map_err(|error| format!("Save config: {error}"))
+}
+
+/// Open a terminal running the system upgrade; it waits for Enter at the end
+/// so the result stays readable.
+pub fn run_upgrade_in_terminal() -> Result<(), String> {
+    let upgrade = crate::updates::upgrade_command().join(" ");
+    let script = format!("{upgrade}; echo; read -r -p 'Done. Press Enter to close.' _");
+    let terminal = std::env::var("TERMINAL").ok();
+    let argv = hyprlume_services::desktop::terminal_argv(
+        terminal.as_deref(),
+        &["sh".to_owned(), "-c".to_owned(), script],
+    );
+    if argv.first().map(String::as_str) == Some("sh") {
+        return Err("No terminal emulator found (set $TERMINAL)".to_owned());
+    }
+    let (program, args) = argv.split_first().ok_or("no terminal found")?;
+    hyprlume_services::process::spawn_reaped(Command::new(program).args(args))
+        .map(|_| ())
+        .map_err(|error| format!("{program}: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
