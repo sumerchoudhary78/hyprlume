@@ -4,6 +4,7 @@
 mod app_icons;
 mod backends;
 mod calc;
+mod emoji;
 #[cfg(all(feature = "gpui-backend", target_os = "linux"))]
 mod gpu_select;
 mod ipc;

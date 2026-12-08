@@ -34,6 +34,12 @@ pub enum LauncherItem {
         glyph: &'static str,
         command: LauncherCommand,
     },
+    /// An emoji from the `:` picker; Enter copies `glyph`.
+    Emoji {
+        glyph: String,
+        name: String,
+        shortcode: String,
+    },
 }
 
 /// What a launcher command row does when chosen.
@@ -53,9 +59,10 @@ pub enum LauncherCommand {
 impl LauncherItem {
     pub fn title(&self) -> &str {
         match self {
-            Self::App { title, .. } | Self::Window { title, .. } | Self::Command { title, .. } => {
-                title
-            }
+            Self::App { title, .. }
+            | Self::Window { title, .. }
+            | Self::Command { title, .. }
+            | Self::Emoji { name: title, .. } => title,
         }
     }
 
@@ -64,6 +71,7 @@ impl LauncherItem {
             Self::App { subtitle, .. }
             | Self::Window { subtitle, .. }
             | Self::Command { subtitle, .. } => subtitle,
+            Self::Emoji { shortcode, .. } => shortcode,
         }
     }
 }
@@ -141,6 +149,18 @@ fn calc_item(expression: &str) -> Option<LauncherItem> {
     })
 }
 
+/// Results for a query that starts with `:` (the emoji picker).
+fn emoji_results(rest: &str, recent: &[String]) -> Vec<LauncherItem> {
+    crate::emoji::search(rest, recent, 24)
+        .into_iter()
+        .map(|hit| LauncherItem::Emoji {
+            glyph: hit.glyph.to_owned(),
+            name: hit.name.to_owned(),
+            shortcode: format!(":{}", hit.shortcode()),
+        })
+        .collect()
+}
+
 /// Results for a query that starts with `>`.
 fn command_results(rest: &str) -> Vec<LauncherItem> {
     let rest = rest.trim_start();
@@ -198,6 +218,8 @@ pub struct LauncherState {
     pub apps: Vec<AppEntry>,
     /// What was launched when, for ranking.
     pub history: crate::launch_history::LaunchHistory,
+    /// Emoji most recently copied from the `:` picker.
+    pub emoji_history: crate::emoji::EmojiHistory,
 }
 
 impl LauncherState {
@@ -212,6 +234,7 @@ impl LauncherState {
             selected: 0,
             apps,
             history: Default::default(),
+            emoji_history: Default::default(),
         }
     }
 
@@ -243,6 +266,11 @@ impl LauncherState {
         self
     }
 
+    pub fn with_emoji_history(mut self, history: crate::emoji::EmojiHistory) -> Self {
+        self.emoji_history = history;
+        self
+    }
+
     pub fn open_mode(&mut self, mode: LauncherMode) {
         self.open = true;
         self.mode = mode;
@@ -269,6 +297,9 @@ impl LauncherState {
     pub fn results_at(&self, comp: &CompState, now: u64) -> Vec<LauncherItem> {
         match self.mode {
             LauncherMode::Apps => {
+                if let Some(rest) = self.query.strip_prefix(':') {
+                    return emoji_results(rest, self.emoji_history.recent());
+                }
                 if let Some(rest) = self.query.strip_prefix('>') {
                     return command_results(rest);
                 }
@@ -479,11 +510,17 @@ impl ShellState {
             theme,
             comp,
             audio,
-            launcher: LauncherState::new(apps).with_history(if demo {
-                Default::default()
-            } else {
-                crate::launch_history::LaunchHistory::load()
-            }),
+            launcher: LauncherState::new(apps)
+                .with_history(if demo {
+                    Default::default()
+                } else {
+                    crate::launch_history::LaunchHistory::load()
+                })
+                .with_emoji_history(if demo {
+                    Default::default()
+                } else {
+                    crate::emoji::EmojiHistory::load()
+                }),
             quick_settings,
             active_sheet: None,
             overlays,
@@ -834,5 +871,34 @@ mod launcher_command_tests {
         let rows = launcher(">calc (1+2)^2").results(&comp);
         assert_eq!(rows[0].title(), "= 9");
         assert!(launcher("firefox").results(&comp).is_empty());
+    }
+
+    #[test]
+    fn colon_query_searches_emoji_by_name_and_keyword() {
+        let comp = CompState::default();
+        let rows = launcher(":fire").results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Emoji { glyph, name, .. }) if glyph == "🔥" && name == "Fire"
+        ));
+        assert_eq!(rows[0].subtitle(), ":fire");
+        let rows = launcher(":flame").results(&comp);
+        assert!(rows.iter().any(|r| r.title() == "Fire"));
+        // `:` alone lists popular emoji, recents first once recorded.
+        let mut l = launcher(":");
+        assert!(!l.results(&comp).is_empty());
+        l.emoji_history.record("🚀");
+        let rows = l.results(&comp);
+        assert!(matches!(
+            rows.first(),
+            Some(LauncherItem::Emoji { glyph, .. }) if glyph == "🚀"
+        ));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, LauncherItem::Emoji { glyph, .. } if glyph == "🚀"))
+                .count(),
+            1,
+            "recent emoji appears once, at the front"
+        );
     }
 }
